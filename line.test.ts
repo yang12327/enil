@@ -208,11 +208,13 @@ assert.equal(packOf({ "1": "1", "21": 1, "93": { "1": { "1": [{ "1": 1, "2": 999
   const { readFileSync, statSync, writeFileSync, chmodSync } = await import("node:fs");
   const f = join(mkdtempSync(join(tmpdir(), "enil-storage-")), "storage.json");
   await new SafeFileStorage(f).set("refreshToken", "r1");
-  assert.equal(statSync(f).mode & 0o777, 0o600);
+  // Windows 沒有 0600 這種權限位元（chmod 只管唯讀），靠使用者資料夾本身的權限。
+  const mode = () => process.platform === "win32" ? 0o600 : statSync(f).mode & 0o777;
+  assert.equal(mode(), 0o600);
   assert.equal(await new SafeFileStorage(f).get("refreshToken"), "r1");
   chmodSync(f, 0o644); // 舊檔權限太寬：讀進來就收緊
   new SafeFileStorage(f);
-  assert.equal(statSync(f).mode & 0o777, 0o600);
+  assert.equal(mode(), 0o600);
   writeFileSync(f, '{"refreshToken":"r');
   assert.throws(() => new SafeFileStorage(f));
   assert.equal(readFileSync(f, "utf8"), '{"refreshToken":"r'); // 殘骸留著給人看

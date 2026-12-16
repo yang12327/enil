@@ -137,6 +137,7 @@ CLI 全部可以直接驗，不要用猜的：
 ```bash
 npx tsx cli.ts chats 5 | jq -r '.[].name'
 npx tsx cli.ts read <mid> 5 | jq -r '.[]|"\(.fromName)：\(.text)"'
+for t in *.test.ts; do npx tsx $t; done    # 純函式的檢查，不碰 LINE
 ```
 
 **送訊息會真的送到真人手上**。要測送出請用使用者的自我聊天室
@@ -150,6 +151,9 @@ npx tsx cli.ts read <mid> 5 | jq -r '.[]|"\(.fromName)：\(.text)"'
 - 一個 daemon 一個帳號，靠 `ENIL_STATE_DIR` 隔開（沒設就是 `$XDG_STATE_HOME/enil`）。
   `paths.ts` 只有這一個根，所有路徑都掛在它底下 —— 換掉它就等於換一個帳號。
   rotate 那條約束是**每帳號**的，所以兩個不同帳號同機各跑一個不衝突。
+- Windows 的 socket 是 named pipe，不在狀態目錄裡，名稱由 `paths.ts` 的 `sockPath()` 從目錄算出來。
+  同一個目錄的各種寫法必須算出同一條，否則 `claimSocket()` 擋不住第二個 daemon。
+  Windows 上 rename 蓋掉「正被別人開著」的檔案會丟 `EPERM`，要換檔一律走 `replaceFile()`。
 - 狀態、憑證與媒體快取：`~/.local/state/enil/`
   （`state.json` / `sock` / `media/` / `storage.json` / `archive.jsonl`）。
   `archive.jsonl` 是 `onIncoming` 落地的訊息存檔，一則一行、只增不刪、0600 ——

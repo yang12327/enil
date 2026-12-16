@@ -16,11 +16,10 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import qrcode from "qrcode-terminal";
 import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, readFileSync, openSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { type ChildProcess, execFile } from "node:child_process";
-import { homedir } from "node:os";
 import { basename, join, sep } from "node:path";
 import { callerOf, type Chat, type ChatEvent, Line, type Msg } from "./line.js";
 import { NeedsQrLogin } from "./login.js";
-import { APNS_FILE, ARCHIVE_FILE, MEDIA_DIR, PUSH_DEVICES_FILE, REMOTE_TOKEN_FILE, SOCK, STATE_DIR, STATE_FILE } from "./paths.js";
+import { APNS_FILE, ARCHIVE_FILE, expandHome, IS_WINDOWS, MEDIA_DIR, PUSH_DEVICES_FILE, REMOTE_TOKEN_FILE, replaceFile, SOCK, STATE_DIR, STATE_FILE } from "./paths.js";
 import { archiveLines, olderFrom, timeIn } from "./archive.js";
 import { activityPayload, apnsPush, voipPush, type ApnsConfig, type PushDevice } from "./apns.js";
 import { isVip, MAC_REPLY_BUTTON, macAlertArgs, setVip, vipAlertArgs, vipList } from "./vip.js";
@@ -82,8 +81,14 @@ function writeState() {
   for (const [chat, dialog] of macAlerts) if (!state.vip.some((a) => a.chat === chat)) dialog?.kill();
   // 先寫暫存再 rename：讀的人（FileView）不會看到寫到一半的檔案。
   const tmp = `${STATE_FILE}.tmp`;
-  writeFileSync(tmp, JSON.stringify(state, null, 2));
-  renameSync(tmp, STATE_FILE);
+  try {
+    writeFileSync(tmp, JSON.stringify(state, null, 2));
+    replaceFile(tmp, STATE_FILE);
+  } catch (err) {
+    // Windows：別的程式一直開著 state.json 就換不掉。少更新一次，下次再寫，不能拖垮 daemon。
+    if (!IS_WINDOWS) throw err;
+    console.warn("state.json 這次沒寫成：", (err as Error).message);
+  }
   syncActivities();
 }
 
@@ -241,7 +246,7 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
   async sendFile(line, req) {
     if (!req.chat || !req.path) throw new Error("缺 chat 或 path");
     // shell 不會幫我們展開 ~，使用者卻一定會這樣打。
-    const path = String(req.path).replace(/^~(?=\/|$)/, homedir());
+    const path = expandHome(String(req.path));
     return await line.sendMedia(req.chat, path);
   },
   // 以下三個是給手機 app 的：它跟 daemon 不在同一台機器上，檔案路徑對它沒有意義。

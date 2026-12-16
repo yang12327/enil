@@ -1,8 +1,12 @@
 import { connect as netConnect } from "node:net";
 // daemon 與 client 共用的路徑。
-import { copyFileSync, chmodSync, existsSync, mkdirSync, renameSync, unlinkSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { copyFileSync, chmodSync, existsSync, mkdirSync, realpathSync, renameSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, win32 } from "node:path";
+
+/** 平台差異都收在這個檔，其他地方只問這個值或呼叫下面的函式。 */
+export const IS_WINDOWS = process.platform === "win32";
 
 /**
  * 這個帳號的狀態目錄。所有東西都掛在這底下，所以換掉它就等於換一個帳號 ——
@@ -15,7 +19,7 @@ import { join } from "node:path";
 const stateHome = process.env.XDG_STATE_HOME || join(homedir(), ".local", "state");
 export const STATE_DIR = process.env.ENIL_STATE_DIR || join(stateHome, "enil");
 export const STATE_FILE = join(STATE_DIR, "state.json");
-export const SOCK = join(STATE_DIR, "sock");
+export const SOCK = sockPath(STATE_DIR);
 export const MEDIA_DIR = join(STATE_DIR, "media");
 export const STORAGE_FILE = join(STATE_DIR, "storage.json");
 /** 收到的訊息一則一行，只增不刪 —— LINE 伺服器只留約兩週，要長期歷史只能自己存。 */
@@ -28,6 +32,55 @@ export const REMOTE_TOKEN_FILE = join(STATE_DIR, "remote-token");
 export const APNS_FILE = join(STATE_DIR, "apns.json");
 /** 手機 app 登記的推播 token，[{ token, sandbox }]。 */
 export const PUSH_DEVICES_FILE = join(STATE_DIR, "push-devices.json");
+
+/**
+ * daemon 監聽的位置：Linux／macOS 是狀態目錄裡的 unix socket。
+ *
+ * Windows 的 node 不能 listen 檔案路徑（EACCES），只能用 named pipe。pipe 不在檔案系統裡，
+ * 不會跟著狀態目錄走，所以名字要自己帶上目錄：預設目錄是 enil-default，其他是 enil-<路徑雜湊>。
+ * 同一個目錄的不同寫法（大小寫、斜線、連結、8.3 短檔名）必須得到同一個名字 —— 不然兩個 daemon
+ * 會各開各的 pipe、共用同一份憑證，互相洗掉。
+ */
+export function sockPath(stateDir: string, platform: string = process.platform, home = homedir()): string {
+  if (platform !== "win32") return join(stateDir, "sock");
+  const dir = winCanonical(stateDir);
+  const isDefault = dir === winCanonical(win32.join(home, ".local", "state", "enil"));
+  const name = isDefault ? "default" : createHash("sha256").update(dir).digest("hex").slice(0, 16);
+  return `\\\\.\\pipe\\enil-${name}`;
+}
+
+/** 目錄可能還沒建（第一次跑），所以從最近的、已存在的上層解析，建好前後的結果才會一樣。 */
+function winCanonical(dir: string): string {
+  const abs = win32.resolve(dir);
+  for (let d = abs; ; d = win32.dirname(d)) {
+    try {
+      return win32.join(realpathSync.native(d), win32.relative(d, abs)).toLowerCase();
+    } catch {
+      if (d === win32.dirname(d)) return abs.toLowerCase();
+    }
+  }
+}
+
+/**
+ * rename 覆蓋。Windows 上目標正被別人開著（讀 state.json 的程式、防毒掃描）時會失敗，
+ * 通常幾十毫秒就放開，所以等一下再試，最多約 0.6 秒；還是不行就照丟。
+ */
+export function replaceFile(from: string, to: string): void {
+  for (let wait = 10; ; wait *= 2) {
+    try {
+      return renameSync(from, to);
+    } catch (err) {
+      const busy = ["EPERM", "EACCES", "EBUSY"].includes((err as NodeJS.ErrnoException).code ?? "");
+      if (!IS_WINDOWS || !busy || wait > 320) throw err;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, wait);
+    }
+  }
+}
+
+/** 展開開頭的 ~。Windows 的人會打 ~\a.png；其他平台的反斜線是合法檔名，不能當分隔符。 */
+export function expandHome(path: string, platform: string = process.platform, home = homedir()): string {
+  return path.replace(platform === "win32" ? /^~(?=[\\/]|$)/ : /^~(?=\/|$)/, () => home);
+}
 
 /**
  * 建好 STATE_DIR，並把舊的 ./storage.json 搬進去。
