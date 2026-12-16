@@ -11,9 +11,10 @@
 ## Windows 支援（2026-12-16）
 
 - 範圍是 daemon 與 CLI。不含 TUI、系統通知、開機自動啟動。
-- pipe 名稱：預設狀態目錄是 `\\.\pipe\enil-default`，其他是 `enil-<路徑雜湊 16 碼>`。預設值要跟
+- pipe 名稱：預設狀態目錄是 `\\.\pipe\enil-default`，其他是 `enil-<資料夾識別碼>`
+  （磁碟序號＋檔案編號，不比對路徑字串）。預設資料夾兩條都聽，識別碼那條用來擋第二個 daemon。預設值要跟
   enil-web gateway 的預設值一致，改名要兩邊一起改。
-- 平台差異收在 `paths.ts`：`sockPath`、`replaceFile`、`expandHome`、`IS_WINDOWS`。
+- 平台差異收在 `paths.ts`：`sockPaths`、`replaceFile`、`expandHome`、`IS_WINDOWS`。
 - 還沒驗證：登入後的收送訊息與憑證輪替（這次不登入 LINE）、Linux／macOS 實機。
 - 已知限制：推送失效時 daemon 會結束自己，Windows 沒有東西幫忙重開（README 有迴圈寫法）；
   pipe 名稱整台電腦共用，兩個 Windows 使用者都用預設目錄會撞名。
