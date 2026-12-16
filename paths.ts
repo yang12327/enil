@@ -1,8 +1,8 @@
 import { connect as netConnect } from "node:net";
 // daemon 與 client 共用的路徑。
 import { createHash } from "node:crypto";
-import { copyFileSync, chmodSync, existsSync, mkdirSync, realpathSync, renameSync, unlinkSync } from "node:fs";
-import { homedir } from "node:os";
+import { copyFileSync, chmodSync, existsSync, mkdirSync, realpathSync, renameSync, statSync, unlinkSync } from "node:fs";
+import { homedir, userInfo } from "node:os";
 import { join, win32 } from "node:path";
 
 /** 平台差異都收在這個檔，其他地方只問這個值或呼叫下面的函式。 */
@@ -19,7 +19,7 @@ export const IS_WINDOWS = process.platform === "win32";
 const stateHome = process.env.XDG_STATE_HOME || join(homedir(), ".local", "state");
 export const STATE_DIR = process.env.ENIL_STATE_DIR || join(stateHome, "enil");
 export const STATE_FILE = join(STATE_DIR, "state.json");
-export const SOCK = sockPath(STATE_DIR);
+export const SOCK = sockPaths(STATE_DIR)[0];
 export const MEDIA_DIR = join(STATE_DIR, "media");
 export const STORAGE_FILE = join(STATE_DIR, "storage.json");
 /** 收到的訊息一則一行，只增不刪 —— LINE 伺服器只留約兩週，要長期歷史只能自己存。 */
@@ -34,31 +34,34 @@ export const APNS_FILE = join(STATE_DIR, "apns.json");
 export const PUSH_DEVICES_FILE = join(STATE_DIR, "push-devices.json");
 
 /**
- * daemon 監聽的位置：Linux／macOS 是狀態目錄裡的 unix socket。
+ * daemon 監聽的位置，第一個給用戶端連。Linux／macOS 只有狀態目錄裡的 unix socket。
  *
  * Windows 的 node 不能 listen 檔案路徑（EACCES），只能用 named pipe。pipe 不在檔案系統裡，
- * 不會跟著狀態目錄走，所以名字要自己帶上目錄：預設目錄是 enil-default，其他是 enil-<路徑雜湊>。
- * 同一個目錄的不同寫法（大小寫、斜線、連結、8.3 短檔名）必須得到同一個名字 —— 不然兩個 daemon
- * 會各開各的 pipe、共用同一份憑證，互相洗掉。
+ * 不會跟著狀態目錄走，所以名字用資料夾的識別碼（磁碟序號＋檔案編號）：不同資料夾一定不同，
+ * 同一個資料夾不管路徑怎麼寫、誰來開都一樣。不要改成比對路徑字串 —— 大小寫規則自己算不準。
+ *
+ * 預設資料夾另外多一個固定的名字 enil-default。識別碼那條照樣要聽：別的 Windows 使用者開同一個
+ * 資料夾時不會認為它是預設，靠這條才擋得住第二個 daemon（兩個共用一份憑證會互相洗掉）。
+ *
+ * 資料夾還不存在就沒有識別碼，回傳的名字不會有人聽；daemon 要先建好資料夾再呼叫。
  */
-export function sockPath(stateDir: string, platform: string = process.platform, home = homedir()): string {
-  if (platform !== "win32") return join(stateDir, "sock");
-  const dir = winCanonical(stateDir);
-  const isDefault = dir === winCanonical(win32.join(home, ".local", "state", "enil"));
-  const name = isDefault ? "default" : createHash("sha256").update(dir).digest("hex").slice(0, 16);
-  return `\\\\.\\pipe\\enil-${name}`;
+export function sockPaths(stateDir: string, platform: string = process.platform, home?: string): string[] {
+  if (platform !== "win32") return [join(stateDir, "sock")];
+  const id = folderId(stateDir);
+  if (!id) return [`\\\\.\\pipe\\enil-none-${sha(win32.resolve(stateDir))}`];
+  const own = `\\\\.\\pipe\\enil-${id}`;
+  // 用帳號登記的家目錄，不用 homedir()：後者看 USERPROFILE，改個環境變數「預設」就換人了。
+  const isDefault = id === folderId(join(home ?? userInfo().homedir, ".local", "state", "enil"));
+  return isDefault ? ["\\\\.\\pipe\\enil-default", own] : [own];
 }
 
-/** 目錄可能還沒建（第一次跑），所以從最近的、已存在的上層解析，建好前後的結果才會一樣。 */
-function winCanonical(dir: string): string {
-  const abs = win32.resolve(dir);
-  for (let d = abs; ; d = win32.dirname(d)) {
-    try {
-      return win32.join(realpathSync.native(d), win32.relative(d, abs)).toLowerCase();
-    } catch {
-      if (d === win32.dirname(d)) return abs.toLowerCase();
-    }
-  }
+function sha(s: string) { return createHash("sha256").update(s).digest("hex").slice(0, 32); }
+
+/** 資料夾的識別碼，不存在就 undefined。少數檔案系統不給檔案編號（0），退回檔案系統回報的真實路徑。 */
+function folderId(dir: string): string | undefined {
+  const st = statSync(dir, { bigint: true, throwIfNoEntry: false });
+  if (!st) return undefined;
+  return st.ino ? `${st.dev.toString(16)}-${st.ino.toString(16)}` : sha(realpathSync.native(dir));
 }
 
 /**
@@ -117,7 +120,7 @@ export function prepareStorage(cwd = process.cwd()): void {
  */
 export function daemonAlive(): Promise<boolean> {
   return new Promise((resolve) => {
-    const probe = netConnect(SOCK);
+    const probe = netConnect(sockPaths(STATE_DIR).at(-1)!); // 最後一個是資料夾自己的，誰開的都查得到
     probe.on("connect", () => { probe.destroy(); resolve(true); });
     probe.on("error", () => resolve(false));
   });

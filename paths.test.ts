@@ -9,29 +9,20 @@ import { once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expandHome, replaceFile, sockPath } from "./paths.js";
+import { expandHome, replaceFile, sockPaths } from "./paths.js";
 
 // 在 Windows 上跑時 join() 會給反斜線，換回來才能比。
 const slash = (p: string) => p.replaceAll("\\", "/");
 for (const platform of ["linux", "darwin"]) {
-  assert.equal(slash(sockPath("/home/u/.local/state/enil", platform, "/home/u")), "/home/u/.local/state/enil/sock");
-  assert.equal(slash(sockPath("/srv/Enil-B", platform, "/home/u")), "/srv/Enil-B/sock");
+  assert.equal(slash(sockPaths("/home/u/.local/state/enil", platform)[0]), "/home/u/.local/state/enil/sock");
+  assert.equal(sockPaths("/srv/Enil-B", platform).length, 1);
+  assert.equal(slash(sockPaths("/srv/Enil-B", platform)[0]), "/srv/Enil-B/sock");
   assert.equal(expandHome("~/a.png", platform, "/home/u"), "/home/u/a.png");
   assert.equal(expandHome("~\\a.png", platform, "/home/u"), "~\\a.png"); // 反斜線是檔名的一部分
 }
 
-// Windows：用不存在的磁碟路徑，哪個平台跑都一樣。
 {
   const home = "Q:\\Users\\u";
-  const pipe = (dir: string) => sockPath(dir, "win32", home);
-  const DEFAULT = "\\\\.\\pipe\\enil-default";
-  assert.equal(pipe("Q:\\Users\\u\\.local\\state\\enil"), DEFAULT);
-  assert.equal(pipe("q:/users/U/.local/state/enil/"), DEFAULT); // 明講預設目錄也是同一個帳號
-  const a = pipe("Q:\\enil-a"), b = pipe("Q:\\enil-b");
-  assert.match(a, /^\\\\\.\\pipe\\enil-[0-9a-f]{16}$/);
-  assert.notEqual(a, b);
-  assert.equal(pipe("q:/ENIL-A/"), a);
-  assert.equal(pipe("Q:\\x\\..\\enil-a"), a);
   assert.equal(expandHome("~\\a.png", "win32", home), "Q:\\Users\\u\\a.png");
   assert.equal(expandHome("~/a.png", "win32", home), "Q:\\Users\\u/a.png");
   assert.equal(expandHome("~", "win32", home), home);
@@ -47,13 +38,42 @@ try {
   assert.throws(() => replaceFile(join(tmp, "沒有"), join(tmp, "b")), /ENOENT/);
 
   if (process.platform === "win32") {
-    // 目錄建好前後、從連結進去，都要是同一條 pipe。
-    const real = join(tmp, "Real");
-    const before = sockPath(join(real, "enil"));
-    mkdirSync(join(real, "enil"), { recursive: true });
-    assert.equal(sockPath(join(real, "enil")), before);
-    symlinkSync(real, join(tmp, "link"), "junction");
-    assert.equal(sockPath(join(tmp, "link", "enil")), before);
+    const DEFAULT = "\\\\.\\pipe\\enil-default";
+    const pipes = (dir: string, home = join(tmp, "nobody")) => sockPaths(dir, "win32", home);
+    const make = (...parts: string[]) => { const d = join(tmp, ...parts); mkdirSync(d, { recursive: true }); return d; };
+
+    // 不同資料夾一定不同名。第一組轉小寫後一模一樣（U+0130 與 i＋U+0307），但檔案系統當成兩個。
+    const dotted = make("\u0130"), plain = make("i\u0307");
+    assert.equal("\u0130".toLowerCase(), "i\u0307");
+    assert.notEqual(pipes(dotted)[0], pipes(plain)[0]);
+
+    // 同一個資料夾的各種寫法是同一條：大小寫、斜線、.. 、連結。
+    const real = make("Real", "enil");
+    const own = pipes(real);
+    assert.equal(own.length, 1);
+    assert.match(own[0], /^\\\\\.\\pipe\\enil-[0-9a-f]+-[0-9a-f]+$/);
+    symlinkSync(join(tmp, "Real"), join(tmp, "link"), "junction");
+    for (const same of [real.toUpperCase(), slash(real) + "/", join(tmp, "x") + "\\..\\Real\\enil", join(tmp, "link", "enil")]) {
+      assert.deepEqual(pipes(same), own);
+    }
+
+    // 預設只看實際資料夾。預設的也要聽自己的識別碼：家目錄不同的人開同一個資料夾，會撞在那條上。
+    const home = make("Home"), def = make("Home", ".local", "state", "enil");
+    const asDefault = pipes(def, home);
+    assert.equal(asDefault[0], DEFAULT);
+    assert.deepEqual(pipes(def.toUpperCase(), home), asDefault);
+    assert.deepEqual(pipes(def), [asDefault[1]]);
+    assert.ok(!pipes(real, home).includes(DEFAULT));
+
+    // 改 USERPROFILE 不會改變誰是預設。
+    const saved = process.env.USERPROFILE;
+    process.env.USERPROFILE = home;
+    try { assert.notEqual(sockPaths(def)[0], DEFAULT); } finally { process.env.USERPROFILE = saved; }
+
+    // 還沒建：算得出來、每次一樣，也不會是別人的。
+    const missing = join(tmp, "missing");
+    assert.deepEqual(pipes(missing), pipes(missing));
+    assert.match(pipes(missing)[0], /enil-none-/);
 
     // 目標被別的程式鎖住（不分享刪除）：放開之後要換得成，不是直接失敗。
     writeFileSync(join(tmp, "c"), "newer");

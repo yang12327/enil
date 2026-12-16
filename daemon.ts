@@ -19,7 +19,7 @@ import { type ChildProcess, execFile } from "node:child_process";
 import { basename, join, sep } from "node:path";
 import { callerOf, type Chat, type ChatEvent, Line, type Msg } from "./line.js";
 import { NeedsQrLogin } from "./login.js";
-import { APNS_FILE, ARCHIVE_FILE, expandHome, IS_WINDOWS, MEDIA_DIR, PUSH_DEVICES_FILE, REMOTE_TOKEN_FILE, replaceFile, SOCK, STATE_DIR, STATE_FILE } from "./paths.js";
+import { APNS_FILE, ARCHIVE_FILE, expandHome, IS_WINDOWS, MEDIA_DIR, PUSH_DEVICES_FILE, REMOTE_TOKEN_FILE, replaceFile, sockPaths, STATE_DIR, STATE_FILE } from "./paths.js";
 import { archiveLines, olderFrom, timeIn } from "./archive.js";
 import { activityPayload, apnsPush, voipPush, type ApnsConfig, type PushDevice } from "./apns.js";
 import { isVip, MAC_REPLY_BUTTON, macAlertArgs, setVip, vipAlertArgs, vipList } from "./vip.js";
@@ -782,15 +782,15 @@ function restart(reason: string) {
 const subscribers = new Set<Socket>();
 
 // 只有一個 daemon 能跑。先試著連現有的 socket：連得上代表已經有人在跑。
-async function claimSocket(): Promise<void> {
+async function claimSocket(sock: string): Promise<void> {
   await new Promise<void>((resolve, reject) => {
-    const probe = netConnect(SOCK);
+    const probe = netConnect(sock);
     probe.on("connect", () => {
       probe.destroy();
       reject(new Error("已經有一個 daemon 在跑了（socket 有回應）。"));
     });
     probe.on("error", () => {
-      try { unlinkSync(SOCK); } catch { /* 本來就沒有 */ }
+      try { unlinkSync(sock); } catch { /* 本來就沒有 */ }
       resolve();
     });
   });
@@ -799,6 +799,7 @@ async function claimSocket(): Promise<void> {
 // ------------------------------------------------------------------ 啟動
 
 mkdirSync(STATE_DIR, { recursive: true });
+const [SOCK, ...ALSO] = sockPaths(STATE_DIR); // 要在目錄建好之後算，ALSO 只有 Windows 的預設目錄才有
 // 上一次還沒讀的 VIP 提醒：只放在記憶體的話，daemon 一重開就沒了，而那則訊息已經存檔過，
 // 補抓時也不會再當成新的 —— 提醒就這樣被吞掉。從上次的 state 讀回來。
 try {
@@ -808,7 +809,7 @@ try {
   activitySig = state.vip.map((a) => a.id).join(",");
 } catch { /* 第一次跑，或檔案壞了 */ }
 try {
-  await claimSocket();
+  for (const sock of [SOCK, ...ALSO]) await claimSocket(sock);
 } catch (err) {
   console.error((err as Error).message);
   process.exit(1);
@@ -887,6 +888,7 @@ const onConn = (remote: boolean) => (sock: Socket) => {
 };
 const server = createServer(onConn(false));
 server.listen(SOCK, () => console.log(`👂 ${SOCK}`));
+for (const sock of ALSO) createServer(onConn(false)).listen(sock);
 if (REMOTE_TOKEN) {
   // 開不起來（埠被占）不該拖垮 daemon：本機的消費者照常能用。
   createServer(onConn(true))

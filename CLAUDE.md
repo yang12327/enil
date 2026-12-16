@@ -151,8 +151,9 @@ for t in *.test.ts; do npx tsx $t; done    # 純函式的檢查，不碰 LINE
 - 一個 daemon 一個帳號，靠 `ENIL_STATE_DIR` 隔開（沒設就是 `$XDG_STATE_HOME/enil`）。
   `paths.ts` 只有這一個根，所有路徑都掛在它底下 —— 換掉它就等於換一個帳號。
   rotate 那條約束是**每帳號**的，所以兩個不同帳號同機各跑一個不衝突。
-- Windows 的 socket 是 named pipe，不在狀態目錄裡，名稱由 `paths.ts` 的 `sockPath()` 從目錄算出來。
-  同一個目錄的各種寫法必須算出同一條，否則 `claimSocket()` 擋不住第二個 daemon。
+- Windows 的 socket 是 named pipe，不在狀態目錄裡，名稱由 `paths.ts` 的 `sockPaths()` 從資料夾的識別碼
+  （磁碟序號＋檔案編號）算出來，不比對路徑字串：轉小寫會讓兩個不同的資料夾撞名（U+0130 與 i＋U+0307）。
+  預設資料夾聽兩條，`enil-default` 給用戶端，識別碼那條用來擋第二個 daemon。
   Windows 上 rename 蓋掉「正被別人開著」的檔案會丟 `EPERM`，要換檔一律走 `replaceFile()`。
 - 狀態、憑證與媒體快取：`~/.local/state/enil/`
   （`state.json` / `sock` / `media/` / `storage.json` / `archive.jsonl`）。

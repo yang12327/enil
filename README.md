@@ -107,8 +107,12 @@ npm run line login      # QR 會畫在 daemon 那個視窗，用手機 LINE 掃�
 
   | 狀態目錄 | pipe |
   |---|---|
-  | 預設（`%USERPROFILE%\.local\state\enil`） | `\\.\pipe\enil-default` |
-  | 其他（設了 `ENIL_STATE_DIR` 或 `XDG_STATE_HOME`） | `\\.\pipe\enil-<目錄完整路徑的雜湊，16 碼>` |
+  | 預設（你的使用者資料夾底下的 `.local\state\enil`） | `\\.\pipe\enil-default` |
+  | 其他 | `\\.\pipe\enil-<資料夾的識別碼>` |
+
+  看的是實際的資料夾，不是路徑怎麼寫：大小寫、斜線、連結不同都算同一個。資料夾刪掉重建或搬到別的磁碟，
+  識別碼會變，以 daemon 啟動時印的為準。預設資料夾也會同時聽自己識別碼的那條，所以同一個資料夾
+  不管誰來開、環境變數怎麼設，都只開得起一個 daemon。
 
 - **多帳號**：每個帳號一個 `ENIL_STATE_DIR`，pipe 名稱自然不同，可以同時跑。CLI 要設成同一個值才會連到
   那個帳號：
