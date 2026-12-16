@@ -4,8 +4,9 @@
 //   3. 權限跟 umask 走，實際看到 0644
 // 這裡資料放記憶體、寫入是「暫存檔 → fsync → rename」，權限固定 0600，壞檔直接丟錯不蓋掉。
 // ponytail: 只在啟動時讀一次。同一時間只有一個 process 持有 session（見 CLAUDE.md），不必重讀。
-import { chmodSync, closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fsyncSync, openSync, readFileSync, writeSync } from "node:fs";
 import { BaseStorage, type Storage } from "@evex/linejs/storage";
+import { replaceFile } from "./paths.js";
 
 type Data = Record<Storage["Key"], Storage["Value"]>;
 
@@ -32,7 +33,7 @@ export class SafeFileStorage extends BaseStorage {
     } finally {
       closeSync(fd);
     }
-    renameSync(tmp, this.path);
+    replaceFile(tmp, this.path);
   }
 
   async get(key: Storage["Key"]) { return this.#data[key]; }

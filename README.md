@@ -50,6 +50,8 @@ daemon.ts          唯一持有 LINE session
 daemon 與 CLI 在 Linux 與 macOS 都跑過。TUI 只在 Linux 上測過（macOS 理論上能編，
 開附件會改用 `open`）。omarchy 外掛只有 omarchy 能用。
 
+Windows 上 daemon 與 CLI 能跑，安裝與差異見[下面](#windows)；TUI 走 unix socket，不支援 Windows。
+
 ## 安裝
 
 **enil 自己就是完整的**，不需要 omarchy、不需要任何圖形介面。
@@ -79,6 +81,65 @@ TUI 要另外編（見 [`tui/README.md`](tui/README.md)）：
 cd tui && cargo build --release
 ln -sf "$PWD/target/release/enil" ~/.local/bin/enil
 ```
+
+### Windows
+
+不需要 WSL。裝好 Node.js 後，在 repo 目錄開 PowerShell：
+
+```powershell
+npm install
+npm run daemon          # 這個視窗留著，會印出監聽的位置，例如 👂 \\.\pipe\enil-default
+```
+
+另開一個視窗：
+
+```powershell
+npm run line state      # idle＝還沒登入
+npm run line login      # QR 會畫在 daemon 那個視窗，用手機 LINE 掃，再輸入 PIN
+```
+
+停掉就在 daemon 的視窗按 `Ctrl-C`。PowerShell 說「無法執行指令碼」的話，把 `npm` 換成 `npm.cmd`。
+
+跟 Linux／macOS 不一樣的地方：
+
+- **走 named pipe，不是 `sock` 檔**。協定一樣（一行 JSON 進、一行 JSON 出，也能 `subscribe`）。
+  名稱由狀態目錄決定：
+
+  | 狀態目錄 | pipe |
+  |---|---|
+  | 預設（你的使用者資料夾底下的 `.local\state\enil`） | `\\.\pipe\enil-default` |
+  | 其他 | `\\.\pipe\enil-<資料夾的識別碼>` |
+
+  看的是實際的資料夾，不是路徑怎麼寫：大小寫、斜線、連結不同都算同一個。資料夾刪掉重建或搬到別的磁碟，
+  識別碼會變，以 daemon 啟動時印的為準。預設資料夾也會同時聽自己識別碼的那條，所以同一個資料夾
+  不管誰來開、環境變數怎麼設，都只開得起一個 daemon。
+
+- **多帳號**：每個帳號一個 `ENIL_STATE_DIR`，pipe 名稱自然不同，可以同時跑。CLI 要設成同一個值才會連到
+  那個帳號：
+
+  ```powershell
+  $env:ENIL_STATE_DIR = "$HOME\.local\state\enil-b"; npm run daemon
+  ```
+
+- **外部用戶端**（gateway 之類）：預設帳號連 `\\.\pipe\enil-default`；其他帳號把 daemon 啟動時印的那條
+  pipe 填給用戶端。以 enil-web 的 gateway 為例，是環境變數
+  `$env:ENIL_DAEMON_IPC = "\\.\pipe\enil-…"`。那是用戶端的設定，daemon 不看它。
+- **檔案權限**：Windows 沒有 0600，憑證與訊息靠使用者資料夾本身的權限保護。`ENIL_STATE_DIR` 不要指到
+  別人也讀得到的地方（例如 `D:\` 底下的一般資料夾）。pipe 只有你自己與系統管理員能下指令。
+- **同一台電腦的兩個 Windows 使用者**：pipe 名稱是整台共用的，兩人都用預設目錄會撞名，後開的會說
+  「已經有一個 daemon 在跑了」。其中一人設 `ENIL_STATE_DIR` 即可。
+- **沒有人幫忙重開**：推送失效時 daemon 會結束自己，等 systemd 重開（見「漏訊息與斷線」）。Windows 沒有
+  附服務設定，要自動重開就用迴圈跑：
+
+  ```powershell
+  while ($true) { npm run daemon; Start-Sleep 5 }
+  ```
+
+- **沒有 VIP 的系統通知**。提醒照樣寫進 `state.json`。
+- `qrencode`、`ffmpeg`／`ffprobe`、ImageMagick（`magick`）都是選用，在 `PATH` 裡找得到就會用。沒裝只少功能：
+  背景執行時沒有 QR 的 PNG（`state.json` 仍有登入網址）；送出的影片沒有正確長度，圖片與影片沒有縮小的預覽。
+- 用 PowerShell 接 CLI 的 JSON，中文變亂碼時先設 `[Console]::OutputEncoding = [Text.Encoding]::UTF8`，
+  並用 `npm run --silent line …` 去掉 npm 自己印的那幾行。
 
 ### 登入
 
@@ -203,7 +264,7 @@ omarchy plugin add https://github.com/Unayung/omarchy-line.git --enable
 }
 ```
 
-**`~/.local/state/enil/sock`** —— unix socket，一行一個 JSON 請求，回一行 JSON。
+**`~/.local/state/enil/sock`** —— unix socket（Windows 是 named pipe，見[上面](#windows)），一行一個 JSON 請求，回一行 JSON。
 請求可帶 `id`，回應原樣奉還（同時發多筆才不會對錯）。`history` 的 `before` 給某則
 訊息 id 就取「那則之前」的，用來往前翻頁 —— 注意錨點那則會被重複回傳，呼叫端要去重。
 

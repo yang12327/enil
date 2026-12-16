@@ -1,8 +1,12 @@
 import { connect as netConnect } from "node:net";
 // daemon 與 client 共用的路徑。
-import { copyFileSync, chmodSync, existsSync, mkdirSync, renameSync, unlinkSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { createHash } from "node:crypto";
+import { copyFileSync, chmodSync, existsSync, mkdirSync, realpathSync, renameSync, statSync, unlinkSync } from "node:fs";
+import { homedir, userInfo } from "node:os";
+import { join, win32 } from "node:path";
+
+/** 平台差異都收在這個檔，其他地方只問這個值或呼叫下面的函式。 */
+export const IS_WINDOWS = process.platform === "win32";
 
 /**
  * 這個帳號的狀態目錄。所有東西都掛在這底下，所以換掉它就等於換一個帳號 ——
@@ -15,7 +19,7 @@ import { join } from "node:path";
 const stateHome = process.env.XDG_STATE_HOME || join(homedir(), ".local", "state");
 export const STATE_DIR = process.env.ENIL_STATE_DIR || join(stateHome, "enil");
 export const STATE_FILE = join(STATE_DIR, "state.json");
-export const SOCK = join(STATE_DIR, "sock");
+export const SOCK = sockPaths(STATE_DIR)[0];
 export const MEDIA_DIR = join(STATE_DIR, "media");
 export const STORAGE_FILE = join(STATE_DIR, "storage.json");
 /** 收到的訊息一則一行，只增不刪 —— LINE 伺服器只留約兩週，要長期歷史只能自己存。 */
@@ -28,6 +32,58 @@ export const REMOTE_TOKEN_FILE = join(STATE_DIR, "remote-token");
 export const APNS_FILE = join(STATE_DIR, "apns.json");
 /** 手機 app 登記的推播 token，[{ token, sandbox }]。 */
 export const PUSH_DEVICES_FILE = join(STATE_DIR, "push-devices.json");
+
+/**
+ * daemon 監聽的位置，第一個給用戶端連。Linux／macOS 只有狀態目錄裡的 unix socket。
+ *
+ * Windows 的 node 不能 listen 檔案路徑（EACCES），只能用 named pipe。pipe 不在檔案系統裡，
+ * 不會跟著狀態目錄走，所以名字用資料夾的識別碼（磁碟序號＋檔案編號）：不同資料夾一定不同，
+ * 同一個資料夾不管路徑怎麼寫、誰來開都一樣。不要改成比對路徑字串 —— 大小寫規則自己算不準。
+ *
+ * 預設資料夾另外多一個固定的名字 enil-default。識別碼那條照樣要聽：別的 Windows 使用者開同一個
+ * 資料夾時不會認為它是預設，靠這條才擋得住第二個 daemon（兩個共用一份憑證會互相洗掉）。
+ *
+ * 資料夾還不存在就沒有識別碼，回傳的名字不會有人聽；daemon 要先建好資料夾再呼叫。
+ */
+export function sockPaths(stateDir: string, platform: string = process.platform, home?: string): string[] {
+  if (platform !== "win32") return [join(stateDir, "sock")];
+  const id = folderId(stateDir);
+  if (!id) return [`\\\\.\\pipe\\enil-none-${sha(win32.resolve(stateDir))}`];
+  const own = `\\\\.\\pipe\\enil-${id}`;
+  // 用帳號登記的家目錄，不用 homedir()：後者看 USERPROFILE，改個環境變數「預設」就換人了。
+  const isDefault = id === folderId(join(home ?? userInfo().homedir, ".local", "state", "enil"));
+  return isDefault ? ["\\\\.\\pipe\\enil-default", own] : [own];
+}
+
+function sha(s: string) { return createHash("sha256").update(s).digest("hex").slice(0, 32); }
+
+/** 資料夾的識別碼，不存在就 undefined。少數檔案系統不給檔案編號（0），退回檔案系統回報的真實路徑。 */
+function folderId(dir: string): string | undefined {
+  const st = statSync(dir, { bigint: true, throwIfNoEntry: false });
+  if (!st) return undefined;
+  return st.ino ? `${st.dev.toString(16)}-${st.ino.toString(16)}` : sha(realpathSync.native(dir));
+}
+
+/**
+ * rename 覆蓋。Windows 上目標正被別人開著（讀 state.json 的程式、防毒掃描）時會失敗，
+ * 通常幾十毫秒就放開，所以等一下再試，最多約 0.6 秒；還是不行就照丟。
+ */
+export function replaceFile(from: string, to: string): void {
+  for (let wait = 10; ; wait *= 2) {
+    try {
+      return renameSync(from, to);
+    } catch (err) {
+      const busy = ["EPERM", "EACCES", "EBUSY"].includes((err as NodeJS.ErrnoException).code ?? "");
+      if (!IS_WINDOWS || !busy || wait > 320) throw err;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, wait);
+    }
+  }
+}
+
+/** 展開開頭的 ~。Windows 的人會打 ~\a.png；其他平台的反斜線是合法檔名，不能當分隔符。 */
+export function expandHome(path: string, platform: string = process.platform, home = homedir()): string {
+  return path.replace(platform === "win32" ? /^~(?=[\\/]|$)/ : /^~(?=\/|$)/, () => home);
+}
 
 /**
  * 建好 STATE_DIR，並把舊的 ./storage.json 搬進去。
@@ -64,7 +120,7 @@ export function prepareStorage(cwd = process.cwd()): void {
  */
 export function daemonAlive(): Promise<boolean> {
   return new Promise((resolve) => {
-    const probe = netConnect(SOCK);
+    const probe = netConnect(sockPaths(STATE_DIR).at(-1)!); // 最後一個是資料夾自己的，誰開的都查得到
     probe.on("connect", () => { probe.destroy(); resolve(true); });
     probe.on("error", () => resolve(false));
   });

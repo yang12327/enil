@@ -16,11 +16,10 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import qrcode from "qrcode-terminal";
 import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, readFileSync, openSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { type ChildProcess, execFile } from "node:child_process";
-import { homedir } from "node:os";
 import { basename, join, sep } from "node:path";
 import { callerOf, type Chat, type ChatEvent, Line, type Msg } from "./line.js";
 import { NeedsQrLogin } from "./login.js";
-import { APNS_FILE, ARCHIVE_FILE, MEDIA_DIR, PUSH_DEVICES_FILE, REMOTE_TOKEN_FILE, SOCK, STATE_DIR, STATE_FILE } from "./paths.js";
+import { APNS_FILE, ARCHIVE_FILE, expandHome, IS_WINDOWS, MEDIA_DIR, PUSH_DEVICES_FILE, REMOTE_TOKEN_FILE, replaceFile, sockPaths, STATE_DIR, STATE_FILE } from "./paths.js";
 import { archiveLines, olderFrom, timeIn } from "./archive.js";
 import { activityPayload, apnsPush, voipPush, type ApnsConfig, type PushDevice } from "./apns.js";
 import { isVip, MAC_REPLY_BUTTON, macAlertArgs, setVip, vipAlertArgs, vipList } from "./vip.js";
@@ -82,8 +81,14 @@ function writeState() {
   for (const [chat, dialog] of macAlerts) if (!state.vip.some((a) => a.chat === chat)) dialog?.kill();
   // 先寫暫存再 rename：讀的人（FileView）不會看到寫到一半的檔案。
   const tmp = `${STATE_FILE}.tmp`;
-  writeFileSync(tmp, JSON.stringify(state, null, 2));
-  renameSync(tmp, STATE_FILE);
+  try {
+    writeFileSync(tmp, JSON.stringify(state, null, 2));
+    replaceFile(tmp, STATE_FILE);
+  } catch (err) {
+    // Windows：別的程式一直開著 state.json 就換不掉。少更新一次，下次再寫，不能拖垮 daemon。
+    if (!IS_WINDOWS) throw err;
+    console.warn("state.json 這次沒寫成：", (err as Error).message);
+  }
   syncActivities();
 }
 
@@ -241,7 +246,7 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
   async sendFile(line, req) {
     if (!req.chat || !req.path) throw new Error("缺 chat 或 path");
     // shell 不會幫我們展開 ~，使用者卻一定會這樣打。
-    const path = String(req.path).replace(/^~(?=\/|$)/, homedir());
+    const path = expandHome(String(req.path));
     return await line.sendMedia(req.chat, path);
   },
   // 以下三個是給手機 app 的：它跟 daemon 不在同一台機器上，檔案路徑對它沒有意義。
@@ -777,15 +782,15 @@ function restart(reason: string) {
 const subscribers = new Set<Socket>();
 
 // 只有一個 daemon 能跑。先試著連現有的 socket：連得上代表已經有人在跑。
-async function claimSocket(): Promise<void> {
+async function claimSocket(sock: string): Promise<void> {
   await new Promise<void>((resolve, reject) => {
-    const probe = netConnect(SOCK);
+    const probe = netConnect(sock);
     probe.on("connect", () => {
       probe.destroy();
       reject(new Error("已經有一個 daemon 在跑了（socket 有回應）。"));
     });
     probe.on("error", () => {
-      try { unlinkSync(SOCK); } catch { /* 本來就沒有 */ }
+      try { unlinkSync(sock); } catch { /* 本來就沒有 */ }
       resolve();
     });
   });
@@ -794,6 +799,7 @@ async function claimSocket(): Promise<void> {
 // ------------------------------------------------------------------ 啟動
 
 mkdirSync(STATE_DIR, { recursive: true });
+const [SOCK, ...ALSO] = sockPaths(STATE_DIR); // 要在目錄建好之後算，ALSO 只有 Windows 的預設目錄才有
 // 上一次還沒讀的 VIP 提醒：只放在記憶體的話，daemon 一重開就沒了，而那則訊息已經存檔過，
 // 補抓時也不會再當成新的 —— 提醒就這樣被吞掉。從上次的 state 讀回來。
 try {
@@ -803,7 +809,7 @@ try {
   activitySig = state.vip.map((a) => a.id).join(",");
 } catch { /* 第一次跑，或檔案壞了 */ }
 try {
-  await claimSocket();
+  for (const sock of [SOCK, ...ALSO]) await claimSocket(sock);
 } catch (err) {
   console.error((err as Error).message);
   process.exit(1);
@@ -882,6 +888,7 @@ const onConn = (remote: boolean) => (sock: Socket) => {
 };
 const server = createServer(onConn(false));
 server.listen(SOCK, () => console.log(`👂 ${SOCK}`));
+for (const sock of ALSO) createServer(onConn(false)).listen(sock);
 if (REMOTE_TOKEN) {
   // 開不起來（埠被占）不該拖垮 daemon：本機的消費者照常能用。
   createServer(onConn(true))
