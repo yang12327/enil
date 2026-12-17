@@ -1165,9 +1165,12 @@ let wake: (() => void) | undefined;
  * 有了才讀回上次的資料。啟動只試快取憑證；沒有就停在 idle 等人按登入。
  */
 async function begin() {
+  let said: string | undefined;
   for (let delay = RETRY_MIN_MS; vaultState().error; delay = Math.min(delay * 2, RETRY_MAX_MS)) {
     if (!await opening) break;
-    console.warn(`🔒 ${vaultState().error}（${Math.round(delay / 1000)} 秒後再試）`);
+    const { error } = vaultState();
+    if (error !== said) console.warn(`🔒 ${error}（會自動再試）`); // 同樣的原因只講一次，等一整夜也不洗版
+    said = error;
     showLocked();
     writeState();
     await new Promise<void>((resolve) => { wake = resolve; setTimeout(resolve, delay); });
