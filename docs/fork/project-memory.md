@@ -18,3 +18,8 @@
 - 還沒驗證：登入後的收送訊息與憑證輪替（這次不登入 LINE）、Linux／macOS 實機。
 - 已知限制：推送失效時 daemon 會結束自己，Windows 沒有東西幫忙重開（README 有迴圈寫法）；
   pipe 名稱整台電腦共用，兩個 Windows 使用者都用預設目錄會撞名。
+
+## 自動檢查（2026-12-18）
+
+- `.github/` 跟 `docs/fork/` 一樣只屬於 fork。新增的 `*.test.ts` 會自動被跑到，不用改設定。
+- 只放不碰 LINE 的測試。TUI 用 unix socket，Windows 不能編，所以只跑 macOS、Ubuntu。

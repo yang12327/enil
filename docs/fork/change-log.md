@@ -2,6 +2,11 @@
 
 新的放上面。
 
+## 2026-12-18　自動檢查
+
+- 新增 `.github/workflows/test.yml`（fork 專用，不送回主倉庫）：每次推送在 Windows、macOS、Ubuntu 跑全部 `*.test.ts`，
+  另在 macOS、Ubuntu 跑 TUI 的 `cargo test`。不登入 LINE，不需要 secret。
+
 ## 2026-12-16　pipe 名稱改用資料夾識別碼（QA 退回）
 
 - 程式 commit：`8c85efa`（接在 `6d9a552` 後面，一起送回主倉庫）。
