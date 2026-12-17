@@ -78,7 +78,7 @@ try {
     // 目標被別的程式鎖住（不分享刪除）：放開之後要換得成，不是直接失敗。
     writeFileSync(join(tmp, "c"), "newer");
     const holder = spawn("powershell.exe", ["-NoProfile", "-Command",
-      "$f=[IO.File]::Open($env:LOCK_FILE,'Open','Read','Read');'locked';Start-Sleep -Milliseconds 200;$f.Close()"],
+      "$f=[IO.File]::Open($env:LOCK_FILE,'Open','Read','Read');'locked';[Threading.Thread]::Sleep(200);$f.Close()"],
       { env: { ...process.env, LOCK_FILE: join(tmp, "b") } });
     await once(holder.stdout, "data");
     replaceFile(join(tmp, "c"), join(tmp, "b"));
