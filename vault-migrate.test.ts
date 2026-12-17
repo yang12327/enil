@@ -25,10 +25,12 @@ if (process.env.ENIL_TEST_RING) {
   if (process.env.ENIL_TEST_TTY) process.stdin.isTTY = true;
   const { ENIL_TEST_KILL_AT: killAt, ENIL_TEST_FAIL: fail } = process.env;
   let n = 0;
-  for (const name of ["writeFileSync", "renameSync", "rmSync"] as const) {
+  for (const name of ["writeFileSync", "renameSync", "rmSync", "unlinkSync", "readFileSync"] as const) {
     const real = fs[name] as (...a: any[]) => void;
     (fs as any)[name] = (...args: any[]) => {
-      if (killAt && ++n === Number(killAt)) {
+      // 兩個程式都看到舊的 socket 時，拖慢刪除，讓它們真的撞在一起
+      if (process.env.ENIL_TEST_SLOW && String(args[0]).endsWith("/sock")) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400);
+      if (killAt && name !== "readFileSync" && ++n === Number(killAt)) {
         if (name === "writeFileSync") real(args[0], Buffer.from(args[1], args[2]?.encoding).subarray(0, 40), { ...args[2], encoding: undefined }); // 寫到一半
         process.kill(process.pid, "SIGKILL");
       }
@@ -79,14 +81,14 @@ async function test() {
 
   type Box = ReturnType<typeof box>;
   /** 一個狀態資料夾。keyed：已經有鑰匙（關著），存檔混著各種行；否則是還沒開過的明文。 */
-  function box(keyed = false) {
+  function box(keyed = false, foreign = keyed) {
     const dir = join(root, String(++count));
     const at = (f: string) => join(dir, f);
     mkdirSync(at(join("imports", "removed")), { recursive: true });
     const plain = [msg(1), msg(2, "第二則\n有換行"), msg(3)];
     const torn = Buffer.from('{"id":"4","text":"寫到一半').subarray(0, -1); // 最後一個字也斷掉
     writeFileSync(at("archive.jsonl"), keyed
-      ? Buffer.concat([Buffer.from([plain[0], mine.seal("archive", msg(5)), other.seal("archive", msg(6)), "enil2.abc.xyz", "", plain[1], mine.seal("archive", msg(7)).slice(0, 40), plain[2]].join("\n") + "\n"), torn])
+      ? Buffer.concat([Buffer.from([plain[0], mine.seal("archive", msg(5)), ...(foreign ? [other.seal("archive", msg(6)), "enil2.abc.xyz"] : []), "", plain[1], ...(foreign ? [mine.seal("archive", msg(7)).slice(0, 40)] : []), plain[2]].join("\n") + "\n"), torn])
       : plain.join("\n") + "\n");
     writeFileSync(at("storage.json"), JSON.stringify({ refreshToken: "假憑證" }));
     writeFileSync(at("catchup.json"), JSON.stringify({ gaps: [], missing: [], checked: {} }));
@@ -190,7 +192,7 @@ async function test() {
     assert.deepEqual(readFileSync(b.at("archive.jsonl"), "latin1").split("\n").filter((r) => r && !r.startsWith("enil") && r.includes("}")), []);
   };
   /** 開好的資料夾，關閉的測試從這裡開始。 */
-  async function opened(keyed = false) { const b = box(keyed); await ok(b, "on"); return b; }
+  async function opened(keyed = false) { const b = box(keyed, false); await ok(b, "on"); return b; }
   const copy = (from: Box) => {
     const dir = join(root, String(++count));
     fs.cpSync(from.dir, dir, { recursive: true });
@@ -248,22 +250,124 @@ async function test() {
       const before = view(b);
       const rows = readFileSync(b.at("archive.jsonl"), "latin1").split("\n");
       const r = await ok(b, "on");
-      assert.deepEqual([r.out[0].changed, r.out[0].kept], [3, 1]);
+      assert.deepEqual([r.out[0].changed, r.out[0].kept], [3, 4]); // 別把鑰匙、未來版本、斷掉的密文、斷掉的明文
       const after = readFileSync(b.at("archive.jsonl"), "latin1").split("\n");
       assert.equal(after.length, rows.length);
       for (const i of [1, 2, 3, 4, 6, 8]) assert.equal(after[i], rows[i]); // 不用轉、看不懂的，一個位元組都不動
       assert.deepEqual(view(b), before);
-      const off = await ok(b, "off");
-      assert.deepEqual([off.out[0].changed, off.out[0].kept, cfg(b).on], [4, 3, false]);
-      assert.deepEqual(view(b), before);
+      // 有解不開的密文：不能說關好了，也不動任何檔案
+      const on = snapshot(b);
+      const off = await cli(b, ["disable"], [[/輸入 disable 繼續/, "disable"]]);
+      assert.equal(off.code, 1);
+      assert.match(off.text, /archive\.jsonl：有 3 行解不開（第 3、4、7 行）/);
+      assert.match(off.text, /移到別的資料夾/);
+      assert.doesNotMatch(off.text, /舊版也讀得到/);
+      assert.deepEqual(snapshot(b), on);
+      // 照說明把那幾行移走就關得掉
+      writeFileSync(b.at("archive.jsonl"), after.filter((_, i) => ![2, 3, 6].includes(i)).join("\n"), "latin1");
+      await ok(b, "off");
+      assert.equal(cfg(b).on, false);
+      assert.equal(sealedRows(b, "archive.jsonl"), 0);
     });
 
     await check("開啟時，每一步都強制結束一次", () => killEverywhere(() => box(true), "on", isOn));
     const ready = await opened(true);
     await check("關閉時，每一步都強制結束一次", () => killEverywhere(() => copy(ready), "off", (b) => {
       assert.equal(cfg(b).on, false);
-      assert.equal(sealedRows(b, "archive.jsonl"), 3); // 只剩看不懂的
+      assert.equal(sealedRows(b, "archive.jsonl"), 0);
     }));
+
+    await check("憑證是別把鑰匙加密的：不能說關好了，移走那個檔就關得掉", async () => {
+      const b = await opened();
+      writeFileSync(b.at("storage.json"), other.seal("storage", "{}"));
+      const before = snapshot(b);
+      const r = await ok(b, "off");
+      assert.match(r.out.find((x: any) => basename(x.file) === "storage.json").error, /解不開/);
+      assert.deepEqual(snapshot(b), before);
+      rmSync(b.at("storage.json"));
+      await ok(b, "off");
+      assert.equal(cfg(b).on, false);
+    });
+
+    await check("還沒讀的提醒讀不到、解不開：不當成沒有，停在原本的狀態", async () => {
+      const b = box();
+      const before = snapshot(b);
+      const r = await run(b, "on", { ENIL_TEST_FAIL: "readFileSync state.json" });
+      assert.match(r.text, /還沒讀的提醒/);
+      assert.deepEqual([cfg(b).on, readFileSync(b.at("state.json"), "base64")], [false, before[b.at("state.json")]]);
+      writeFileSync(b.at("state.json"), '{"vip":[{');
+      assert.match((await run(b, "on")).text, /還沒讀的提醒/);
+      assert.equal(readFileSync(b.at("state.json"), "utf8"), '{"vip":[{');
+      rmSync(b.at("state.json")); // 真的沒有這個檔才是沒有
+      await ok(b, "on");
+      for (const bad of [other.seal("state", "[]"), "enil2.abc.xyz"]) {
+        writeFileSync(b.at("state.enc"), bad);
+        const on = snapshot(b);
+        const off = await ok(b, "off");
+        assert.match(off.out.find((x: any) => basename(x.file) === "state.enc").error, /解不開/);
+        assert.deepEqual(snapshot(b), on);
+      }
+      const c = await opened();
+      assert.equal((await ok(c, "off", { ENIL_TEST_FAIL: "readFileSync state.enc" })).out.filter((x: any) => x.error).length, 1);
+      assert.equal(cfg(c).on, true);
+    });
+
+    await check("上次中斷留下的明文：查得到，重跑或重新啟動會清掉，別的檔案不碰", async () => {
+      for (const way of ["cli", "finish"]) {
+        const b = await opened();
+        const left = ["archive.jsonl.tmp", "archive.jsonl.plain-backup-1234567890123.tmp", join("imports", "c.jsonl.tmp"), join("imports", "removed", "a.jsonl.plain-backup.tmp")];
+        const mineOwn = ["archive.jsonl.plain-backup-我的.tmp", "我的.tmp", join("imports", "我的.txt.tmp")];
+        for (const f of [...left, ...mineOwn]) writeFileSync(b.at(f), "中斷的假訊息");
+        writeFileSync(b.at("state.json"), JSON.stringify({ chats: [{ name: "假名字" }], vip: [] }));
+        const status = await cli(b, ["status"]);
+        for (const f of [...left, "state.json"]) assert(status.text.includes(basename(f)), `status 沒有 ${f}\n${status.text}`);
+        if (way === "cli") {
+          const r = await cli(b, ["enable"], [[/輸入 enable 繼續/, "enable"], [/略過請輸入 skip/, "skip"]]);
+          assert.equal(r.code, 0, r.text);
+          assert(!existsSync(b.at("state.json")));
+        } else await ok(b, "finish"); // state.json 由 daemon 自己重寫
+        assert.deepEqual(left.filter((f) => existsSync(b.at(f))), []);
+        assert.deepEqual(mineOwn.filter((f) => !existsSync(b.at(f))), []);
+      }
+      if (process.platform === "win32") return;
+      const b = await opened(); // Linux 開著時是指到記憶體檔案的捷徑
+      writeFileSync(`${b.dir}.memory`, JSON.stringify({ chats: [{ name: "假名字" }], vip: [] }));
+      fs.symlinkSync(`${b.dir}.memory`, b.at("state.json"));
+      fs.appendFileSync(b.at("archive.jsonl"), msg(20) + "\n");
+      await ok(b, "on");
+      assert(fs.lstatSync(b.at("state.json")).isSymbolicLink());
+    });
+
+    await check("重跑時備份鑰匙：在自己這裡匯出，不會連到自己占住的位置", async () => {
+      const b = await opened();
+      fs.appendFileSync(b.at("archive.jsonl"), msg(20) + "\n");
+      const file = join(root, "重跑的.enilkey");
+      const r = await cli(b, ["enable"], [[/輸入 enable 繼續/, "enable"], [/略過請輸入 skip/, file], [/新密碼/, PASS], [/再輸入一次/, PASS]]);
+      assert.equal(r.code, 0, r.text);
+      assert(existsSync(file));
+      isOn(b);
+    });
+
+    await check("同時執行好幾個指令：只有一個能做", async () => {
+      const b = box();
+      if (process.platform !== "win32") { // 上次被強制結束，留下沒人聽的 socket
+        const p = spawn(process.execPath, ["-e", "require('net').createServer().listen(process.argv[1], () => process.kill(process.pid, 'SIGKILL'))", b.at("sock")]);
+        await new Promise((r) => p.once("close", r));
+        assert(existsSync(b.at("sock")));
+      }
+      const all = Array.from({ length: 4 }, () => {
+        const p = spawn(process.execPath, ["--import", "tsx", "--import", "./vault-migrate.test.ts", "vault-cli.ts", "enable", "--store", "keyring"],
+          { cwd: import.meta.dirname, env: env(b, { ENIL_TEST_TTY: "1", ENIL_TEST_SLOW: "1" }) });
+        const x = { p, text: "" };
+        for (const s of [p.stdout, p.stderr]) s.setEncoding("utf8").on("data", (d) => { x.text += d; });
+        return x;
+      });
+      try {
+        for (const end = Date.now() + 30_000; all.some((x) => !/輸入 enable 繼續|還在跑/.test(x.text)) && Date.now() < end;) await new Promise((r) => setTimeout(r, 50));
+        assert.equal(all.filter((x) => /輸入 enable 繼續/.test(x.text)).length, 1, all.map((x) => x.text).join("\n--\n"));
+        assert.equal(all.filter((x) => /還在跑/.test(x.text)).length, 3);
+      } finally { for (const { p } of all) if (p.exitCode === null) { const gone = new Promise((r) => p.once("close", r)); p.kill(); await gone; } }
+    });
 
     await check("用過舊版又混進明文：daemon 啟動時補完", async () => {
       const b = await opened();
@@ -335,10 +439,51 @@ async function test() {
       rmSync(more.at("archive.jsonl"));
       assert.equal((await ok(more, "clean")).out.kept.length, 1);
       assert(existsSync(more.at("archive.jsonl.plain-backup")));
+      assert.equal(fs.readdirSync(bad.at("imports")).filter((f) => f.includes("plain-backup")).length, 0, "匯入的批次自己解得開，不受存檔影響");
       // 條件都到齊
       rebooted(b, "上一次開機");
       assert.match((await ok(b, "finish")).text, /已刪掉.*刪掉不等於清乾淨/);
       assert(!existsSync(plain));
+    });
+
+    await check("匯入批次的明文備份：改對應、撤回都認得同一批；訊息不同就留著", async () => {
+      const b = await opened();
+      const vault = vaultOf(ringKey(b));
+      const write = (f: string, rows: string[]) => writeFileSync(b.at(join("imports", f)), rows.map((r) => vault.seal("import", r) + "\n").join(""));
+      const left = () => readdirSync(b.at("imports"), { recursive: true }).map(String).filter((f) => f.includes("plain-backup")).map((f) => basename(f)).sort();
+      assert.deepEqual(left(), ["a.jsonl.plain-backup", "b.jsonl.plain-backup"]);
+      write("a.jsonl", [HEAD, msg(11)]); // 少一則
+      assert.match((await ok(b, "clean")).out.kept.join(), /a\.jsonl/);
+      assert.deepEqual(left(), ["a.jsonl.plain-backup"]);
+      rmSync(b.at(join("imports", "a.jsonl"))); // 哪裡都沒有這一批
+      assert.equal((await ok(b, "clean")).out.kept.length, 1);
+      write(join("removed", "a.jsonl"), [HEAD.replace('"c1"', '"c2"'), msg(11), msg(12)]); // 改過對應，又撤回
+      writeFileSync(b.at("vault.json"), JSON.stringify({ ...cfg(b), plainBoot: "上一次開機" }));
+      await ok(b, "finish");
+      assert.deepEqual(left(), []);
+    });
+
+    await check("匯入的其中一個資料夾列不出來：另一個照常處理", async () => {
+      const b = box();
+      rmSync(b.at(join("imports", "removed")), { recursive: true });
+      writeFileSync(b.at(join("imports", "removed")), "");
+      const r = await ok(b, "on");
+      assert.equal(r.out.filter((x: any) => x.error).length, 1);
+      assert.equal(sealedRows(b, join("imports", "a.jsonl")), 3);
+      assert.match((await cli(b, ["status"])).text, /a\.jsonl：明文 0 筆，加密 3 筆[\s\S]*讀不了/);
+    });
+
+    await check("查狀態：沒有設定卻有密文、資料夾還不存在", async () => {
+      const b = box(true);
+      rmSync(b.at("vault.json"));
+      const r = await cli(b, ["status"]);
+      assert.equal(r.code, 0);
+      assert.match(r.text, /沒有 vault\.json[\s\S]*import-key/);
+      assert.doesNotMatch(r.text, /都是明文/);
+      const none = { dir: join(root, "沒有"), at: (f: string) => join(root, "沒有", f) };
+      const empty = await cli(none, ["status"]);
+      assert.equal(empty.code, 0, empty.text);
+      assert(!existsSync(none.dir));
     });
 
     await check("五萬則在 Windows 五秒內轉完", async () => {

@@ -144,7 +144,7 @@ if (WORLD) {
     const RING = "data:text/javascript," + encodeURIComponent(`import { readFileSync } from "node:fs";
       export class AsyncEntry {
         constructor(service, id) { this.id = id; }
-        async getPassword() { try { return JSON.parse(readFileSync(process.env.ENIL_TEST_WORLD + ".ring", "utf8"))[this.id]; } catch { return null; } }
+        async getPassword() { await new Promise((r) => setTimeout(r, Number(process.env.ENIL_TEST_RING_MS ?? 0))); try { return JSON.parse(readFileSync(process.env.ENIL_TEST_WORLD + ".ring", "utf8"))[this.id]; } catch { return null; } }
       }`);
     registerHooks({
       resolve: (spec, ctx, next) => spec === "./login.js" ? { url: `${SELF}?fake`, shortCircuit: true, format: "module" }
@@ -217,9 +217,9 @@ async function test() {
         try { return !f.startsWith("world.json") && lstatSync(at(f)).isFile() && readFileSync(at(f)).includes(text); }
         catch (err) { if ((err as NodeJS.ErrnoException).code === "ENOENT") return false; throw err; } // daemon 剛換名的暫存檔
       }),
-      start() {
+      start(extra: object = {}) {
         p = spawn(process.execPath, ["--import", "tsx", "--import", SELF, "daemon.ts"], {
-          cwd: import.meta.dirname, env: { ...process.env, ENIL_STATE_DIR: dir, ENIL_TEST_WORLD: at("world.json"), NODE_NO_WARNINGS: "1", PATH: tools, Path: undefined },
+          cwd: import.meta.dirname, env: { ...process.env, ENIL_STATE_DIR: dir, ENIL_TEST_WORLD: at("world.json"), NODE_NO_WARNINGS: "1", PATH: tools, Path: undefined, ...extra },
         });
         for (const s of [p.stdout!, p.stderr!]) s.on("data", (d) => out += d);
       },
@@ -702,6 +702,19 @@ async function test() {
   {
     const all = span(1, last, now - HOUR, 3);
     const a = account({ messages: all }, all, [], "keyring");
+    await check("補加密還沒做完就按登入：做完才登入", a, async () => {
+      writeFileSync(a.at("archive.jsonl"), readFileSync(a.at("archive.jsonl"), "utf8") + JSON.stringify({ id: "9", chat: c(1), text: "舊版留下的明文", time: 9 }) + "\n");
+      a.start({ ENIL_TEST_RING_MS: "700" });
+      await a.until("開始聽", () => a.out().includes("👂"));
+      await a.until("拿到鑰匙", () => a.state().vault?.status === "ok");
+      assert.equal((await a.ask({ cmd: "login" })).status, "starting");
+      await a.until("登入", () => a.log().includes("list"));
+      assert(!readFileSync(a.at("archive.jsonl"), "utf8").includes("舊版留下的明文"), "還沒補完就登入了");
+    });
+  }
+  {
+    const all = span(1, last, now - HOUR, 3);
+    const a = account({ messages: all }, all, [], "keyring");
     const backup = a.dir + ".enilkey";
     await check("加密開著：啟動時補完明文；金鑰由 daemon 匯出；舊版 TUI 連進來會提醒一次", a, async () => {
       try {
@@ -726,10 +739,10 @@ async function test() {
 
         await a.ask({ cmd: "state" }); // CLI 沒有 viewing，不算
         await a.ask({ cmd: "state", viewing: null, sealed: true });
-        assert.doesNotMatch(a.out(), /TUI 太舊/);
+        assert.doesNotMatch(a.out(), /TUI 可能太舊/);
         for (let i = 0; i < 2; i++) await a.ask({ cmd: "state", viewing: null });
-        assert.equal(a.out().split("TUI 太舊").length, 2);
-        if (process.platform !== "win32") await a.until("通知", () => a.alerts().includes("TUI 太舊"));
+        assert.equal(a.out().split("TUI 可能太舊").length, 2);
+        if (process.platform !== "win32") await a.until("通知", () => a.alerts().includes("TUI 可能太舊"));
       } finally { rmSync(backup, { force: true }); }
     });
   }

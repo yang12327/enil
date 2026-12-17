@@ -20,7 +20,7 @@ const snapshot = () => Object.fromEntries(readdirSync(dir, { recursive: true, wi
 const locked = (code: string) => (err: any) => { assert.equal(err.code, code, err.message); return true; };
 
 if (!scenario) {
-  for (const name of ["off", "on", "mixed", "missing", "nokey", "broken", "passphrase", "noremember", "cli", "unsure", "badcred", "badvip"]) {
+  for (const name of ["off", "on", "mixed", "missing", "nokey", "broken", "passphrase", "noremember", "cli", "unsure", "badcred", "badvip", "stale"]) {
     const state = mkdtempSync(join(tmpdir(), "enil-vault-"));
     const env: NodeJS.ProcessEnv = { ...process.env, ENIL_STATE_DIR: state };
     const r = spawnSync(process.execPath, ["--import", "tsx", import.meta.filename, name], { env, encoding: "utf8", timeout: 120_000 });
@@ -44,7 +44,7 @@ if (!scenario) {
   const { saveKey, writeVault } = await import("./vault-store.js");
   const key = newKey();
   const mine = vaultOf(key);
-  if (!["off", "missing", "broken", "unsure"].includes(scenario)) {
+  if (!["off", "missing", "broken", "unsure", "stale"].includes(scenario)) {
     const store = ["passphrase", "noremember", "cli"].includes(scenario) ? "passphrase" : "keyring";
     writeVault({ ...await saveKey(store, "test", key, { passphrase: PASS }), on: true });
   }
@@ -252,6 +252,17 @@ if (!scenario) {
     assert.deepEqual(f.loadVip(), state().vip);
     const kept = readdirSync(dir).filter((n) => n.startsWith("state.enc.bad-"));
     assert.deepEqual(kept.map((n) => readFileSync(at(n), "utf8")), [foreign]);
+  } else if (scenario === "stale") {
+    // 載入之後、占到位置之前，別的指令開啟了加密：要用最新的設定與憑證
+    writeFileSync(at("storage.json"), '{"refreshToken":"舊的"}');
+    const f = await files();
+    const storage = new f.SafeFileStorage(at("storage.json"));
+    writeVault({ ...await saveKey("keyring", "test", key), on: true });
+    writeFileSync(at("storage.json"), mine.seal("storage", '{"refreshToken":"新的"}'));
+    const opening = f.openVault();
+    assert.equal(f.vaultState().status, "locked", "還在等鑰匙時不能當成沒開加密");
+    assert.equal(await opening, undefined);
+    assert.equal(await storage.get("refreshToken"), "新的");
   } else if (scenario === "cli") {
     // daemon 沒開、又沒有鑰匙：不能印出空的
     writeFileSync(at("archive.jsonl"), mine.seal("archive", JSON.stringify(msg("1"))) + "\n");
