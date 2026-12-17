@@ -209,6 +209,14 @@ async function test() {
     writeFileSync(at("overlay-ok"), ""); // 當成有彈窗在畫，不要真的跳系統通知
     let p: ReturnType<typeof spawn> | undefined;
     let out = "";
+    let began = 0; // 這次啟動之前的輸出不算，上一次的 👂 已經沒人在聽
+    /** 等 daemon 開始聽再連：它先寫 state.json 才開 socket。 */
+    const dial = async (line: string) => {
+      const heard = () => /👂 (.+)\n/.exec(out.slice(began));
+      await a.until("開始聽 socket", () => !!heard());
+      const s = connect(heard()![1].trim(), () => s.write(line + "\n"));
+      return s;
+    };
     const a = {
       dir, at, put, ring, vault,
       /** 改成用開機密碼保管鑰匙。 */
@@ -220,6 +228,7 @@ async function test() {
       /** 狀態目錄裡含有這段文字的檔案（不算假伺服器自己的）。 */
       leaks: (text: string) => (readdirSync(dir, { recursive: true }) as string[]).filter((f) => !f.startsWith("world.json") && lstatSync(at(f)).isFile() && readFileSync(at(f)).includes(text)),
       start() {
+        began = out.length;
         p = spawn(process.execPath, ["--import", "tsx", "--import", SELF, "daemon.ts"], {
           cwd: import.meta.dirname, env: { ...process.env, ENIL_STATE_DIR: dir, ENIL_TEST_WORLD: at("world.json"), NODE_NO_WARNINGS: "1", PATH: tools, Path: undefined },
         });
@@ -238,13 +247,12 @@ async function test() {
       /** 照 socket 的契約問一次，回整個回應。 */
       request: (req: object) => new Promise<any>((resolve, reject) => {
         let buf = "";
-        const s = connect(/👂 (.+)/.exec(out)![1].trim(), () => s.write(JSON.stringify(req) + "\n"));
-        s.on("error", reject).on("data", (d) => {
+        dial(JSON.stringify(req)).then((s) => s.on("error", reject).on("data", (d) => {
           buf += d;
           if (!buf.includes("\n")) return;
           s.destroy();
           resolve(JSON.parse(buf));
-        });
+        }), reject);
       }),
       /** 只要內容，失敗就丟錯。 */
       async ask(req: object) {
@@ -256,11 +264,10 @@ async function test() {
       subscribe() {
         const events: { event: string; data: any }[] = [];
         let buf = "";
-        const s = connect(/👂 (.+)/.exec(out)![1].trim(), () => s.write('{"cmd":"subscribe"}\n'));
-        s.on("error", () => {}).on("data", (d) => {
+        dial('{"cmd":"subscribe"}').then((s) => s.on("error", () => {}).on("data", (d) => {
           buf += d;
           for (let nl; (nl = buf.indexOf("\n")) >= 0; buf = buf.slice(nl + 1)) events.push(JSON.parse(buf.slice(0, nl)));
-        });
+        }), () => {});
         return events;
       },
       state: () => { try { return JSON.parse(readFileSync(at("state.json"), "utf8")); } catch { return {}; } },
