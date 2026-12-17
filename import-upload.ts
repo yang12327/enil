@@ -104,7 +104,7 @@ export function borrow(id: unknown): { name: string; bytes: Buffer; release(done
 }
 
 /** 丟掉，記憶體裡的內容先清成 0。 */
-export function drop(id: string): void {
+function drop(id: string): void {
   if (current?.id !== id) return;
   clearTimeout(current.timer);
   current.bytes.fill(0);
