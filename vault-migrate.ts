@@ -78,6 +78,7 @@ async function convert(purpose: Purpose, path: string, on: boolean, count: boole
     replaceFile(tmp, file);
     return result;
   } catch (err) {
+    if ((err as { timeout?: true }).timeout) { if (tmp) rmSync(tmp, { force: true }); throw err; } // 保管處沒回應：後面的檔也一樣，停下來
     if (isMissing(err) && !tmp) return result; // 沒有這個檔
     if (tmp) try { rmSync(tmp, { force: true }); } catch { /* 下次開頭會再清 */ }
     return { ...result, changed: 0, error: messageOf(err) };
@@ -202,12 +203,21 @@ export async function turnOff(passphrase?: string): Promise<Converted[]> {
   if (blocked.length) return blocked;
   const results = await convertAll(false, false);
   if (results.some((r) => r.error)) return results;
-  if (on) {
-    // 先放好再關：關掉之後 daemon（含舊版）是從 state.json 讀提醒
-    putFile(STATE_FILE, JSON.stringify({ me: null, updatedAt: 0, login: { status: "idle" }, chats: [], vip, missing: [] }, null, 2), true);
-    await updateVault((now) => ({ ...now, on: false }));
+  // 最後幾步失敗也要交回前面的結果：資料檔已經解回了，要讓人知道再跑一次
+  let step = STATE_FILE;
+  try {
+    if (on) {
+      // 先放好再關：關掉之後 daemon（含舊版）是從 state.json 讀提醒
+      putFile(STATE_FILE, JSON.stringify({ me: null, updatedAt: 0, login: { status: "idle" }, chats: [], vip, missing: [] }, null, 2), true);
+      step = join(STATE_DIR, "vault.json");
+      await updateVault((now) => ({ ...now, on: false }));
+    }
+  } catch (err) {
+    return [...results, failed(step, messageOf(err))];
   }
-  for (const f of [VIP_FILE, memoryFile("state.json")]) if (f) rmSync(f, { force: true });
+  for (const f of [VIP_FILE, memoryFile("state.json")]) {
+    try { if (f) rmSync(f, { force: true }); } catch (err) { results.push(failed(f!, `清理沒完成：${messageOf(err)}`)); }
+  }
   return results;
 }
 

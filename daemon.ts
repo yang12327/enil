@@ -27,7 +27,7 @@ import { deleteImport, editImport, importedChats, importedLines, importedView, i
 import { archiveFrom, latest, searchArchive } from "./search.js";
 import { checkCommand } from "./request.js";
 import { loadVip, saveVip, stateHidden, writeStateFile } from "./state-file.js";
-import { exportHeld, openVault, remembered, requireVault, vaultState } from "./vault.js";
+import { exportHeld, limitRefetch, openVault, remembered, requireVault, vaultState } from "./vault.js";
 import { finishMigration } from "./vault-migrate.js";
 import { readVault, VaultError } from "./vault-store.js";
 import { squareChats, squarePage } from "./square.js";
@@ -84,9 +84,16 @@ let wantLogin = false;
 let doneMigrating = () => {};
 /** 撤回、放回、刪掉批次要等補加密做完：不然補加密可能替剛刪掉的那批又留一份明文備份。 */
 const migration = new Promise<void>((resolve) => { doneMigrating = resolve; });
+/** 等補加密最多多久。等不到就請人稍後再試，而且這個指令不再執行：送指令的可能早就放棄了。 */
+const MIGRATION_WAIT_MS = Number(process.env.ENIL_TEST_MIGRATION_WAIT_MS) || 10_000;
+// 補加密時重拿鑰匙最多等多久，不然保管處一直不回，補加密和登入都會卡住
+limitRefetch(Number(process.env.ENIL_TEST_KEY_WAIT_MS) || 15_000);
 const afterMigration = async <T>(run: () => T): Promise<T> => {
   requireVault();
-  await migration;
+  let timer: NodeJS.Timeout | undefined;
+  const ready = await Promise.race([migration.then(() => true), new Promise<boolean>((resolve) => { timer = setTimeout(resolve, MIGRATION_WAIT_MS, false); })]);
+  clearTimeout(timer);
+  if (!ready) throw new Error("正在補轉加密，請稍後再試");
   return run();
 };
 

@@ -950,7 +950,7 @@ async function test() {
     const a = account({ messages: all }, all, [], "keyring");
     await check("補加密還沒做完就按登入：做完才登入", a, async () => {
       writeFileSync(a.at("archive.jsonl"), readFileSync(a.at("archive.jsonl"), "utf8") + JSON.stringify({ id: "9", chat: c(1), text: "舊版留下的明文", time: 9 }) + "\n");
-      a.start({ ENIL_TEST_RING_MS: "700" });
+      a.start({ ENIL_TEST_RING_MS: "700", ENIL_TEST_KEY_WAIT_MS: "9000", ENIL_TEST_MIGRATION_WAIT_MS: "9000" }); // 測試把 10 秒以上的計時縮成 0.2 秒，上限要給在那之下
       await a.until("開始聽", () => a.out().includes("👂"));
       await a.until("拿到鑰匙", () => a.state().vault?.status === "ok");
       assert.equal((await a.ask({ cmd: "login" })).status, "starting");
@@ -965,7 +965,7 @@ async function test() {
       writeFileSync(a.at("archive.jsonl"), readFileSync(a.at("archive.jsonl"), "utf8") + JSON.stringify({ id: "8", chat: c(1), text: "又一則舊版明文", time: 8 }) + "\n");
       mkdirSync(a.at("imports/removed"), { recursive: true });
       writeFileSync(a.at("imports/removed/zz.jsonl"), '{"id":"zz"}\n');
-      a.start({ ENIL_TEST_RING_MS: "700" });
+      a.start({ ENIL_TEST_RING_MS: "700", ENIL_TEST_KEY_WAIT_MS: "9000", ENIL_TEST_MIGRATION_WAIT_MS: "9000" }); // 測試把 10 秒以上的計時縮成 0.2 秒，上限要給在那之下
       await a.until("開始聽", () => a.out().includes("👂"));
       await a.until("拿到鑰匙", () => a.state().vault?.status === "ok");
       const r = await a.request({ cmd: "importDelete", import: "zz" });

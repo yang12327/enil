@@ -97,7 +97,19 @@ export function seal(purpose: Purpose, text: string): string {
 export const holding = (): Vault | undefined => vault;
 
 /** 重新向保管處拿一次，確定鑰匙真的存得住。用開機密碼的不再問一次，用手上這把：它就是從 vault.json 解開的。 */
-export const refetch = async (): Promise<Vault> => vaultOf(cfg!.store === "passphrase" ? key! : await loadKey(cfg!));
+export async function refetch(): Promise<Vault> {
+  if (cfg!.store === "passphrase") return vaultOf(key!);
+  if (!refetchLimit) return vaultOf(await loadKey(cfg!));
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(Object.assign(new VaultError("locked", `保管處 ${refetchLimit! / 1000} 秒沒有回應`), { timeout: true })), refetchLimit);
+  });
+  try { return vaultOf(await Promise.race([loadKey(cfg!), late])); } finally { clearTimeout(timer); }
+}
+
+let refetchLimit: number | undefined;
+/** daemon 補轉時重拿鑰匙最多等多久。指令有人在旁邊按同意，不設。 */
+export const limitRefetch = (ms: number): void => { refetchLimit = ms; };
 
 /** 匯出金鑰備份檔。daemon 開著時由它做：有些保管方式只有它拿得到鑰匙。 */
 export async function exportHeld(file: string, passphrase: string): Promise<void> {

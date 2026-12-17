@@ -207,7 +207,7 @@ function namesIn(dir: string): string[] {
 }
 
 /** 寫一批（或開啟加密時留明文備份）寫到一半留下的暫存檔。只認自己取的名字。 */
-export const BATCH_TMP = /^[0-9a-z]+\.jsonl(?:\.plain-backup(?:-\d{13})?)?\.tmp$/;
+const BATCH_TMP = /^[0-9a-z]+\.jsonl(?:\.plain-backup(?:-\d{13})?)?\.tmp$/;
 
 /** 匯入資料夾裡上次寫到一半的暫存檔。 */
 export const batchLeftovers = (): string[] =>

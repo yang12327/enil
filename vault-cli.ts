@@ -265,6 +265,7 @@ async function runDisable() {
   const results = await turnOff(await askBoot(cfg));
   report(results, "解回");
   const errors = results.filter((r) => r.error);
+  if (errors.length && readVault()?.on === false) throw new Error(`加密已經關閉，舊版也讀得到，但清理沒完成：${errors.map((r) => basename(r.file)).join("、")}。可以自己刪掉，或再執行一次 disable`);
   const done = results.filter((r) => !r.error && r.changed).map((r) => basename(r.file));
   if (done.length && errors.length) throw new Error(`關閉沒做完，加密還開著。已解回：${done.join("、")}；沒完成：${errors.map((r) => basename(r.file)).join("、")}。\n` +
     "排除上面的原因（例如硬碟空間不夠、檔案被占用）後再執行一次 disable。不關了的話，重新啟動 daemon 會把已解回的再加密");
