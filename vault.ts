@@ -54,6 +54,11 @@ export async function openVault({ passphrase, remember = true }: { passphrase?: 
       return undefined;
     }
     if (!now) throw noConfig();
+    if (!vault) { // 載入後設定可能被別的指令換過：還沒拿到鑰匙之前，不能讓人以為沒開
+      cfg = now;
+      why ??= new VaultError("locked", "還在向保管處拿鑰匙");
+      since ??= Date.now();
+    }
     const got = passphrase === undefined && now.store === "passphrase" ? recall(now) ?? await loadKey(now) : await loadKey(now, { passphrase });
     if (passphrase !== undefined) keepInMemory(now, remember ? got : undefined);
     cfg = now;
@@ -89,7 +94,7 @@ export function seal(purpose: Purpose, text: string): string {
 }
 
 /** 手上的鑰匙。沒開加密、也沒有加密過的內容時沒有。 */
-export const holding = (): { vault: Vault } | undefined => vault && { vault };
+export const holding = (): Vault | undefined => vault;
 
 /** 重新向保管處拿一次，確定鑰匙真的存得住。用開機密碼的不再問一次，用手上這把：它就是從 vault.json 解開的。 */
 export const refetch = async (): Promise<Vault> => vaultOf(cfg!.store === "passphrase" ? key! : await loadKey(cfg!));

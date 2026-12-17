@@ -6,30 +6,33 @@
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { basename, join } from "node:path";
-import { readArchive, unreadableLines } from "./archive.js";
+import { basename, dirname, join } from "node:path";
 import { ARCHIVE_FILE, IS_WINDOWS, replaceFile, STATE_DIR, STATE_FILE } from "./paths.js";
-import { loadVip, putFile, VIP_FILE } from "./state-file.js";
-import { DATA_FILES, importFiles, scanSealed } from "./vault-backup.js";
+import { movableVip, plainState, putFile, VIP_FILE } from "./state-file.js";
+import { DATA_FILES, IMPORT_DIRS, importFiles, scanSealed } from "./vault-backup.js";
 import { keyId, newKey, vaultOf, type Purpose, type Vault } from "./vault-format.js";
-import { holding, isSealed, memoryFile, openText, openVault, refetch } from "./vault.js";
+import { holding, isSealed, memoryFile, openVault, refetch } from "./vault.js";
 import { loadKey, readKeyFile, readVault, saveKey, updateVault, withVaultLock, writeVault, type StoreName, type StoreOpts, type VaultConfig } from "./vault-store.js";
 
 const isMissing = (err: unknown) => (err as NodeJS.ErrnoException).code === "ENOENT";
+const messageOf = (err: unknown) => (err as Error).message;
 
 /** 一個檔轉換的結果。kept：看不懂、原樣留著的行數。error：沒轉成，原檔沒動。 */
 export interface Converted { file: string; changed: number; kept: number; error?: string }
+const failed = (file: string, error: string): Converted => ({ file, changed: 0, kept: 0, error });
 
 // ------------------------------------------------------------------ 轉一個檔
 
 // 一個字元一個位元組：寫到一半斷掉的中文字也要原封不動留著，轉成 utf8 就變樣了。
 const textOf = (row: string) => Buffer.from(row, "latin1").toString();
 const rawOf = (text: string) => Buffer.from(text).toString("latin1");
+const byLine = (purpose: Purpose) => purpose === "archive" || purpose === "import";
 /** archive、imports 一行一筆，其他整個檔案是一筆。 */
 const rowsOf = (purpose: Purpose, raw: Buffer) => {
   const all = raw.toString("latin1");
-  return purpose === "archive" || purpose === "import" ? all.split("\n") : [all];
+  return byLine(purpose) ? all.split("\n") : [all];
 };
+const opens = (vault: Vault, purpose: Purpose, row: string) => { try { vault.open(purpose, row); return true; } catch { return false; } };
 
 /** 換成另一種寫法。已經是了、或看不懂，就回 undefined。 */
 function turn(vault: Vault, purpose: Purpose, row: string, on: boolean): string | undefined {
@@ -44,7 +47,8 @@ function turn(vault: Vault, purpose: Purpose, row: string, on: boolean): string 
   }
 }
 
-async function convert(purpose: Purpose, path: string, on: boolean): Promise<Converted> {
+/** count：連原本就是密文、卻解不開的也算進 kept（要多解一次，daemon 啟動時不做）。 */
+async function convert(purpose: Purpose, path: string, on: boolean, count: boolean): Promise<Converted> {
   const result: Converted = { file: path, changed: 0, kept: 0 };
   let tmp: string | undefined;
   try {
@@ -52,11 +56,11 @@ async function convert(purpose: Purpose, path: string, on: boolean): Promise<Con
     rmSync(`${file}.tmp`, { force: true }); // 上次中斷留下的
     const old = readFileSync(file);
     const before = rowsOf(purpose, old);
-    const { vault } = holding()!;
+    const vault = holding()!;
     const after = before.map((row) => {
       const next = turn(vault, purpose, row, on);
       if (next !== undefined) result.changed++;
-      else if (row && isSealed(row) !== on) result.kept++;
+      else if (row && (isSealed(row) !== on || (count && !opens(vault, purpose, row)))) result.kept++;
       return next ?? row;
     });
     if (!result.changed) return result;
@@ -67,44 +71,81 @@ async function convert(purpose: Purpose, path: string, on: boolean): Promise<Con
     const same = back.length === before.length && back.every((row, i) =>
       row === before[i] || (on ? rawOf(check.open(purpose, row)) === before[i] : rawOf(check.open(purpose, before[i])) === row));
     if (!same) throw new Error("寫好的新檔讀回來跟原本不一樣");
-    if (on && purpose === "archive") await keepPlain(old);
+    if (on && byLine(purpose)) await keepPlain(path, old);
     if (!readFileSync(file).equals(old)) throw new Error("轉換的時候檔案被別的程式改過");
     replaceFile(tmp, file);
     return result;
   } catch (err) {
     if (isMissing(err) && !tmp) return result; // 沒有這個檔
     if (tmp) try { rmSync(tmp, { force: true }); } catch { /* 下次開頭會再清 */ }
-    return { ...result, changed: 0, error: (err as Error).message };
+    return { ...result, changed: 0, error: messageOf(err) };
   }
 }
 
-/** 每個檔各自轉，一個沒過不影響其他的。 */
-async function convertAll(on: boolean): Promise<Converted[]> {
+/** 會加密的檔案，不含 state.enc（提醒另外搬）。讀不了的資料夾放進 errors。 */
+function files(errors: Converted[]): [Purpose, string][] {
+  const imports = importFiles((dir, err) => errors.push(failed(dir, messageOf(err))));
+  return [...DATA_FILES.filter(([p]) => p !== "state"), ...imports.map((f): [Purpose, string] => ["import", f])];
+}
+
+/** 先清掉上次中斷留下的，再每個檔各自轉，一個沒過不影響其他的。 */
+async function convertAll(on: boolean, count: boolean): Promise<Converted[]> {
+  const results = clearLeftovers();
+  for (const [purpose, file] of files(results)) results.push(await convert(purpose, file, on, count));
+  return results;
+}
+
+/** 關閉之前先看：有解不開的密文、或提醒讀不到，就一個檔都不動。 */
+function unopenable(vault: Vault): Converted[] {
   const results: Converted[] = [];
-  for (const [purpose, file] of DATA_FILES) if (purpose !== "state") results.push(await convert(purpose, file, on));
-  try {
-    for (const file of importFiles()) results.push(await convert("import", file, on));
-  } catch (err) {
-    results.push({ file: join(STATE_DIR, "imports"), changed: 0, kept: 0, error: (err as Error).message });
+  for (const [purpose, file] of [...files(results), ["state", VIP_FILE] as [Purpose, string]]) {
+    try {
+      const rows = rowsOf(purpose, readFileSync(file));
+      const bad = rows.flatMap((row, i) => isSealed(row) && !opens(vault, purpose, row) ? [i + 1] : []);
+      if (!bad.length) continue;
+      const where = byLine(purpose) ? `有 ${bad.length} 行解不開（第 ${bad.slice(0, 10).join("、")}${bad.length > 10 ? " …" : ""} 行）` : "整個檔案解不開";
+      results.push(failed(file, where));
+    } catch (err) {
+      if (!isMissing(err)) results.push(failed(file, `讀不了：${messageOf(err)}`));
+    }
   }
   return results;
 }
 
 /** 各檔還有幾行明文、幾行加密過的。不用鑰匙。 */
 export function countRows(): { file: string; plain: number; sealed: number; error?: string }[] {
-  const count = (purpose: Purpose, file: string) => {
+  const errors: Converted[] = [];
+  const counted = files(errors).concat([["state", VIP_FILE]]).flatMap(([purpose, file]) => {
     try {
       const rows = rowsOf(purpose, readFileSync(file)).filter(Boolean);
       const sealed = rows.filter(isSealed).length;
       return [{ file, plain: rows.length - sealed, sealed }];
     } catch (err) {
-      return isMissing(err) ? [] : [{ file, plain: 0, sealed: 0, error: (err as Error).message }];
+      return isMissing(err) ? [] : [{ file, plain: 0, sealed: 0, error: messageOf(err) }];
     }
-  };
-  let batches: string[] = [];
-  const failed = [];
-  try { batches = importFiles(); } catch (err) { failed.push({ file: join(STATE_DIR, "imports"), plain: 0, sealed: 0, error: (err as Error).message }); }
-  return [...DATA_FILES.flatMap(([purpose, file]) => count(purpose, file)), ...batches.flatMap((file) => count("import", file)), ...failed];
+  });
+  return [...counted, ...errors.map(({ file, error }) => ({ file, plain: 0, sealed: 0, error }))];
+}
+
+// ------------------------------------------------------------------ 中斷留下的暫存檔
+
+// 只認得自己取的名字，名稱完全相符才算。vault.json 的暫存檔裡沒有明文，別的程式可能正在寫，不碰。
+const BACKUP = String.raw`\.plain-backup(?:-\d{13})?`;
+const OWN_TMP = new RegExp(String.raw`^(?:(?:storage|catchup|state)\.json|state\.enc|archive\.jsonl(?:${BACKUP})?)\.tmp$`);
+const IMPORT_TMP = new RegExp(String.raw`^[0-9a-z]+\.jsonl(?:${BACKUP})?\.tmp$`);
+
+const listOf = (dir: string) => { try { return readdirSync(dir); } catch { return []; } };
+
+/** 上次中斷留下的暫存檔，可能是明文。 */
+export const leftovers = (): string[] => [
+  ...listOf(STATE_DIR).filter((f) => OWN_TMP.test(f)).map((f) => join(STATE_DIR, f)),
+  ...IMPORT_DIRS.flatMap((dir) => listOf(dir).filter((f) => IMPORT_TMP.test(f)).map((f) => join(dir, f))),
+];
+
+function clearLeftovers(): Converted[] {
+  return leftovers().flatMap((f) => {
+    try { rmSync(f, { force: true }); return []; } catch (err) { return [failed(f, `上次中斷留下的暫存檔刪不掉：${messageOf(err)}`)]; }
+  });
 }
 
 // ------------------------------------------------------------------ 開與關
@@ -129,32 +170,38 @@ export async function turnOn(passphrase?: string): Promise<Converted[]> {
   if (!cfg.on) {
     // 還沒讀的提醒要在打開之前搬好：打開之後 daemon 一啟動就會換掉 state.json
     const vault = vaultOf(await loadKey(cfg, { passphrase }));
-    const vip = JSON.stringify(loadVip());
+    const vip = JSON.stringify(movableVip(STATE_FILE));
     putFile(VIP_FILE, vault.seal("state", vip), true);
     if (vault.open("state", readFileSync(VIP_FILE, "utf8")) !== vip) throw new Error("還沒讀的提醒寫好後讀回來不一樣，沒有開啟");
     await updateVault((now) => ({ ...now, on: true }));
   }
-  const failed = await openVault({ passphrase, remember: false });
-  if (failed) throw failed;
-  const results = await convertAll(true);
+  const opened = await openVault({ passphrase, remember: false });
+  if (opened) throw opened;
+  const results = await convertAll(true, true);
   try {
-    for (const f of [`${STATE_FILE}.tmp`, STATE_FILE]) rmSync(f, { force: true }); // 有聊天室名稱與預覽。daemon 啟動會重寫
+    if (plainState()) rmSync(STATE_FILE); // 有聊天室名稱與預覽。daemon 啟動會重寫；Linux 指到記憶體的捷徑不動
   } catch (err) {
-    results.push({ file: STATE_FILE, changed: 0, kept: 0, error: (err as Error).message });
+    results.push(failed(STATE_FILE, messageOf(err)));
   }
   return results;
 }
 
-/** 解回明文，全部轉完才關掉。鑰匙留著。 */
+/** 解回明文，全部解得回來才動手、全部轉完才關掉。鑰匙留著。 */
 export async function turnOff(passphrase?: string): Promise<Converted[]> {
-  const failed = await openVault({ passphrase, remember: false });
-  if (failed) throw failed;
-  if (!holding()) return []; // 已經關著，也沒有加密過的內容
-  const results = await convertAll(false);
+  const opened = await openVault({ passphrase, remember: false });
+  if (opened) throw opened;
+  const vault = holding();
+  if (!vault) return clearLeftovers(); // 已經關著，也沒有加密過的內容
+  const on = readVault()!.on;
+  const blocked = unopenable(vault);
+  let vip: object[] = [];
+  if (on && !blocked.some((r) => r.file === VIP_FILE)) { // 已經說過讀不了就不再說一次
+    try { vip = movableVip(VIP_FILE, (text) => vault.open("state", text)); } catch (err) { blocked.push(failed(VIP_FILE, messageOf(err))); }
+  }
+  if (blocked.length) return blocked;
+  const results = await convertAll(false, false);
   if (results.some((r) => r.error)) return results;
-  if (readVault()!.on) {
-    const vip = loadVip();
-    if (!vip) throw new Error("上次還沒讀的提醒現在讀不到，加密還開著。請再執行一次");
+  if (on) {
     // 先放好再關：關掉之後 daemon（含舊版）是從 state.json 讀提醒
     putFile(STATE_FILE, JSON.stringify({ me: null, updatedAt: 0, login: { status: "idle" }, chats: [], vip, missing: [] }, null, 2), true);
     await updateVault((now) => ({ ...now, on: false }));
@@ -165,50 +212,66 @@ export async function turnOff(passphrase?: string): Promise<Converted[]> {
 
 // ------------------------------------------------------------------ 舊的明文備份
 
-const PLAIN = `${basename(ARCHIVE_FILE)}.plain-backup`;
+const BACKUP_NAME = new RegExp(String.raw`^(archive\.jsonl|[0-9a-z]+\.jsonl)${BACKUP}$`);
 
-/** 存檔轉換前留下的明文，舊到新。 */
-export const plainBackups = (): string[] => readdirSync(STATE_DIR)
-  .filter((f) => f.startsWith(PLAIN) && !f.endsWith(".tmp")).sort().map((f) => join(STATE_DIR, f));
+/** 轉換前留下的明文：存檔在資料夾裡，匯入的在批次旁邊。舊到新。 */
+export const plainBackups = (): string[] => [STATE_DIR, ...IMPORT_DIRS].flatMap((dir) =>
+  listOf(dir).filter((f) => BACKUP_NAME.test(f) && (dir !== STATE_DIR) !== f.startsWith("archive.")).sort().map((f) => join(dir, f)));
 
+let boot: string | undefined | null = null;
 /** 這次開機的編號，重開機才會變。不用時間算：對時會讓它看起來像重開過。問不出來是 undefined。 */
 export function bootId(): string | undefined {
+  if (boot !== null) return boot;
   try {
-    if (process.platform === "linux") return readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+    if (process.platform === "linux") return boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
     const [cmd, ...args] = IS_WINDOWS
       ? [join(process.env.SystemRoot ?? "C:\\Windows", "System32", "reg.exe"), "query", "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management\\PrefetchParameters", "/v", "BootId"]
       : ["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"];
     const out = execFileSync(cmd, args, { encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "ignore"] });
-    return (IS_WINDOWS ? /0x[0-9a-f]+/i.exec(out)?.[0] : out.trim()) || undefined;
+    return boot = (IS_WINDOWS ? /0x[0-9a-f]+/i.exec(out)?.[0] : out.trim()) || undefined;
   } catch {
-    return undefined;
+    return boot = undefined;
   }
 }
 
-async function keepPlain(old: Buffer): Promise<void> {
+/** 在原檔旁邊留一份。同樣的內容已經留過就不再留。 */
+async function keepPlain(path: string, old: Buffer): Promise<void> {
   // 先記是哪次開機留的再留：反過來的話中間斷掉，舊的紀錄會讓它被當成重開機過、提早刪掉
-  await updateVault((now) => ({ ...now, plainBoot: bootId() }));
-  const had = plainBackups();
+  if (readVault()?.plainBoot !== bootId()) await updateVault((now) => ({ ...now, plainBoot: bootId() }));
+  const had = plainBackups().filter((f) => dirname(f) === dirname(path) && basename(f).startsWith(`${basename(path)}.`));
   if (had.some((f) => readFileSync(f).equals(old))) return; // 上次做到這裡中斷
-  const file = join(STATE_DIR, had.length ? `${PLAIN}-${Date.now()}` : PLAIN);
-  rmSync(`${file}.tmp`, { force: true });
+  const file = `${path}.plain-backup${had.length ? `-${Date.now()}` : ""}`;
   writeFileSync(`${file}.tmp`, old, { mode: 0o600, flag: "wx", flush: true });
   renameSync(`${file}.tmp`, file);
 }
 
-/** 備份裡的每一行現在的存檔都有才刪。回傳刪了哪些、留下哪些。要先有鑰匙。 */
-export function dropPlain(): { dropped: string[]; kept: string[] } {
-  const lines = new Set(readArchive()); // 沒有存檔是空的，那樣備份就是唯一的一份，全部留著
-  const rows = new Set(lines.size ? rowsOf("archive", readFileSync(ARCHIVE_FILE)) : []);
-  const has = (row: string) => {
-    if (rows.has(row)) return true;
-    try { return lines.has(openText("archive", textOf(row))); } catch { return false; }
-  };
+/**
+ * 備份裡的每一則現在的檔案都有才刪，匯入的不比第一行（改對應只動第一行），撤回的到 removed/ 找同一批。
+ * auto：daemon 自動刪的，現在的檔案還要每一行都解得開。回傳刪了哪些、留下哪些。要先有鑰匙（關著的話不用）。
+ */
+export function dropPlain(auto = false): { dropped: string[]; kept: string[] } {
+  const vault = holding();
   const result = { dropped: [] as string[], kept: [] as string[] };
-  for (const file of plainBackups()) {
-    const safe = rowsOf("archive", readFileSync(file)).every((row) => !row || has(row));
-    if (safe) rmSync(file);
-    (safe ? result.dropped : result.kept).push(file);
+  for (const backup of plainBackups()) {
+    const name = basename(backup).replace(/\.plain-backup(?:-\d+)?$/, "");
+    const purpose: Purpose = name === basename(ARCHIVE_FILE) ? "archive" : "import";
+    const skip = purpose === "import" ? 1 : 0;
+    let safe = false;
+    for (const file of purpose === "archive" ? [ARCHIVE_FILE] : IMPORT_DIRS.map((dir) => join(dir, name))) {
+      let rows: string[];
+      try { rows = rowsOf(purpose, readFileSync(file)).slice(skip); } catch { continue; }
+      const now = new Set<string>();
+      let bad = 0;
+      for (const row of rows) {
+        now.add(row);
+        if (!isSealed(row)) continue;
+        try { now.add(rawOf(vault!.open(purpose, row))); } catch { bad++; }
+      }
+      safe = (!auto || !bad) && rowsOf(purpose, readFileSync(backup)).slice(skip).every((row) => !row || now.has(row));
+      break;
+    }
+    if (safe) rmSync(backup);
+    (safe ? result.dropped : result.kept).push(backup);
   }
   return result;
 }
@@ -219,25 +282,23 @@ export const NOT_WIPED = "刪掉不等於清乾淨：硬碟（尤其是 SSD）�
 export async function finishMigration(): Promise<void> {
   try {
     if (!readVault()?.on || !holding()) return;
-    for (const { file, changed, error } of await convertAll(true)) {
+    for (const { file, changed, error } of await convertAll(true, false)) {
       if (error) console.warn(`⚠️  ${basename(file)} 還有明文，這次沒轉成，下次啟動再試：${error}`);
       else if (changed) console.log(`🔒 ${basename(file)} 補加密了 ${changed} 筆`);
     }
     const left = plainBackups();
     if (!left.length) return;
-    const boot = bootId();
     const { plainBoot } = readVault()!;
-    readArchive();
-    if (!boot || !plainBoot || plainBoot === boot || unreadableLines()) {
-      if (boot && !plainBoot) await updateVault((now) => ({ ...now, plainBoot: boot }));
-      const when = unreadableLines() ? "存檔有幾行解不開，所以不會自動刪" : boot ? "重開機後確認存檔都解得開，就會自動刪掉" : "這台查不出有沒有重開機，不會自動刪";
-      console.warn(`⚠️  還留著開啟加密前的明文存檔（${left.join("、")}），${when}。要現在刪，請停掉 daemon 後執行 vault-cli.ts clean`);
+    if (!bootId() || !plainBoot || plainBoot === bootId()) {
+      if (bootId() && !plainBoot) await updateVault((now) => ({ ...now, plainBoot: bootId() }));
+      const when = bootId() ? "重開機後確認都解得開，就會自動刪掉" : "這台查不出有沒有重開機，不會自動刪";
+      console.warn(`⚠️  還留著開啟加密前的明文（${left.join("、")}），${when}。要現在刪，請停掉 daemon 後執行 vault-cli.ts clean`);
       return;
     }
-    const { dropped, kept } = dropPlain();
-    if (dropped.length) console.log(`🧹 已刪掉開啟加密前的明文存檔：${dropped.join("、")}。${NOT_WIPED}`);
-    if (kept.length) console.warn(`⚠️  明文備份裡有現在的存檔沒有的內容，沒有刪，請自己看過：${kept.join("、")}`);
+    const { dropped, kept } = dropPlain(true);
+    if (dropped.length) console.log(`🧹 已刪掉開啟加密前的明文：${dropped.join("、")}。${NOT_WIPED}`);
+    if (kept.length) console.warn(`⚠️  這些明文備份沒有刪：${kept.join("、")}。可能是現在的檔案有幾行解不開，或備份裡有現在沒有的內容，請自己看過`);
   } catch (err) {
-    console.warn("⚠️  檢查剩下的明文時出錯，下次啟動再試：", (err as Error).message);
+    console.warn("⚠️  檢查剩下的明文時出錯，下次啟動再試：", messageOf(err));
   }
 }

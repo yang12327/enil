@@ -11,7 +11,7 @@
 //
 // socket 與 state 在「登入之前」就先建立：headless 跑的時候，QR 沒有終端機可印，
 // 必須透過 state 交給 UI 顯示，否則第一次登入根本做不到。
-import { createServer, connect as netConnect, type Socket } from "node:net";
+import { createServer, type Socket } from "node:net";
 import { createHash, timingSafeEqual } from "node:crypto";
 import qrcode from "qrcode-terminal";
 import { chmodSync, closeSync, existsSync, mkdirSync, readFileSync, openSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
@@ -20,7 +20,7 @@ import { basename, join, sep } from "node:path";
 import { callerOf, type Chat, type ChatEvent, Line, type Msg } from "./line.js";
 import { NeedsQrLogin } from "./login.js";
 import { Backlog, type Last, type Latest, type Missing, within } from "./catchup.js";
-import { APNS_FILE, CATCHUP_FILE, expandHome, IS_WINDOWS, MEDIA_DIR, PUSH_DEVICES_FILE, REMOTE_TOKEN_FILE, sockPaths, STATE_DIR } from "./paths.js";
+import { APNS_FILE, CATCHUP_FILE, expandHome, IS_WINDOWS, listenAlone, MEDIA_DIR, PUSH_DEVICES_FILE, REMOTE_TOKEN_FILE, sockPaths, STATE_DIR } from "./paths.js";
 import { appendArchive, archiveLines, olderFrom, readArchive, timeIn, unreadableLines } from "./archive.js";
 import { archiveFrom, searchArchive } from "./search.js";
 import { checkCommand } from "./request.js";
@@ -73,6 +73,12 @@ let backlog: Backlog;
 let restored = false;
 /** 上次還沒讀的提醒讀回來了沒。暫時讀不到時，每次寫 state 再試一次。 */
 let vipLoaded = false;
+/** 等鑰匙時叫醒 begin() 的等待。 */
+let wake: (() => void) | undefined;
+let opening: ReturnType<typeof openVault>;
+/** 啟動時的補加密做完了沒。之前有人按登入就先記著，做完才登入。 */
+let migrated = false;
+let wantLogin = false;
 
 let state: State = {
   me: null,
@@ -189,7 +195,8 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
   async login() {
     if (line) return { status: "ok" };
     requireVault();
-    void startLogin(true);
+    if (!migrated) wantLogin = true; // 存檔還在補加密，登入後馬上會寫，做完再開始
+    else void startLogin(true);
     return { status: "starting" };
   },
   async chats(line, req) {
@@ -702,11 +709,11 @@ const VIEWING_TTL_MS = 25_000;
 let viewing: { chat: string; until: number } | undefined;
 
 let toldOldTui = false;
-/** 舊版的 TUI 自己讀存檔，加密後只會顯示找不到。它的心跳沒有 sealed，看到就提醒更新，一次啟動只講一次。 */
+/** 舊版的 TUI 自己讀存檔，加密後會找不到。心跳沒有 sealed 只代表它沒回報版本，所以請人確認，一次啟動只講一次。 */
 function warnOldTui() {
   if (toldOldTui || vaultState().status === "off") return;
   toldOldTui = true;
-  const [title, text] = ["enil 的 TUI 太舊", "這個版本讀不了加密過的存檔，搜尋會顯示找不到。請重新編譯 TUI。"];
+  const [title, text] = ["enil 的 TUI 可能太舊", "它沒有回報版本，可能讀不了加密過的存檔。請確認 TUI 是最新版。"];
   console.warn(`⚠️  ${title}：${text}`);
   const [cmd, args] = process.platform === "darwin"
     ? ["osascript", ["-e", `display notification "${text}" with title "${title}"`]] : ["notify-send", [title, text]];
@@ -924,21 +931,6 @@ const subscribers = new Set<Socket>();
 // { event: "archive", data: 那一行 }。跟 subscribers 分開：這裡含 OpenChat，舊的訂閱者不該突然收到。
 const followers = new Map<Socket, string | undefined>();
 
-// 只有一個 daemon 能跑。先試著連現有的 socket：連得上代表已經有人在跑。
-async function claimSocket(sock: string): Promise<void> {
-  await new Promise<void>((resolve, reject) => {
-    const probe = netConnect(sock);
-    probe.on("connect", () => {
-      probe.destroy();
-      reject(new Error("已經有一個 daemon 在跑了（socket 有回應）。"));
-    });
-    probe.on("error", () => {
-      try { unlinkSync(sock); } catch { /* 本來就沒有 */ }
-      resolve();
-    });
-  });
-}
-
 // ------------------------------------------------------------------ 啟動
 
 mkdirSync(STATE_DIR, { recursive: true });
@@ -959,29 +951,6 @@ function restore() {
   state.missing = backlog.missing;
   restored = true;
 }
-/** 拿鑰匙最多擋住啟動多久。系統保管處可能正在等人按同意。 */
-const VAULT_WAIT_MS = 5_000;
-let opening = openVault(); // 沒開加密就馬上好
-await Promise.race([opening, new Promise((resolve) => setTimeout(resolve, VAULT_WAIT_MS))]);
-/** 還在等鑰匙就說明原因，不然 state 看起來像正在登入。 */
-const showLocked = () => { state.login = { status: "idle", error: vaultState().error }; };
-if (vaultState().error) showLocked();
-else restore();
-try {
-  for (const sock of [SOCK, ...ALSO]) await claimSocket(sock);
-} catch (err) {
-  console.error((err as Error).message);
-  process.exit(1);
-}
-clearQr();
-writeState();
-
-// 心跳。state.json 的 updatedAt 是消費者判斷「daemon 還活著」的唯一依據
-// （omarchy 面板超過三分鐘就顯示 DAEMON OFFLINE）。原本只有登入成功後的 resync
-// 會定期寫，於是卡在 idle 等人登入時反而看起來像死了 —— 面板因此把登入鈕藏起來，
-// 就再也登不進去。心跳要跟登入狀態無關。
-setInterval(writeState, RESYNC_MS);
-
 // 手機 app 的入口：同一套協定走 TCP。只聽 127.0.0.1，對 tailnet 開放交給 `tailscale serve --tcp`，
 // 這樣 daemon 不必知道 Tailscale 的位址，也不會因為 tailscaled 還沒起來就綁不上。
 // unix socket 靠檔案權限擋人；TCP 沒有那層，所以第一筆必須是 { cmd: "auth", token }。
@@ -1053,15 +1022,41 @@ const onConn = (remote: boolean) => (sock: Socket) => {
   sock.on("error", () => { /* client 斷線不是 daemon 的問題 */ });
   sock.on("close", () => { subscribers.delete(sock); followers.delete(sock); });
 };
+// 只有一個 daemon 能跑，開關加密的指令也占著同一個位置。占到之後才讀設定、憑證與提醒：在那之前讀的可能被指令換掉了。
+// 先占資料夾自己的那條（指令占的是它），Windows 的預設資料夾再多聽一條給用戶端。
 const server = createServer(onConn(false));
-server.listen(SOCK, () => console.log(`👂 ${SOCK}`));
-for (const sock of ALSO) createServer(onConn(false)).listen(sock);
+try {
+  for (const sock of [...ALSO, SOCK]) await listenAlone(sock === SOCK ? server : createServer(onConn(false)), sock);
+} catch (err) {
+  if ((err as NodeJS.ErrnoException).code !== "EADDRINUSE") throw err;
+  console.error("已經有一個 daemon 在跑了，或另一個視窗正在執行加密的指令。");
+  process.exit(1);
+}
+console.log(`👂 ${SOCK}`);
 if (REMOTE_TOKEN) {
   // 開不起來（埠被占）不該拖垮 daemon：本機的消費者照常能用。
   createServer(onConn(true))
     .on("error", (e) => console.warn("手機入口開不起來：", e.message))
     .listen(REMOTE_PORT, "127.0.0.1", () => console.log(`📱 127.0.0.1:${REMOTE_PORT}`));
 }
+
+
+/** 拿鑰匙最多擋住啟動多久。系統保管處可能正在等人按同意。 */
+const VAULT_WAIT_MS = 5_000;
+opening = openVault(); // 沒開加密就馬上好
+await Promise.race([opening, new Promise((resolve) => setTimeout(resolve, VAULT_WAIT_MS))]);
+/** 還在等鑰匙就說明原因，不然 state 看起來像正在登入。 */
+const showLocked = () => { state.login = { status: "idle", error: vaultState().error }; };
+if (vaultState().error) showLocked();
+else restore();
+clearQr();
+writeState();
+
+// 心跳。state.json 的 updatedAt 是消費者判斷「daemon 還活著」的唯一依據
+// （omarchy 面板超過三分鐘就顯示 DAEMON OFFLINE）。原本只有登入成功後的 resync
+// 會定期寫，於是卡在 idle 等人登入時反而看起來像死了 —— 面板因此把登入鈕藏起來，
+// 就再也登不進去。心跳要跟登入狀態無關。
+setInterval(writeState, RESYNC_MS);
 
 /**
  * 登入分兩種，只有一種可以自動做：
@@ -1211,8 +1206,6 @@ setInterval(async () => {
   }
 }, RESYNC_MS);
 
-/** 等鑰匙時叫醒下面的等待。 */
-let wake: (() => void) | undefined;
 /**
  * 沒有鑰匙就讀不到憑證與存檔：不登入、不產生 QR、不寫檔，隔一陣子再試（systemd、系統保管處可能比 daemon 晚準備好）。
  * 有了才讀回上次的資料。啟動只試快取憑證；沒有就停在 idle 等人按登入。
@@ -1232,7 +1225,8 @@ async function begin() {
   if (!restored) restore();
   await finishMigration();
   seedKnownFromArchive();
-  await startLogin(false);
+  migrated = true;
+  await startLogin(wantLogin);
 }
 void begin();
 

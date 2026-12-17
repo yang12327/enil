@@ -103,14 +103,15 @@ export const DATA_FILES: readonly [Purpose, string][] = [
   ["archive", ARCHIVE_FILE], ["storage", STORAGE_FILE], ["state", join(STATE_DIR, "state.enc")], ["catchup", CATCHUP_FILE],
 ];
 
-/** 匯入的每一批，含撤回的。 */
-export const importFiles = (): string[] => ["imports", join("imports", "removed")].flatMap((name) => {
-  const dir = join(STATE_DIR, name);
+export const IMPORT_DIRS = [join(STATE_DIR, "imports"), join(STATE_DIR, "imports", "removed")];
+
+/** 匯入的每一批，含撤回的。列不出來的資料夾交給 failed，另一個照常。 */
+export const importFiles = (failed: (dir: string, err: Error) => void): string[] => IMPORT_DIRS.flatMap((dir) => {
   try {
     return readdirSync(dir).filter((f) => f.endsWith(".jsonl")).map((f) => join(dir, f));
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw err;
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") failed(dir, err as Error);
+    return [];
   }
 });
 
@@ -123,7 +124,8 @@ export function scanSealed() {
       return none;
     }
   };
-  const files = [...DATA_FILES, ...read("import", importFiles, []).map((f): [Purpose, string] => ["import", f])];
+  const batches = importFiles((_dir, err) => unread.set("import", err));
+  const files = [...DATA_FILES, ...batches.map((f): [Purpose, string] => ["import", f])];
   const kids = new Set<string>();
   const samples: { purpose: Purpose; text: string }[] = [];
   for (const [purpose, file] of files) {

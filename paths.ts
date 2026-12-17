@@ -1,7 +1,7 @@
-import { connect as netConnect } from "node:net";
+import { connect as netConnect, type Server } from "node:net";
 // daemon 與 client 共用的路徑。
 import { createHash } from "node:crypto";
-import { copyFileSync, chmodSync, existsSync, mkdirSync, realpathSync, renameSync, statSync, unlinkSync } from "node:fs";
+import { copyFileSync, chmodSync, existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { join, win32 } from "node:path";
 
@@ -120,10 +120,56 @@ export function prepareStorage(cwd = process.cwd()): void {
  * daemon 是否已在跑。會自己登入的程式（例如 probe-e2ee）啟動前要問一下 ——
  * LINE 的 refresh token 是 rotate 的，第二個登入會把第一個的憑證洗掉。
  */
-export function daemonAlive(): Promise<boolean> {
-  return new Promise((resolve) => {
-    const probe = netConnect(sockPaths(STATE_DIR).at(-1)!); // 最後一個是資料夾自己的，誰開的都查得到
-    probe.on("connect", () => { probe.destroy(); resolve(true); });
-    probe.on("error", () => resolve(false));
+export const daemonAlive = (): Promise<boolean> => answers(sockPaths(STATE_DIR).at(-1)!); // 最後一個是資料夾自己的，誰開的都查得到
+
+const answers = (sock: string) => new Promise<boolean>((resolve) => {
+  const probe = netConnect(sock);
+  probe.on("connect", () => { probe.destroy(); resolve(true); });
+  probe.on("error", () => resolve(false));
+});
+
+/**
+ * 拿 file 這把鎖再做 run，最多等 waitMs，等不到就丟 busy。
+ * 借 sqlite 的檔案鎖：node 沒有自己的，而且程式中斷時作業系統會自動放開，不會留下過期的鎖。鎖檔永遠是空的，不用刪。
+ * 用到才載入 sqlite：daemon 也會載入這個檔，沒用到鎖的人不該因為 node 舊就開不起來。
+ */
+export async function withLock<T>(file: string, waitMs: number, busy: string, run: () => Promise<T>): Promise<T> {
+  const { DatabaseSync } = await import("node:sqlite").catch(() => {
+    throw new Error("這個指令要 Node 22.13 以上");
+  });
+  const lock = new DatabaseSync(file, { timeout: waitMs });
+  try {
+    try {
+      lock.exec("BEGIN EXCLUSIVE");
+    } catch (err) {
+      if ((err as { errcode?: number }).errcode !== 5) throw err; // 5 = SQLITE_BUSY
+      throw new Error(busy);
+    }
+    return await run();
+  } finally {
+    lock.close();
+  }
+}
+
+/**
+ * 開始聽 path，已經有人在聽就丟 code 為 EADDRINUSE 的錯。daemon 與開關加密的指令都靠這個互斥。
+ * Windows 的 named pipe 本身就只給一個人。Unix 的 socket 是檔案，上次被強制結束會留下沒人聽的，
+ * 要先確認沒人聽再刪掉重來 —— 這一段要鎖住，不然兩個程式都看到舊的，各刪各的，就會有兩個在聽。
+ */
+export async function listenAlone(server: Server, path: string): Promise<void> {
+  const taken = () => Object.assign(new Error("已經有人在用這個資料夾"), { code: "EADDRINUSE" });
+  const listen = () => new Promise<void>((resolve, reject) => {
+    const fail = (err: NodeJS.ErrnoException) => reject(IS_WINDOWS && err.code === "EACCES" ? taken() : err);
+    server.once("error", fail).listen(path, () => { server.off("error", fail); resolve(); });
+  });
+  try {
+    return await listen();
+  } catch (err) {
+    if (IS_WINDOWS || (err as NodeJS.ErrnoException).code !== "EADDRINUSE") throw err;
+  }
+  await withLock(`${path}.lock`, 10_000, "另一個程式正在接手這個資料夾，等一下再試", async () => {
+    if (await answers(path)) throw taken();
+    rmSync(path, { force: true }); // 沒人在聽，是上次留下的
+    await listen();
   });
 }

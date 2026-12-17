@@ -3,8 +3,8 @@
 // 沒開加密：全部在 state.json。
 // 開著：硬碟上不留內容。Linux 把真正的檔案放在記憶體，state.json 是指過去的捷徑，讀的程式不用改；
 // 沒有記憶體檔案系統的就只留外殼（心跳、登入狀態、未讀數）。VIP 提醒另外加密存在 state.enc，重開機後讀得回來。
-import { readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { lstatSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import { replaceFile, STATE_DIR, STATE_FILE } from "./paths.js";
 import { memoryFile, openText, seal, vaultState } from "./vault.js";
 import { VaultError } from "./vault-store.js";
@@ -50,6 +50,40 @@ export function writeStateFile(state: Snapshot): void {
     missing: state.missing.map((m) => ({ ...m, name: HIDDEN })),
     vault,
   }, null, 2));
+}
+
+/** state.json 是一般檔案，而且還有名稱或內容（不是外殼）。壞掉讀不懂的也算：可能有內容。 */
+export function plainState(): boolean {
+  try {
+    if (!lstatSync(STATE_FILE).isFile()) return false; // Linux 指到記憶體的捷徑
+    const s = JSON.parse(readFileSync(STATE_FILE, "utf8"));
+    return [s.me?.displayName, ...(s.chats ?? []).flatMap((c: any) => [c.name, c.lastText, c.lastFrom]),
+      ...(s.vip ?? []).flatMap((a: any) => [a.name, a.from, a.text]), ...(s.missing ?? []).map((m: any) => m.name)].some((v) => v && v !== HIDDEN);
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== "ENOENT";
+  }
+}
+
+/** 開關加密時要搬的提醒。只有檔案不存在才算沒有，讀不了、壞掉、解不開都丟錯。open 是加密過的 state.enc 才給。 */
+export function movableVip(file: string, open?: (text: string) => string): object[] {
+  let text: string;
+  try {
+    text = readFileSync(file, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw new Error(`還沒讀的提醒（${basename(file)}）讀不了：${(err as Error).message}。原檔沒有動，請再試一次`);
+  }
+  let vip: unknown;
+  try {
+    vip = open ? JSON.parse(open(text)) : JSON.parse(text).vip ?? [];
+  } catch {
+    vip = undefined;
+  }
+  if (!Array.isArray(vip)) {
+    throw new Error(`還沒讀的提醒（${basename(file)}）${open ? "解不開" : "壞了"}，原檔沒有動。` +
+      (open ? "可能是別把鑰匙加密的：把它移到別的資料夾再試，裡面的提醒就不會搬過去" : "請啟動一次 daemon 讓它重寫，或把它移到別的資料夾再試"));
+  }
+  return vip;
 }
 
 let savedVip: string | undefined;

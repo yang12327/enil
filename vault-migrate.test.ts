@@ -464,7 +464,7 @@ async function test() {
     });
 
     await check("匯入的其中一個資料夾列不出來：另一個照常處理", async () => {
-      const b = box();
+      const b = box(true, false); // 已經有鑰匙：還沒有鑰匙時看不全就不建新的，那是另一回事
       rmSync(b.at(join("imports", "removed")), { recursive: true });
       writeFileSync(b.at(join("imports", "removed")), "");
       const r = await ok(b, "on");
@@ -535,7 +535,7 @@ async function test() {
       writeFileSync(b.at("vault.json"), JSON.stringify({ ...cfg(b), backup: { kid: "00000000", at: "2026-01-01" } }));
       const old = await cli(b, ["status"]);
       assert.match(old.text, /過期了/);
-      for (const t of [yes, status, old]) assert.doesNotMatch(t.text, /rotate|move|reset|\block\b/); // 還沒做的指令不能提到
+      for (const t of [yes, status, old]) assert.doesNotMatch(t.text, /\b(?:rotate|move|reset|lock)\b/); // 還沒做的指令不能提到
       assert.equal((await cli(b, ["clean"], [[/輸入 clean 繼續/, "n"]])).code, 1);
       assert(existsSync(b.at("archive.jsonl.plain-backup")));
       assert.equal((await cli(b, ["clean"], [[/輸入 clean 繼續/, "clean"]])).code, 0);
