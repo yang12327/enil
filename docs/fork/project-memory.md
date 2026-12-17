@@ -64,7 +64,9 @@
 
 ## 匯入聊天記錄（2026-12-18）
 
-- 為什麼這樣存、這樣比，寫在 `CLAUDE.md`。網頁的上傳（分段、續傳、32 MB）還沒做，另外一個 PR。
+- 為什麼這樣存、這樣比，寫在 `CLAUDE.md`。網頁的上傳在 `import-upload.ts`，格式在 README 的 socket 指令表。
+- 上傳一次只收一個檔。網頁重新整理後不知道 `upload` 也沒關係：用同一個檔再 `importUploadStart` 就會接回去；換別的檔要先 `importUploadCancel`。
+- 雜湊只核對整個檔（開始時給、收齊時核），每段不另外核；過期是 10 分鐘沒動靜，收齊之後預覽也算動靜。
 - 網頁判斷能不能傳訊息：`mid` 是 `imported-` 開頭，或 `importedChats` 的 `readOnly`。daemon 自己也會擋。
 - 遠端入口（TCP）只能用 `importedChats`，不能匯入、撤回、看匯入紀錄。
 - 加密開著時，`imports/` 每一行（含第一行的人名、聊天室、檔名）各自加密，用途是 `import`。
