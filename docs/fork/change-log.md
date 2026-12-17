@@ -2,6 +2,13 @@
 
 新的放上面。
 
+## 2026-12-18　search、archive 指令，TUI 搜尋改問 daemon
+
+- 程式 commit：`218888d`（daemon 與 CLI）、`f023d6e`（TUI），都可送回主倉庫。
+- 既有指令的參數與回傳格式沒有改。
+- 驗證：daemon 與 CLI 在 Windows 11、Node 24 用假的 LINE 連線與假資料跑過。**TUI 還沒編譯也沒跑過測試**，
+  要在 Linux 上做。
+
 ## 2026-12-18　存檔讀寫收進 archive.ts
 
 - 程式 commit：`54acedd`、`6ca8738`（可送回主倉庫；後者是審查後把快取改用檔案大小判斷）。
