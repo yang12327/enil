@@ -2,6 +2,13 @@
 
 新的放上面。
 
+## 2026-12-18　加密核心與鑰匙來源
+
+- 程式 commit：`b468e89`（可送回主倉庫）。新增 `vault-format.ts`、`vault-store.ts` 與測試，還沒接上 daemon，使用者看不到變化。
+- 新增選用套件 `@napi-rs/keyring` 2.1.2（MIT），用到才載入，沒裝也不影響其他功能。
+- 驗證：Windows、macOS 的系統保管處；Ubuntu 26.04／24.04／22.04、Debian 13／12 容器、沒有 systemd 的容器。
+  TPM、真的重開機、macOS 升級 node 之後都沒有測過。
+
 ## 2026-12-18　search、archive 指令，TUI 搜尋改問 daemon
 
 - 程式 commit：`218888d`（daemon 與 CLI）、`f023d6e`、`874dfb2`（TUI），審查後修正
