@@ -3,7 +3,7 @@
 //   enil1.<鑰匙編號>.<base64url(12 bytes nonce ‖ 密文 ‖ 16 bytes 驗證碼)>
 //
 // 錯誤訊息不能帶內容、鑰匙或密碼：它們會進 log。
-import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, scrypt, type ScryptOptions } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomInt, scrypt, type ScryptOptions } from "node:crypto";
 
 /** 每種用途各有一把從主鑰分出來的鑰匙，A 檔的內容搬到 B 檔就解不開。「media」先保留給以後，別拿去用。 */
 const PURPOSES = ["archive", "import", "storage", "state"] as const;
@@ -74,17 +74,51 @@ export interface Wrapped {
 /** 全形半形視為一樣，換了輸入法才不會打不開。 */
 const normalize = (passphrase: string) => passphrase.normalize("NFKC");
 
-/** 拿到包住的主鑰就能離線猜密碼，太短的不收。 */
-export function checkPassphrase(passphrase: string): void {
+/** 12 個字以上、到處都有人用的。比的是小寫、去掉空白與符號之後。 */
+const COMMON = new Set(("password1234 password12345 password123456 passwordpassword mypassword123 passw0rd1234 p4ssw0rd1234 " +
+  "qwertyuiop123 qwertyuiop1234 qwertyuiopasdf qwerty123456 qwerty1234567 1q2w3e4r5t6y 1qaz2wsx3edc 1qaz2wsx3edc4rfv qazwsxedcrfv " +
+  "administrator admin1234567 iloveyou1234 letmein12345 welcome12345 changeme1234 abcd12345678 abc123456789 a12345678910 " +
+  "correcthorsebatterystaple").split(" "));
+
+/** 拿到包住的主鑰就能離線猜密碼，太短、太好猜的不收。again 是第二次輸入的。 */
+export function checkPassphrase(passphrase: string, again = passphrase): void {
   const p = normalize(passphrase);
-  const length = [...p].length;
-  if (length < 12) throw new Error("密碼太短：至少 12 個字");
-  if (/^\d+$/.test(p) && length < 20) throw new Error("密碼太短：只用數字的話至少 20 個");
+  const codes = [...p].map((c) => c.codePointAt(0)!);
+  if (codes.length < 12) throw new Error("密碼太短：至少 12 個字");
+  if (/^\d+$/.test(p) && codes.length < 20) throw new Error("密碼太短：只用數字的話至少 20 個");
+  if (codes.every((c) => c === codes[0])) throw new Error("密碼太好猜：全部是同一個字");
+  // 9 後面接 0 也算連號
+  const run = (step: number) => codes.every((c, i) => !i || c - codes[i - 1] === step || c - codes[i - 1] === -9 * step);
+  if (run(1) || run(-1)) throw new Error("密碼太好猜：是連號");
+  if (COMMON.has(p.toLowerCase().replace(/[^\p{L}\p{N}]/gu, ""))) throw new Error("密碼太好猜：很多人用這一組");
+  if (normalize(again) !== p) throw new Error("兩次輸入的密碼不一樣");
 }
 
+/** 幫人產生一組：20 個字，去掉容易看錯的（0/o、1/l/i），約 99 bits。 */
+export function suggestPassphrase(): string {
+  const chars = "abcdefghjkmnpqrstuvwxyz23456789";
+  return Array.from({ length: 4 }, () => Array.from({ length: 5 }, () => chars[randomInt(chars.length)]).join("")).join("-");
+}
+
+/**
+ * 算之前先看格式與參數：檔案可能壞掉，或被人改大來吃光記憶體、拖垮機器。vault.json 與備份檔共用。
+ * 只收這一版會寫出來的參數，記憶體用量因此固定。以後要調高，這裡要連舊的值一起收。
+ */
+export function checkWrapped(w: unknown): asserts w is Wrapped {
+  const { kdf, box } = (w ?? {}) as Partial<Wrapped>;
+  if (kdf?.name !== "scrypt" || !/^[\w-]{22}$/.test(kdf.salt) || typeof box !== "string" || !/^[\w-]{80}$/.test(box)) {
+    throw new Error("格式不對，或檔案不完整");
+  }
+  if (kdf.N !== SCRYPT.N || kdf.r !== SCRYPT.r || kdf.p !== SCRYPT.p) {
+    throw new Error("密碼的計算參數不在允許範圍：檔案被改過，或要更新 enil");
+  }
+}
+
+/** 約 128 MB 記憶體、0.3 秒。 */
+const SCRYPT = { N: 2 ** 17, r: 8, p: 1 };
+
 const derive = (passphrase: string, { N, r, p, salt }: Wrapped["kdf"]) => new Promise<Buffer>((resolve, reject) => {
-  // maxmem 也是上限：檔案裡的參數被改大，會報錯而不是把記憶體吃光。
-  const opts: ScryptOptions = { N, r, p, maxmem: 256 * 1024 * 1024 };
+  const opts: ScryptOptions = { N, r, p, maxmem: 256 * 1024 * 1024 }; // 預設只有 32 MB，不夠用
   scrypt(normalize(passphrase), Buffer.from(salt, "base64url"), 32, opts, (err, key) => err ? reject(err) : resolve(key));
 });
 /** kdf 參數與 bind 都綁進驗證，改了任何一個就打不開。 */
@@ -93,11 +127,12 @@ const wrapAad = (bind: string, k: Wrapped["kdf"]) => JSON.stringify([bind, k.nam
 /** bind 是要一起綁住的其他欄位，解開時要給一樣的。 */
 export async function wrapKey(passphrase: string, key: Buffer, bind: string): Promise<Wrapped> {
   checkPassphrase(passphrase);
-  const kdf: Wrapped["kdf"] = { name: "scrypt", N: 131072, r: 8, p: 1, salt: randomBytes(16).toString("base64url") };
+  const kdf: Wrapped["kdf"] = { name: "scrypt", ...SCRYPT, salt: randomBytes(16).toString("base64url") };
   return { kdf, box: lock(await derive(passphrase, kdf), wrapAad(bind, kdf), key) };
 }
 
 export async function unwrapKey(passphrase: string, w: Wrapped, bind: string): Promise<Buffer> {
+  checkWrapped(w);
   const key = await derive(passphrase, w.kdf);
   try {
     return unlock(key, wrapAad(bind, w.kdf), w.box);

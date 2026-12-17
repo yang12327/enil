@@ -100,6 +100,8 @@ try {
   assert.deepEqual(await loadKey(withPass, { passphrase: pass }), key);
   await fails(() => loadKey(withPass, { passphrase: pass + "錯" }), "need-passphrase", /密碼不對/);
   await fails(() => loadKey({ ...withPass, id: "別的" }, { passphrase: pass }), "need-passphrase");
+  // 格式壞掉不是密碼錯：不要讓人一直重打密碼
+  await fails(() => loadKey({ ...withPass, wrapped: { ...withPass.wrapped!, box: "壞的" } }, { passphrase: pass }), "locked", /格式不對/);
   await assert.rejects(saveKey("passphrase", "t", key, { passphrase: "太短" }), /太短/);
 
   // ---- file

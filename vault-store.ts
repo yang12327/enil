@@ -7,8 +7,8 @@ import { closeSync, existsSync, fstatSync, linkSync, openSync, readFileSync, rea
 import { randomUUID } from "node:crypto";
 import { userInfo } from "node:os";
 import { join } from "node:path";
-import { IS_WINDOWS, STATE_DIR } from "./paths.js";
-import { keyId, unwrapKey, wrapKey, type Wrapped } from "./vault-format.js";
+import { IS_WINDOWS, replaceFile, STATE_DIR } from "./paths.js";
+import { checkWrapped, keyId, unwrapKey, wrapKey, type Wrapped } from "./vault-format.js";
 
 export const STORES = ["keyring", "systemd", "file", "passphrase"] as const;
 export type StoreName = (typeof STORES)[number];
@@ -24,6 +24,8 @@ export interface VaultConfig {
   on: boolean;
   /** passphrase 才有：用密碼包住的主鑰 */
   wrapped?: Wrapped;
+  /** 最近一次匯出金鑰備份檔的是哪一把、什麼時候 */
+  backup?: { kid: string; at: string };
 }
 
 export interface StoreOpts {
@@ -175,11 +177,37 @@ export function readKeyFile({ acceptSameDisk }: StoreOpts = {}): Buffer {
 
 // ------------------------------------------------------------------ 存取
 
+const VAULT_FILE = join(STATE_DIR, "vault.json");
+
+function checkVersion(cfg: VaultConfig): void {
+  if (cfg.v !== 1) throw new VaultError("locked", `不認得的 vault.json 版本（${cfg.v}），請更新 enil`);
+}
+
+/** 沒有這個檔就是沒開過加密。有卻讀不懂要丟錯，不能當成沒有。 */
+export function readVault(): VaultConfig | undefined {
+  let cfg: VaultConfig;
+  try {
+    cfg = JSON.parse(readFileSync(VAULT_FILE, "utf8"));
+    if (typeof cfg !== "object" || !cfg) throw new Error("不是設定檔");
+  } catch (err) {
+    if (codeOf(err) === "ENOENT") return undefined;
+    throw new VaultError("locked", `vault.json 讀不了：${reason(err)}`);
+  }
+  checkVersion(cfg);
+  return cfg;
+}
+
+export function writeVault(cfg: VaultConfig): void {
+  const tmp = VAULT_FILE + ".tmp";
+  writeFileSync(tmp, JSON.stringify(cfg, null, 2) + "\n", { mode: 0o600, flush: true });
+  replaceFile(tmp, VAULT_FILE);
+}
+
 const bindOf = (id: string, kid: string) => `enil-vault 1 ${id} ${kid}`;
 
 /** 向選定的來源拿鑰匙，並核對編號。 */
 export async function loadKey(cfg: VaultConfig, opts: StoreOpts = {}): Promise<Buffer> {
-  if (cfg.v !== 1) throw new VaultError("locked", `不認得的 vault.json 版本（${cfg.v}），請更新 enil`);
+  checkVersion(cfg);
   const key = await fetchKey(cfg, opts);
   const kid = keyId(key);
   if (kid !== cfg.kid) throw new VaultError("missing", `拿到的是另一把鑰匙（${kid}，要的是 ${cfg.kid}）`);
@@ -199,6 +227,11 @@ async function fetchKey({ store, id, kid, wrapped }: VaultConfig, opts: StoreOpt
       return readKeyFile(opts);
     case "passphrase": {
       if (!wrapped) throw new VaultError("missing", "vault.json 裡沒有用密碼包住的鑰匙");
+      try {
+        checkWrapped(wrapped);
+      } catch (err) {
+        throw new VaultError("locked", `vault.json 裡用密碼包住的鑰匙：${reason(err)}`);
+      }
       if (opts.passphrase === undefined) throw new VaultError("need-passphrase", "要輸入密碼");
       try {
         return await unwrapKey(opts.passphrase, wrapped, bindOf(id, kid));
