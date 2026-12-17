@@ -27,6 +27,9 @@ export interface Chat {
   avatar?: string;
 }
 
+/** 社群的一個聊天室（m 開頭）。所屬社群知道才有。 */
+export interface SquareInfo { mid: string; name: string; squareMid?: string; squareName?: string }
+
 /** 某則訊息在伺服器上的位置，往前翻頁用。 */
 export interface Anchor { messageId: string; deliveredTime: number }
 
@@ -118,6 +121,25 @@ export type ChatEvent =
 const SQUARE_MAX_PAGES = 20;
 /** 記住多少個已交出去的 OpenChat 訊息 id，用來擋重複。 */
 const SQUARE_SEEN_MAX = 5000;
+const SQUARE_PAGE = 100;
+/** 讀最近的訊息時往回涵蓋幾個事件。加上零頭與最後一次空的，不會超過 SQUARE_MAX_PAGES 頁。 */
+const SQUARE_TAIL = (SQUARE_MAX_PAGES - 3) * SQUARE_PAGE;
+/** squareRecent 向 LINE 補幾則。raw 快取只有 RAW_CACHE_MAX，不能全佔掉。 */
+const SQUARE_RECENT = 500;
+
+/** 事件流裡的一個位置，與從這裡到下一個位置之間有幾個事件。 */
+export interface SquareMark { sync?: string; events: number }
+/**
+ * 記下經過的位置。伺服器只能從舊往新給，要讀最近的，就得知道「倒數約兩千個事件」在哪裡。
+ * 隔一頁以上才記一個，太舊的丟掉。
+ */
+export function markSquare(marks: SquareMark[], sync: string | undefined, events: number): void {
+  const last = marks.at(-1);
+  if (last && last.events < SQUARE_PAGE) last.events += events;
+  else marks.push({ sync, events });
+  let after = marks.reduce((n, m) => n + m.events, 0) - marks[0].events;
+  while (after >= SQUARE_TAIL) { marks.shift(); after -= marks[0].events; }
+}
 
 const FLEX_LINES_MAX = 40;
 const FLEX_LINKS_MAX = 8;
@@ -938,6 +960,24 @@ export class Line {
 
   /** 各聊天室自己的事件流游標。 */
   #chatSync = new Map<string, string>();
+  /** 各聊天室最近經過的位置，舊到新。見 markSquare()。 */
+  #squareMarks = new Map<string, SquareMark[]>();
+
+  /** 從 sync 往新的方向翻，翻到沒有新的（end）或滿 SQUARE_MAX_PAGES 頁。不帶 sync 就是從歷史開頭。 */
+  async #squareEvents(squareChatMid: string, sync?: string) {
+    const events: any[] = [];
+    const pages: SquareMark[] = [];
+    let end = false;
+    while (!end && pages.length < SQUARE_MAX_PAGES) {
+      const res: any = await this.#base.square.fetchSquareChatEvents({ squareChatMid, syncToken: sync, limit: SQUARE_PAGE });
+      const got: any[] = res?.events ?? [];
+      events.push(...got);
+      pages.push({ sync, events: got.length });
+      sync = res?.syncToken ?? sync;
+      end = !got.length;
+    }
+    return { events, pages, sync, end };
+  }
   /** 只收 daemon 開始追之後的訊息，見 #squareChatNew()。 */
   #squareSince = Date.now();
   /** 已經交出去的訊息 id。上限見 SQUARE_SEEN_MAX。 */
@@ -954,18 +994,11 @@ export class Line {
    * 太高，多一道保險值得。
    */
   async #squareChatNew(chatMid: string): Promise<Msg[]> {
-    let sync = this.#chatSync.get(chatMid);
-    const events: any[] = [];
-    for (let page = 0; page < SQUARE_MAX_PAGES; page++) {
-      const res: any = await this.#base.square.fetchSquareChatEvents({
-        squareChatMid: chatMid, syncToken: sync, limit: 100,
-      });
-      const got: any[] = res?.events ?? [];
-      events.push(...got);
-      sync = res?.syncToken ?? sync;
-      if (!got.length) break;
-    }
+    const { events, pages, sync } = await this.#squareEvents(chatMid, this.#chatSync.get(chatMid));
     if (sync) this.#chatSync.set(chatMid, sync);
+    const marks = this.#squareMarks.get(chatMid) ?? [];
+    this.#squareMarks.set(chatMid, marks);
+    for (const p of pages) if (p.events) markSquare(marks, p.sync, p.events);
 
     const out: Msg[] = [];
     for (const ev of events) {
@@ -1012,6 +1045,7 @@ export class Line {
    */
   async squares(): Promise<Chat[]> {
     const res: any = await this.#base.square.getJoinedSquares({ request: { limit: 100 } });
+    for (const sq of res?.squares ?? []) if (sq.name) this.#squareNames.set(String(sq.mid), sq.name);
     return (res?.squares ?? []).map((sq: any) => ({
       mid: String(sq.mid),
       type: "SQUARE" as ChatType,
@@ -1029,27 +1063,26 @@ export class Line {
    * 推播通知，快速連發時會合併成一則，所以只靠它會漏訊息。
    */
   async squareHistory(squareChatMid: string, count = 20): Promise<Msg[]> {
+    return (await this.#squareTail(squareChatMid, count)).msgs;
+  }
+
+  /** end：有翻到最新的。沒有的話，這些不是最近的訊息。 */
+  async #squareTail(squareChatMid: string, count: number): Promise<{ msgs: Msg[]; end: boolean }> {
     // 照 linejs 自己的 ClientSquareChat.listen()：不帶 syncToken、不帶 direction，
     // 從歷史開頭給，一路翻到 events 為空（= 追到現在）。帶 direction BACKWARD
-    // 反而一則都不回。
-    const events: any[] = [];
-    let sync: string | undefined;
-    for (let page = 0; page < SQUARE_MAX_PAGES; page++) {
-      const res: any = await this.#base.square.fetchSquareChatEvents({
-        squareChatMid, syncToken: sync, limit: 100,
-      });
-      const got: any[] = res?.events ?? [];
-      events.push(...got);
-      sync = res?.syncToken ?? sync;
-      if (!got.length) break;
-    }
-    const out: Msg[] = [];
-    for (const ev of events) {
+    // 反而一則都不回。事件很多時從頭翻不到最新的，所以從輪詢時記下的位置開始。
+    const from = this.#squareMarks.get(squareChatMid)?.[0]?.sync;
+    let got = from ? await this.#squareEvents(squareChatMid, from).catch(() => undefined) : undefined;
+    // 舊的位置伺服器還認不認得，沒有用真帳號驗證過。不認得就跟以前一樣從頭翻
+    if (!got?.events.length) got = await this.#squareEvents(squareChatMid);
+    const raws = got.events
       // 自己發的是 SEND_MESSAGE、別人發的是 RECEIVE_MESSAGE
-      const sm = ev?.payload?.sendMessage?.squareMessage
-        ?? ev?.payload?.receiveMessage?.squareMessage;
-      const raw = sm?.message;
-      if (!raw) continue;
+      .map((ev) => (ev?.payload?.sendMessage ?? ev?.payload?.receiveMessage)?.squareMessage?.message)
+      .filter(Boolean)
+      .sort((a, b) => Number(a.createdTime ?? 0) - Number(b.createdTime ?? 0))
+      .slice(-count);
+    const out: Msg[] = [];
+    for (const raw of raws) {
       try {
         const msg = await this.#toMsg(raw);
         msg.chat = squareChatMid;
@@ -1057,12 +1090,39 @@ export class Line {
         out.push(msg);
       } catch { /* 單則失敗不影響其他 */ }
     }
-    out.sort((a, b) => a.time - b.time);
-    return out.slice(-count);
+    return { msgs: out, end: got.end };
+  }
+
+  #squareRecent = new Map<string, Promise<Msg[]>>();
+
+  /** 最近的訊息，每個聊天室只向 LINE 要一次，之後用記憶體裡的 —— 新的訊息 squareMessages() 會收。 */
+  squareRecent(chatMid: string): Promise<Msg[]> {
+    let recent = this.#squareRecent.get(chatMid);
+    if (!recent) {
+      recent = this.#squareTail(chatMid, SQUARE_RECENT).then(({ msgs, end }) => {
+        if (!end) this.#squareRecent.delete(chatMid); // 還沒翻到最新的，下次再要
+        return msgs.map((m) => ({ ...m, fromName: this.#squareMemberNames.get(m.from) ?? m.fromName }));
+      });
+      recent.catch(() => this.#squareRecent.delete(chatMid));
+      this.#squareRecent.set(chatMid, recent);
+    }
+    return recent;
+  }
+
+  /** 這次啟動後在事件裡看過的聊天室。不發請求。 */
+  squareChats(): SquareInfo[] {
+    return [...this.#squareChats].map(([mid, name]) => {
+      const squareMid = this.#squareOf.get(mid);
+      const squareName = squareMid && this.#squareNames.get(squareMid);
+      return { mid, name, ...(squareMid && { squareMid }), ...(squareName && { squareName }) };
+    });
   }
 
   /** squareChatMid → 聊天室名稱。從事件流裡撿的，見 #harvestSquareChat()。 */
   #squareChats = new Map<string, string>();
+  /** squareChatMid → 所屬社群的 mid，與社群 mid → 名稱。也是從事件撿的。 */
+  #squareOf = new Map<string, string>();
+  #squareNames = new Map<string, string>();
 
   /**
    * 從事件裡撿 squareChat 的名字。
@@ -1074,7 +1134,9 @@ export class Line {
    */
   #harvestSquareChat(ev: any): void {
     for (const payload of Object.values(ev?.payload ?? {})) {
-      const chat = (payload as any)?.chat;
+      const { chat, square } = (payload as any) ?? {};
+      if (square?.mid && square.name) this.#squareNames.set(String(square.mid), String(square.name));
+      if (chat?.squareChatMid && chat.squareMid) this.#squareOf.set(String(chat.squareChatMid), String(chat.squareMid));
       if (chat?.squareChatMid && chat?.name) {
         this.#squareChats.set(String(chat.squareChatMid), String(chat.name));
       }

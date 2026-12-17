@@ -76,6 +76,9 @@ storage 裡的 keyId 標籤是對的、內容是錯的，光看檔案完全看�
   撿聊天室名字與發話者名字（聊天室事件流裡沒有 `senderDisplayName`）。
   第一次拉某個聊天室時沒有游標，伺服器會從歷史開頭給 —— 那些不能交出去，否則會
   重灌 archive、讓 watcher 重複通報。用 `#squareSince` 與已交出 id 的集合擋兩道。
+- **OpenChat 的歷史只能從舊往新翻**，一次最多 20 頁。事件多的聊天室從頭翻不到最新的，
+  所以輪詢時記下經過的位置（`markSquare`），讀的時候從倒數約兩千個事件開始。
+  舊的 `syncToken` 能不能重用**沒有用真帳號驗證過**，不認得就退回從頭翻。
 - **OpenChat 的圖不能走 E2EE 分支**。square 訊息也有 `chunks`，所以
   `download()` 原本的分支順序會先進 `downloadMediaByE2EE`，而它在
   `base/obs/mod.ts:441` 明確擋掉非 `u`/`c` 開頭的 mid，直接丟 `Invalid mid`。

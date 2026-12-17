@@ -1,4 +1,4 @@
-// daemon 整機的自我檢查：補抓、官方帳號。npx tsx daemon.test.ts
+// daemon 整機的自我檢查：補抓、官方帳號、社群。npx tsx daemon.test.ts
 //
 // 真的啟動 daemon，但 login.js 換成下面的假 LINE，不碰 LINE、不需要憑證。每一段用自己的暫存狀態目錄。
 // 同一個檔有三種身分：測試本身、daemon 的 --import（換掉 login.js）、假的 login.js。
@@ -19,6 +19,10 @@ interface World {
   unread?: Record<string, number>;
   /** 拿清單要多久。 */
   listLatency?: number;
+  /** 社群聊天室的訊息，舊到新。 */
+  square?: M[];
+  /** 社群的位置只能用一次，伺服器不認得用過的。 */
+  forgetful?: boolean;
   /** 官方帳號的 mid。 */
   official?: string[];
   /** 每次讀歷史要多久。 */
@@ -38,6 +42,7 @@ export async function login() {
     id: m.id, from: "u" + "a".repeat(32), to: m.chat, toType: "GROUP", text: m.text,
     createdTime: m.time, deliveredTime: m.time + 300, contentType: "NONE", contentMetadata: {},
   });
+  const used = new Set<string>();
   const client: any = new EventEmitter();
   client.getMyProfile = async () => ({ mid: "ume", displayName: "我" });
   client.listen = () => {
@@ -54,9 +59,30 @@ export async function login() {
     e2ee: { decryptByKeyMaterial() {} },
     obs: { uploadObjectForService() {} },
     getReqseq: async () => 1,
-    square: { fetchMyEvents: async () => ({ events: [] }), fetchSquareChatEvents: async () => ({ events: [] }) },
+    square: {
+      getJoinedSquares: async () => ({ squares: [{ mid: "s1", name: "社群甲" }] }),
+      // 第一次（沒有游標）會重播聊天室的資料，跟真的一樣
+      fetchMyEvents: async ({ syncToken }: any) => ({
+        syncToken: "x",
+        events: syncToken ? [] : [...new Set((world().square ?? []).map((m) => m.chat))].map((m) => ({
+          payload: { notifiedCreateSquareChatMember: { chat: { squareChatMid: m, squareMid: "s1", name: "聊天室" + m.slice(-1) } }, notifiedUpdateSquare: { square: { mid: "s1", name: "社群甲" } } },
+        })),
+      }),
+      async fetchSquareChatEvents({ squareChatMid, syncToken, limit }: any) {
+        const ms = (world().square ?? []).filter((m) => m.chat === squareChatMid);
+        const at = Number(syncToken ?? 0);
+        log(`square ${squareChatMid} ${at}`);
+        if (world().forgetful && at && used.has(squareChatMid + at)) throw new Error("ILLEGAL_ARGUMENT");
+        used.add(squareChatMid + at);
+        const got = ms.slice(at, at + limit);
+        used.delete(squareChatMid + (at + got.length));
+        return { syncToken: String(at + got.length), events: got.map((m) => ({ payload: { receiveMessage: { squareMessage: { message: { ...raw(m), from: "p" + "a".repeat(32) } } } } })) };
+      },
+      markAsRead: async () => log("read"),
+    },
     talk: {
       noop: async () => {},
+      sendChatChecked: async () => log("read"),
       async getMessageBoxes() {
         const w = world();
         log("list");
@@ -100,9 +126,9 @@ if (WORLD) {
     registerHooks({
       resolve: (spec, ctx, next) => spec === "./login.js" ? { url: `${SELF}?fake`, shortCircuit: true, format: "module" } : next(spec, ctx),
     });
-    // 一分鐘一次的對帳、兩頁之間的一秒，都縮短
+    // 一分鐘一次的對帳、十秒一次的社群、兩頁之間的一秒，都縮短
     const { setInterval: every, setTimeout: after } = globalThis;
-    globalThis.setInterval = ((f: () => void, ms: number) => every(f, ms === 60_000 ? 250 : ms)) as typeof setInterval;
+    globalThis.setInterval = ((f: () => void, ms: number) => every(f, ms === 60_000 ? 250 : ms === 10_000 ? 1_000 : ms)) as typeof setInterval;
     globalThis.setTimeout = ((f: () => void, ms: number) => after(f, ms === 1_000 ? 5 : ms)) as typeof setTimeout;
   }
 } else {
@@ -172,6 +198,17 @@ async function test() {
           if (r.ok) resolve(r.data); else reject(new Error(r.error));
         });
       }),
+      /** 開一條訂閱，收到的事件都放進回傳的陣列。 */
+      subscribe() {
+        const events: { event: string; data: any }[] = [];
+        let buf = "";
+        const s = connect(/👂 (.+)/.exec(out)![1].trim(), () => s.write('{"cmd":"subscribe"}\n'));
+        s.on("error", () => {}).on("data", (d) => {
+          buf += d;
+          for (let nl; (nl = buf.indexOf("\n")) >= 0; buf = buf.slice(nl + 1)) events.push(JSON.parse(buf.slice(0, nl)));
+        });
+        return events;
+      },
       state: () => { try { return JSON.parse(readFileSync(at("state.json"), "utf8")); } catch { return {}; } },
       async until(what: string, ok: () => boolean, ms = 20_000) {
         for (const end = Date.now() + ms; !ok(); await sleep(30)) if (Date.now() > end) assert.fail(`等不到：${what}\n${out}`);
@@ -344,6 +381,84 @@ async function test() {
       const s = await a.ask({ cmd: "state" });
       assert.ok(s.features.includes("official"));
       assert.ok(!("features" in a.state()), "state.json 的格式不變");
+    });
+  }
+
+  // 社群。房間 1 的事件多到從頭翻 20 頁翻不完；房間 2 很短；房間 3 只有存檔知道。
+  const room = (n: number) => "m" + String(n).padStart(32, "0");
+  const square = [
+    ...span(1, now - 50 * HOUR, now - HOUR, 2_350).map((m) => ({ ...m, chat: room(1) })),
+    ...span(1, now - 5 * HOUR, now - 2 * HOUR, 30).map((m) => ({ ...m, chat: room(2) })),
+  ];
+  const big = square.filter((m) => m.chat === room(1)).map((m) => m.id);
+  const polled = (a: Account) => a.until("社群追到最新", () => a.log().includes(`square ${room(1)} 2350`));
+  {
+    const a = account({ messages: [], square }, []);
+    await check("社群：既有的 squares、squareHistory 回傳不變", a, async () => {
+      a.start();
+      await a.until("登入", () => a.state().login?.status === "ok");
+      await polled(a);
+      assert.deepEqual(await a.ask({ cmd: "squares" }), [{ mid: "s1", type: "SQUARE", name: "社群甲", unread: 0, lastTime: 0 }]);
+      const got = await a.ask({ cmd: "squareHistory", chat: room(2), count: 2 });
+      assert.deepEqual(got, square.slice(-2).map((m) => ({
+        id: m.id, chat: room(2), from: "p" + "a".repeat(32), fromName: "paaaaaaa", text: m.text, time: m.time,
+        contentType: "NONE", decryptFailed: false, hasMedia: false, chatName: "聊天室2",
+      })));
+    });
+  }
+  for (const forgetful of [false, true]) {
+    const a = account({ messages: [], square, forgetful }, []);
+    await check(forgetful ? "社群：伺服器不認得舊的位置，退回從頭翻" : "社群：事件很多時 squareHistory 給的是最新的", a, async () => {
+      a.start();
+      await a.until("登入", () => a.state().login?.status === "ok");
+      await polled(a);
+      const had = a.log().length;
+      const got = (await a.ask({ cmd: "squareHistory", chat: room(1), count: 5 })).map((m: M) => m.id);
+      assert.deepEqual(got, forgetful ? big.slice(1_995, 2_000) : big.slice(-5));
+      if (!forgetful) assert.ok(a.log().slice(had).filter((l) => l.startsWith("square")).length <= 20 + 4);
+    });
+  }
+  {
+    const only = msg(1, now - 80 * HOUR, { chat: room(3) });
+    const a = account({ messages: [], square }, [only]);
+    writeFileSync(a.at("archive.jsonl"), JSON.stringify({ ...only, from: "pb", fromName: "小明", contentType: "NONE", chatName: "存檔裡的名字" }) + "\n");
+    await check("社群：清單、翻頁、新訊息事件", a, async () => {
+      a.start();
+      await a.until("登入", () => a.state().login?.status === "ok");
+      const events = a.subscribe();
+      // 還沒問過 LINE，名字就從存檔來
+      assert.deepEqual(await a.ask({ cmd: "squareChats" }), [
+        { mid: room(3), type: "SQUARE", name: "存檔裡的名字", lastTime: only.time, lastText: only.text, lastFrom: "小明" },
+      ]);
+      await polled(a);
+      assert.deepEqual((await a.ask({ cmd: "squareChats" })).slice(1).map((x: any) => [x.mid, x.name, x.squareMid, x.squareName]),
+        [[room(1), "聊天室1", "s1", "社群甲"], [room(2), "聊天室2", "s1", "社群甲"]]);
+
+      const saved = readFileSync(a.at("archive.jsonl"), "utf8");
+      const asked = () => a.log().filter((l) => l.startsWith(`square ${room(1)} `) && !l.endsWith(" 2350")).length; // 2350 是輪詢
+      const had = asked();
+      await a.ask({ cmd: "squareRead", chat: room(1), count: 1 });
+      const once = asked();
+      assert.ok(once > had && once - had < 20, `${once - had}`);
+      const all: string[] = [];
+      for (let before: string | undefined; ;) {
+        const page: M[] = await a.ask({ cmd: "squareRead", chat: room(1), count: 70, before });
+        if (!page.length) break;
+        all.unshift(...page.map((m) => m.id));
+        before = page[0].id;
+      }
+      assert.deepEqual(all, big.slice(-500), "舊到新，不重複不漏");
+      assert.equal(asked(), once, "只向 LINE 補一次");
+      assert.equal(readFileSync(a.at("archive.jsonl"), "utf8"), saved, "不重寫存檔");
+      assert.ok(!a.log().includes("read"), "不標已讀");
+      await assert.rejects(a.ask({ cmd: "squareRead", chat: "s1" }), /m 開頭/);
+
+      const fresh = msg(1, Date.now(), { chat: room(1) });
+      a.put({ messages: [], square: [...square, fresh] });
+      await a.until("新訊息事件", () => events.some((e) => e.event === "square-message" && e.data.id === fresh.id));
+      assert.deepEqual((await a.ask({ cmd: "squareRead", chat: room(1), count: 2 })).map((m: M) => m.id), [big.at(-1), fresh.id]);
+      assert.equal((await a.ask({ cmd: "squareChats" }))[0].mid, room(1));
+      assert.ok(!events.some((e) => e.event === "message"));
     });
   }
 

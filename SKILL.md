@@ -67,6 +67,8 @@ npx tsx cli.ts search <詞...> [--chat mid] [--limit N]         # 搜尋存檔�
 npx tsx cli.ts archive [--chat mid] [--since 時間] [--follow]  # 存檔原樣輸出，一行一則
 npx tsx cli.ts squares                        # 加入的 OpenChat（不在 chats 裡）
 npx tsx cli.ts sread <squareChatMid> [count]  # 讀某個 OpenChat 聊天室的訊息
+npx tsx cli.ts squarechats                    # 社群裡的聊天室（m 開頭），sread 要的 mid 從這裡看
+npx tsx cli.ts squareread <squareChatMid> [count] [before]  # 以存檔為主，可以往前翻
 npx tsx cli.ts login                          # 沒有快取憑證時觸發 QR 登入
 npx tsx cli.ts state                          # daemon 快照
 ```
@@ -125,7 +127,7 @@ npx tsx cli.ts sread m290e5a05910d59960aeb8c91cb1ad85e 20 \
 | `m` | squareChat，社群底下的聊天室 | archive 的 `chat` |
 | `p` | squareMember，社群裡的成員 | archive 的 `from` |
 
-所以**不能拿 `squares` 的 mid 去比對 archive 的 `chat`**，那是兩種東西。要篩某個
+所以**不能拿 `squares` 的 mid 去比對 archive 的 `chat`**，那是兩種東西。`m` 開頭的用 `squarechats` 查。要篩某個
 OpenChat 的訊息用 `chatName`（只有 OpenChat 訊息會帶這個欄位）：
 
 ```bash

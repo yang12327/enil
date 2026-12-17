@@ -24,6 +24,7 @@ import { APNS_FILE, CATCHUP_FILE, expandHome, IS_WINDOWS, MEDIA_DIR, PUSH_DEVICE
 import { appendArchive, archiveLines, olderFrom, readArchive, timeIn } from "./archive.js";
 import { archiveFrom, searchArchive } from "./search.js";
 import { checkCommand } from "./request.js";
+import { squareChats, squarePage } from "./square.js";
 import { activityPayload, apnsPush, voipPush, type ApnsConfig, type PushDevice } from "./apns.js";
 import { isVip, MAC_REPLY_BUTTON, macAlertArgs, setVip, vipAlertArgs, vipList } from "./vip.js";
 
@@ -140,7 +141,9 @@ function clearQr() {
 // ------------------------------------------------------------------ 指令
 
 /** 這一版多了哪些功能，用戶端靠它決定要不要顯示，不必試了再猜錯誤文字。只在 state 的回應裡，不寫進 state.json。 */
-const FEATURES = ["search", "archive", "official"];
+const FEATURES = ["search", "archive", "squareChats", "official"];
+/** 開社群聊天室時最多等 LINE 多久。超過就先給存檔有的，補來的下次就有（用戶端通常只等 5 秒）。 */
+const SQUARE_WAIT_MS = 3_000;
 
 const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
   async state(_line, req) {
@@ -187,6 +190,23 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
   async squares() {
     if (!line) throw new Error("還沒登入");
     return await line.squares();
+  },
+  async squareChats(line) {
+    return squareChats(readArchive(), line.squareChats()).map(({ last, ...c }) =>
+      last ? { ...c, lastTime: last.time, lastText: previewOf(last), lastFrom: last.fromName } : c);
+  },
+  async squareRead(line, req) {
+    const chat = String(req.chat ?? "");
+    if (!chat.startsWith("m")) throw new Error("缺 chat（squareChatMid，m 開頭）");
+    const recent = await Promise.race([
+      line.squareRecent(chat).catch((err): Msg[] => {
+        console.warn("社群的舊訊息補不到，只給存檔有的：", (err as Error)?.message ?? err);
+        return [];
+      }),
+      new Promise<Msg[]>((resolve) => setTimeout(resolve, SQUARE_WAIT_MS, [])),
+    ]);
+    const before = req.before === undefined ? undefined : String(req.before);
+    return squarePage(readArchive(), recent, chat, req.count ?? 20, before, (id) => line.timeOf(id) !== undefined);
   },
   async history(line, req) {
     if (!req.chat) throw new Error("缺 chat");
@@ -519,7 +539,7 @@ function onIncoming(m: Msg, caughtUp = false): boolean {
   }
 
   writeState();
-  // 推給訂閱者。OpenChat 不走 onIncoming，所以不會被推送（見 startLogin）。
+  // 推給訂閱者。OpenChat 不走 onIncoming，推的是另一個事件 square-message。
   push("message", m);
   return true;
 }
@@ -1100,12 +1120,15 @@ async function startLogin(force: boolean): Promise<void> {
 
 // 定期工作。只建一次，跟登入幾次無關（被踢之後重新登入不會疊出第二組）；沒登入時跳過。
 //
-// OpenChat 只存檔，不進 state.chats —— chats() 看不到 square，下一次 resync 就會把它們
+// OpenChat 只存檔與推 square-message，不進 state.chats —— chats() 看不到 square，下一次 resync 就會把它們
 // 洗掉，結果是聊天室清單每分鐘閃一次。要顯示得先讓 chats 認識 square，那是另一件事。
 setInterval(async () => {
   if (!line) return;
   try {
-    for (const m of await line.squareMessages()) archive(m);
+    for (const m of await line.squareMessages()) {
+      archive(m);
+      push("square-message", m);
+    }
   } catch (err) {
     console.warn("OpenChat 拉取失敗：", (err as Error)?.message ?? err);
   }
