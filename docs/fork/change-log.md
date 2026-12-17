@@ -7,6 +7,15 @@
 - 新增 `.github/workflows/test.yml`（fork 專用，不送回主倉庫）：每次推送在 Windows、macOS、Ubuntu 跑全部 `*.test.ts`，
   另在 macOS、Ubuntu 跑 TUI 的 `cargo test`。不登入 LINE，不需要 secret。
 
+## 2026-12-18　存檔讀寫收進 archive.ts
+
+- 程式 commit：`54acedd`、`6ca8738`（可送回主倉庫；後者是審查後把快取改用檔案大小判斷）。
+- `daemon.ts` 不再直接碰 `archive.jsonl`；存檔留在記憶體，不再每次整份重讀。
+- 修正：檔尾是半行時，下一則會黏上去一起壞掉；編輯過的訊息從存檔補回時是舊版。
+- 指令的參數與回傳格式沒有改。
+- 驗證：Windows 11、Node 24，用假的 LINE 連線與假資料，新舊 daemon 各跑一次比對。沒有登入 LINE，
+  Linux／macOS 沒有實機測過。
+
 ## 2026-12-16　pipe 名稱改用資料夾識別碼（QA 退回）
 
 - 程式 commit：`8c85efa`（接在 `6d9a552` 後面，一起送回主倉庫）。

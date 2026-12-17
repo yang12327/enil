@@ -14,13 +14,13 @@
 import { createServer, connect as netConnect, type Socket } from "node:net";
 import { createHash, timingSafeEqual } from "node:crypto";
 import qrcode from "qrcode-terminal";
-import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, readFileSync, openSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, mkdirSync, readFileSync, openSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { type ChildProcess, execFile } from "node:child_process";
 import { basename, join, sep } from "node:path";
 import { callerOf, type Chat, type ChatEvent, Line, type Msg } from "./line.js";
 import { NeedsQrLogin } from "./login.js";
-import { APNS_FILE, ARCHIVE_FILE, expandHome, IS_WINDOWS, MEDIA_DIR, PUSH_DEVICES_FILE, REMOTE_TOKEN_FILE, replaceFile, sockPaths, STATE_DIR, STATE_FILE } from "./paths.js";
-import { archiveLines, olderFrom, timeIn } from "./archive.js";
+import { APNS_FILE, expandHome, IS_WINDOWS, MEDIA_DIR, PUSH_DEVICES_FILE, REMOTE_TOKEN_FILE, replaceFile, sockPaths, STATE_DIR, STATE_FILE } from "./paths.js";
+import { appendArchive, archiveLines, olderFrom, timeIn } from "./archive.js";
 import { activityPayload, apnsPush, voipPush, type ApnsConfig, type PushDevice } from "./apns.js";
 import { isVip, MAC_REPLY_BUTTON, macAlertArgs, setVip, vipAlertArgs, vipList } from "./vip.js";
 
@@ -432,11 +432,11 @@ function previewOf(m: Msg): string {
  * 之後就只增不減。追不回過去，只能從開始存的那天算起。
  *
  * ponytail: 單一檔案、不輪替、不去重。重連時同一則可能寫兩次，讀的人用 id 去重；
- * 檔案大到不好處理再按月切。訊息內文是隱私，建檔就 0600。
+ * 檔案大到不好處理再按月切。
  */
 function archive(m: Msg) {
   try {
-    appendFileSync(ARCHIVE_FILE, JSON.stringify(m) + "\n", { mode: 0o600 });
+    appendArchive(m);
   } catch (err) {
     console.warn("存檔失敗：", (err as Error)?.message ?? err);
   }
@@ -696,17 +696,15 @@ const CATCHUP_MAX_CHATS = 10;
 
 /** 啟動時用存檔當起點：daemon 停掉的那段時間進來的訊息，第一輪 resync 就會補回來。 */
 function seedKnownFromArchive() {
-  try {
-    for (const line_ of readFileSync(ARCHIVE_FILE, "utf8").split("\n")) {
-      if (!line_) continue;
-      try {
-        const m = JSON.parse(line_);
-        known.set(m.chat, Math.max(known.get(m.chat) ?? 0, Number(m.time) || 0));
-        seen.add(String(m.id));
-      } catch { /* 壞掉的一行 */ }
-    }
-    while (seen.size > SEEN_MAX) seen.delete(seen.values().next().value!);
-  } catch { /* 還沒有存檔 */ }
+  for (const line_ of archiveLines()) {
+    if (!line_) continue;
+    try {
+      const m = JSON.parse(line_);
+      known.set(m.chat, Math.max(known.get(m.chat) ?? 0, Number(m.time) || 0));
+      seen.add(String(m.id));
+    } catch { /* 壞掉的一行 */ }
+  }
+  while (seen.size > SEEN_MAX) seen.delete(seen.values().next().value!);
 }
 
 async function catchUp(chats: Chat[]) {
