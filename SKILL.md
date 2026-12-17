@@ -104,9 +104,9 @@ LINE 限制了（`ABUSE_BLOCK` / `EXCEED_DAILY_QUOTA` / `FEATURE_RESTRICTED` …
 `squares` 列出加入的 OpenChat。它們**不會出現在 `chats`** —— OpenChat 在協定上
 是另一套 API（square），`chats` 只認一般聊天室。
 
-讀 OpenChat 用 `sread`，不是 `read`（`read` 只認一般聊天室）。它拉的是那個聊天室
-完整的事件流，所以**比 archive 完整** —— archive 只有 daemon 啟動之後的，`sread`
-連啟動前的都拿得到：
+讀 OpenChat 用 `sread`，不是 `read`（`read` 只認一般聊天室）。它給的是那個聊天室
+最近的訊息（最多 300 則），連 daemon 啟動前的都有 —— archive 只有啟動之後的。
+daemon 剛啟動時要先從頭讀一遍，還沒讀完會回錯誤，過一會兒再試：
 
 ```bash
 npx tsx cli.ts sread m290e5a05910d59960aeb8c91cb1ad85e 20 \

@@ -6,9 +6,7 @@ process.env.ENIL_STATE_DIR = mkdtempSync(join(tmpdir(), "enil-square-"));
 
 import assert from "node:assert";
 import type { Msg } from "./line.js";
-import type { SquareMark } from "./line.js";
 const { squareChats, squarePage } = await import("./square.js");
-const { markSquare } = await import("./line.js");
 
 const msg = (id: string, chat: string, time: number, x: Partial<Msg> = {}) =>
   ({ id, chat, from: "pAAAAAAAAAA", fromName: "小明", text: id, time, contentType: "NONE", decryptFailed: false, hasMedia: false, ...x }) as Msg;
@@ -48,17 +46,6 @@ const ids = (ms: Msg[]) => ms.map((m) => m.id);
   assert.equal(all[0].fromName, "小明", "補來的用存檔裡的名字");
   assert.deepEqual(all.filter((m) => "archived" in m).map((m) => m.id), ["13"]);
   assert.deepEqual(squarePage(saved, recent, "m1", 3, "沒這則", () => true), []);
-}
-
-// 記位置：不論每次來幾個，都留得住最近 1700 個事件以上，也不會多到 20 頁讀不完。
-for (const step of [100, 1, 37, 99]) {
-  const marks: SquareMark[] = [];
-  for (let at = 0; at < 6000; at += step) {
-    markSquare(marks, at ? String(at) : undefined, step);
-    const behind = at + step - Number(marks[0].sync ?? 0);
-    assert.ok(behind <= 1900, `${step} ${behind}`);
-    assert.ok(behind >= Math.min(at + step, 1700), `${step} ${behind}`);
-  }
 }
 
 console.log("square ok");

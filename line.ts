@@ -30,6 +30,9 @@ export interface Chat {
 /** 社群的一個聊天室（m 開頭）。所屬社群知道才有。 */
 export interface SquareInfo { mid: string; name: string; squareMid?: string; squareName?: string }
 
+/** 好友清單的一筆。official：是官方帳號；不確定就沒有。 */
+export interface Contact { mid: string; name: string; official?: true }
+
 /** 某則訊息在伺服器上的位置，往前翻頁用。 */
 export interface Anchor { messageId: string; deliveredTime: number }
 
@@ -121,24 +124,34 @@ export type ChatEvent =
 const SQUARE_MAX_PAGES = 20;
 /** 記住多少個已交出去的 OpenChat 訊息 id，用來擋重複。 */
 const SQUARE_SEEN_MAX = 5000;
-const SQUARE_PAGE = 100;
-/** 讀最近的訊息時往回涵蓋幾個事件。加上零頭與最後一次空的，不會超過 SQUARE_MAX_PAGES 頁。 */
-const SQUARE_TAIL = (SQUARE_MAX_PAGES - 3) * SQUARE_PAGE;
-/** squareRecent 向 LINE 補幾則。raw 快取只有 RAW_CACHE_MAX，不能全佔掉。 */
-const SQUARE_RECENT = 500;
-
-/** 事件流裡的一個位置，與從這裡到下一個位置之間有幾個事件。 */
-export interface SquareMark { sync?: string; events: number }
 /**
- * 記下經過的位置。伺服器只能從舊往新給，要讀最近的，就得知道「倒數約兩千個事件」在哪裡。
- * 隔一頁以上才記一個，太舊的丟掉。
+ * 每個社群聊天室在記憶體留最後幾則（原始訊息，平均約 1 KB：50 個聊天室約 15 MB）。
+ * 不放進 #raw：那裡總共只有 RAW_CACHE_MAX 則，會把一般聊天的媒體擠掉。
  */
-export function markSquare(marks: SquareMark[], sync: string | undefined, events: number): void {
-  const last = marks.at(-1);
-  if (last && last.events < SQUARE_PAGE) last.events += events;
-  else marks.push({ sync, events });
-  let after = marks.reduce((n, m) => n + m.events, 0) - marks[0].events;
-  while (after >= SQUARE_TAIL) { marks.shift(); after -= marks[0].events; }
+const SQUARE_KEEP = 300;
+/** 社群的圖最多等多久。等不到就先存檔、通知，不然後面的訊息全被它擋住。 */
+const SQUARE_IMAGE_MS = 30_000;
+
+/**
+ * 讀社群事件的位置（syncToken）失效了嗎。只在帶了位置時問：其他參數每次都一樣，
+ * 伺服器突然說參數不對，就是位置的問題。LINE 實際上用哪個錯誤碼，沒有用真帳號驗證過。
+ */
+const badSync = (err: unknown) => (err as any)?.data?.errorCode === "ILLEGAL_ARGUMENT";
+
+/** 輪詢中的一個社群聊天室。 */
+interface SquareRoom {
+  /** 讀到事件流的哪裡。沒有就是從歷史開頭。 */
+  sync?: string;
+  /** 追到過最新的了。還沒的話 recent 是中段，不能當最近的訊息。 */
+  ready: boolean;
+  /** 最後 SQUARE_KEEP 則，訊息 id → 原始訊息與轉好的（有人讀才轉）。 */
+  recent: Map<string, { raw: any; msg?: Promise<Msg> }>;
+  /** 只通知這個時間之後的。 */
+  since: number;
+  /** 通知過的最後一則的時間。 */
+  last: number;
+  /** 排隊中的通知，同一個聊天室照順序。 */
+  queue: Promise<void>;
 }
 
 const FLEX_LINES_MAX = 40;
@@ -487,9 +500,14 @@ export class Line {
     return this.#names.get(mid) ?? mid.slice(0, 10);
   }
 
+  #rawOf(id: string): any {
+    if (this.#raw.has(id)) return this.#raw.get(id);
+    for (const room of this.#squareRooms.values()) if (room.recent.has(id)) return room.recent.get(id)!.raw;
+  }
+
   /** 伺服器給過的某則訊息的時間（Msg.time）。沒看過就是 undefined。 */
   timeOf(id: string): number | undefined {
-    const raw = this.#raw.get(id);
+    const raw = this.#rawOf(id);
     return raw ? Number(raw.createdTime ?? 0) : undefined;
   }
 
@@ -697,13 +715,13 @@ export class Line {
     await this.#base.talk.react({ id: BigInt(messageId), reaction: type as any });
   }
 
-  #contacts?: { at: number; list: { mid: string; name: string; official?: true }[] };
+  #contacts?: { at: number; list: Contact[] };
 
   /**
    * 好友清單：mid 與顯示名稱。給「跟還沒聊過的好友開對話」用 —— chats() 只列有訊息的聊天室。
    * 好友不常變，快取 10 分鐘；每次打開搜尋都拉幾百人沒有必要。
    */
-  async contacts(): Promise<{ mid: string; name: string; official?: true }[]> {
+  async contacts(): Promise<Contact[]> {
     if (this.#contacts && Date.now() - this.#contacts.at < CONTACTS_TTL_MS) return this.#contacts.list;
     const ids: unknown = await this.#base.talk.getAllContactIds({ syncReason: "INTERNAL" } as any);
     const mids = (Array.isArray(ids) ? ids : []).map(String).filter((m) => m.startsWith("u") && m !== this.me.mid);
@@ -902,7 +920,8 @@ export class Line {
   #squareSync = "";
 
   /**
-   * 拉一輪 OpenChat 的新訊息。呼叫端自己定時跑。
+   * 拉一輪 OpenChat 的新訊息。呼叫端自己定時跑；上一輪還沒跑完就什麼都不做。
+   * onMsg：一則新訊息，拿到就給，不等其他聊天室。onReady：某個聊天室追到最新了。
    *
    * 為什麼是拉不是推：square 的推送只送一個 subscriptionId 當「你有新事件」的
    * 鈴聲，客戶端收到才去 fetchMyEvents 取內容 —— 而那個訂閱會過期。linejs 的
@@ -914,7 +933,26 @@ export class Line {
    * 一次呼叫就好。代價是延遲變成輪詢間隔，對「偵測有人在 OpenChat 說了什麼」
    * 這個用途夠了。
    */
-  async squareMessages(): Promise<Msg[]> {
+  async squareMessages(onMsg: (m: Msg) => void, onReady: (chatMid: string) => void): Promise<void> {
+    if (this.#squarePolling) return;
+    this.#squarePolling = true;
+    try {
+      await this.#squareNotes();
+      for (const chatMid of this.#squareChats.keys()) {
+        try {
+          await this.#squarePoll(chatMid, onMsg, onReady);
+        } catch (err) {
+          console.warn(`OpenChat 聊天室拉取失敗（${chatMid.slice(0, 10)}）：`,
+            (err as Error)?.message ?? err);
+        }
+      }
+    } finally {
+      this.#squarePolling = false;
+    }
+  }
+  #squarePolling = false;
+
+  async #squareNotes(): Promise<void> {
     // OpenChat 的訊息**不能**從 fetchMyEvents 拿。它回的是 NOTIFICATION_MESSAGE ——
     // 推播通知，快速連發會合併成最後一則。實測「照片 → 想找這樣的店面 → 松山區」
     // 三則在 5 秒內發出，通知只給了「松山區」，照片與中間那句都沒有；拿同一個聊天室
@@ -927,6 +965,9 @@ export class Line {
     for (let page = 0; page < SQUARE_MAX_PAGES; page++) {
       const res: any = await this.#base.square.fetchMyEvents({
         syncToken: sync, continuationToken: cont, limit: 100,
+      }).catch((err: unknown) => {
+        if (sync && badSync(err)) this.#squareSync = ""; // 下一輪從頭，不然所有聊天室都停在這裡
+        throw err;
       });
       for (const ev of res?.events ?? []) {
         this.#harvestSquareChat(ev);
@@ -945,40 +986,11 @@ export class Line {
       if (!cont) break;
     }
     this.#squareSync = sync;
-
-    const out: Msg[] = [];
-    for (const chatMid of this.#squareChats.keys()) {
-      try {
-        out.push(...await this.#squareChatNew(chatMid));
-      } catch (err) {
-        console.warn(`OpenChat 聊天室拉取失敗（${chatMid.slice(0, 10)}）：`,
-          (err as Error)?.message ?? err);
-      }
-    }
-    return out.sort((a, b) => a.time - b.time);
   }
 
-  /** 各聊天室自己的事件流游標。 */
-  #chatSync = new Map<string, string>();
-  /** 各聊天室最近經過的位置，舊到新。見 markSquare()。 */
-  #squareMarks = new Map<string, SquareMark[]>();
-
-  /** 從 sync 往新的方向翻，翻到沒有新的（end）或滿 SQUARE_MAX_PAGES 頁。不帶 sync 就是從歷史開頭。 */
-  async #squareEvents(squareChatMid: string, sync?: string) {
-    const events: any[] = [];
-    const pages: SquareMark[] = [];
-    let end = false;
-    while (!end && pages.length < SQUARE_MAX_PAGES) {
-      const res: any = await this.#base.square.fetchSquareChatEvents({ squareChatMid, syncToken: sync, limit: SQUARE_PAGE });
-      const got: any[] = res?.events ?? [];
-      events.push(...got);
-      pages.push({ sync, events: got.length });
-      sync = res?.syncToken ?? sync;
-      end = !got.length;
-    }
-    return { events, pages, sync, end };
-  }
-  /** 只收 daemon 開始追之後的訊息，見 #squareChatNew()。 */
+  /** 各聊天室讀到哪裡、最近的訊息。只有 #squarePoll() 會讀事件流。 */
+  #squareRooms = new Map<string, SquareRoom>();
+  /** 只收 daemon 開始追之後的訊息，見 #squarePoll()。 */
   #squareSince = Date.now();
   /** 已經交出去的訊息 id。上限見 SQUARE_SEEN_MAX。 */
   #squareSeen = new Set<string>();
@@ -986,57 +998,78 @@ export class Line {
   #squareMemberNames = new Map<string, string>();
 
   /**
-   * 一個聊天室自上次以來的新訊息。
+   * 把一個聊天室往新的方向讀，讀到沒有新的或滿 SQUARE_MAX_PAGES 頁（下一輪接著讀）。
    *
    * 第一次拉某個聊天室時沒有游標，伺服器會從歷史開頭給 —— 那些不能交出去，否則
    * 會被重新寫進 archive、watcher 當成新訊息重複通報（實際發生過，一次洗了 11 則）。
-   * 所以只收 #squareSince 之後的；另外用 #squareSeen 再擋一次，重複通報的代價
-   * 太高，多一道保險值得。
+   * 所以只收 since 之後的；另外用 #squareSeen 再擋一次，重複通報的代價
+   * 太高，多一道保險值得。舊的只留在記憶體，給 squareHistory()、squareRecent() 讀。
    */
-  async #squareChatNew(chatMid: string): Promise<Msg[]> {
-    const { events, pages, sync } = await this.#squareEvents(chatMid, this.#chatSync.get(chatMid));
-    if (sync) this.#chatSync.set(chatMid, sync);
-    const marks = this.#squareMarks.get(chatMid) ?? [];
-    this.#squareMarks.set(chatMid, marks);
-    for (const p of pages) if (p.events) markSquare(marks, p.sync, p.events);
-
-    const out: Msg[] = [];
-    for (const ev of events) {
+  async #squarePoll(chatMid: string, onMsg: (m: Msg) => void, onReady: (chatMid: string) => void): Promise<void> {
+    let room = this.#squareRooms.get(chatMid);
+    if (!room) {
+      room = { ready: false, recent: new Map(), since: this.#squareSince, last: this.#squareSince, queue: Promise.resolve() };
+      this.#squareRooms.set(chatMid, room);
+    }
+    for (let page = 0; page < SQUARE_MAX_PAGES && !this.#closed; page++) {
+      let res: any;
       try {
+        res = await this.#base.square.fetchSquareChatEvents({ squareChatMid: chatMid, syncToken: room.sync, limit: 100 });
+      } catch (err) {
+        // 位置失效：下一輪從頭追，通知過的不重推。其他錯誤（網路、伺服器忙）保留位置，下一輪再試。
+        if (room.sync && badSync(err)) {
+          Object.assign(room, { sync: undefined, ready: false, since: room.last });
+          room.recent.clear();
+        }
+        throw err;
+      }
+      const events: any[] = res?.events ?? [];
+      for (const ev of events) {
         // 自己發的是 SEND_MESSAGE、別人發的是 RECEIVE_MESSAGE
         const raw = (ev?.payload?.sendMessage ?? ev?.payload?.receiveMessage)?.squareMessage?.message;
-        if (!raw) continue;
-        const id = String(raw.id ?? "");
+        const id = String(raw?.id ?? "");
+        if (!id) continue;
+        room.recent.set(id, { raw });
+        if (room.recent.size > SQUARE_KEEP) room.recent.delete(room.recent.keys().next().value!);
         const time = Number(raw.createdTime ?? 0);
-        if (!id || time < this.#squareSince || this.#squareSeen.has(id)) continue;
-
-        const msg = await this.#toMsg(raw);
-        msg.chat = chatMid;
-        msg.chatName = this.#squareChats.get(chatMid) || undefined;
-        const name = this.#squareMemberNames.get(String(raw.from ?? ""));
-        if (name) msg.fromName = name;
-        // 圖片當下就抓：daemon 一重啟 raw 快取就空了，那則的媒體就再也下載不到。
-        // 原圖不是縮圖 —— 要從招牌、門牌、路名看出物件位置，縮圖的解析度不夠。
-        if (msg.contentType === "IMAGE") {
-          try {
-            msg.mediaPath = await this.download(msg.id, false);
-          } catch (err) {
-            console.warn("OpenChat 圖片下載失敗：", (err as Error)?.message ?? err);
-          }
-        }
+        if (time < room.since || this.#squareSeen.has(id)) continue;
         this.#squareSeen.add(id);
-        out.push(msg);
-      } catch (err) {
-        console.warn(`OpenChat 事件處理失敗，跳過這則（type=${ev?.type}）：`,
-          (err as Error)?.message ?? err);
+        if (this.#squareSeen.size > SQUARE_SEEN_MAX) this.#squareSeen.delete(this.#squareSeen.keys().next().value!);
+        room.last = Math.max(room.last, time);
+        // 不等：圖片要下載，等它會拖到其他聊天室
+        room.queue = room.queue.then(() => this.#squareDeliver(chatMid, raw, onMsg));
+      }
+      room.sync = res?.syncToken ?? room.sync;
+      if (!events.length) {
+        if (!room.ready) { room.ready = true; onReady(chatMid); }
+        return;
       }
     }
-    if (this.#squareSeen.size > SQUARE_SEEN_MAX) {
-      // Set 依插入序，砍最舊的一半就好
-      const drop = [...this.#squareSeen].slice(0, this.#squareSeen.size / 2);
-      for (const d of drop) this.#squareSeen.delete(d);
+  }
+
+  async #squareDeliver(chatMid: string, raw: any, onMsg: (m: Msg) => void): Promise<void> {
+    try {
+      const msg = await this.#toMsg(raw);
+      msg.chat = chatMid;
+      msg.chatName = this.#squareChats.get(chatMid) || undefined;
+      const name = this.#squareMemberNames.get(String(raw.from ?? ""));
+      if (name) msg.fromName = name;
+      // 圖片當下就抓：daemon 一重啟 raw 快取就空了，那則的媒體就再也下載不到。
+      // 原圖不是縮圖 —— 要從招牌、門牌、路名看出物件位置，縮圖的解析度不夠。
+      if (msg.contentType === "IMAGE") {
+        try {
+          msg.mediaPath = await Promise.race([
+            this.download(msg.id, false),
+            new Promise<never>((_, reject) => setTimeout(reject, SQUARE_IMAGE_MS, new Error("等太久"))),
+          ]);
+        } catch (err) {
+          console.warn("OpenChat 圖片下載失敗：", (err as Error)?.message ?? err);
+        }
+      }
+      onMsg(msg);
+    } catch (err) {
+      console.warn("OpenChat 訊息處理失敗，跳過這則：", (err as Error)?.message ?? err);
     }
-    return out;
   }
 
   /**
@@ -1056,57 +1089,27 @@ export class Line {
   }
 
   /**
-   * 一個 OpenChat 聊天室的最近訊息，舊到新。talk 的 history() 對 square 無效，
-   * 這是 square 的對應物。
-   *
-   * 這才是 OpenChat 的完整訊息紀錄。fetchMyEvents 回的是 NOTIFICATION_MESSAGE ——
-   * 推播通知，快速連發時會合併成一則，所以只靠它會漏訊息。
+   * 一個 OpenChat 聊天室的最近訊息，舊到新，最多 SQUARE_KEEP 則。talk 的 history() 對 square 無效，
+   * 這是 square 的對應物。不發請求，拿的是輪詢留在記憶體的 —— 伺服器只能從舊往新給，
+   * 要最新的就得從頭讀到尾，輪詢本來就讀過一遍了。
    */
   async squareHistory(squareChatMid: string, count = 20): Promise<Msg[]> {
-    return (await this.#squareTail(squareChatMid, count)).msgs;
-  }
-
-  /** end：有翻到最新的。沒有的話，這些不是最近的訊息。 */
-  async #squareTail(squareChatMid: string, count: number): Promise<{ msgs: Msg[]; end: boolean }> {
-    // 照 linejs 自己的 ClientSquareChat.listen()：不帶 syncToken、不帶 direction，
-    // 從歷史開頭給，一路翻到 events 為空（= 追到現在）。帶 direction BACKWARD
-    // 反而一則都不回。事件很多時從頭翻不到最新的，所以從輪詢時記下的位置開始。
-    const from = this.#squareMarks.get(squareChatMid)?.[0]?.sync;
-    let got = from ? await this.#squareEvents(squareChatMid, from).catch(() => undefined) : undefined;
-    // 舊的位置伺服器還認不認得，沒有用真帳號驗證過。不認得就跟以前一樣從頭翻
-    if (!got?.events.length) got = await this.#squareEvents(squareChatMid);
-    const raws = got.events
-      // 自己發的是 SEND_MESSAGE、別人發的是 RECEIVE_MESSAGE
-      .map((ev) => (ev?.payload?.sendMessage ?? ev?.payload?.receiveMessage)?.squareMessage?.message)
-      .filter(Boolean)
-      .sort((a, b) => Number(a.createdTime ?? 0) - Number(b.createdTime ?? 0))
-      .slice(-count);
+    const room = this.#squareRooms.get(squareChatMid);
+    if (!room?.ready) throw new Error("這個聊天室還沒讀到最新的訊息，過一會兒再試");
     const out: Msg[] = [];
-    for (const raw of raws) {
+    for (const it of [...room.recent.values()]
+      .sort((a, b) => Number(a.raw.createdTime ?? 0) - Number(b.raw.createdTime ?? 0)).slice(-count)) {
       try {
-        const msg = await this.#toMsg(raw);
-        msg.chat = squareChatMid;
-        msg.chatName = this.#squareChats.get(squareChatMid);
-        out.push(msg);
+        out.push({ ...await (it.msg ??= this.#toMsg(it.raw, false)), chat: squareChatMid, chatName: this.#squareChats.get(squareChatMid) });
       } catch { /* 單則失敗不影響其他 */ }
     }
-    return { msgs: out, end: got.end };
+    return out;
   }
 
-  #squareRecent = new Map<string, Promise<Msg[]>>();
-
-  /** 最近的訊息，每個聊天室只向 LINE 要一次，之後用記憶體裡的 —— 新的訊息 squareMessages() 會收。 */
-  squareRecent(chatMid: string): Promise<Msg[]> {
-    let recent = this.#squareRecent.get(chatMid);
-    if (!recent) {
-      recent = this.#squareTail(chatMid, SQUARE_RECENT).then(({ msgs, end }) => {
-        if (!end) this.#squareRecent.delete(chatMid); // 還沒翻到最新的，下次再要
-        return msgs.map((m) => ({ ...m, fromName: this.#squareMemberNames.get(m.from) ?? m.fromName }));
-      });
-      recent.catch(() => this.#squareRecent.delete(chatMid));
-      this.#squareRecent.set(chatMid, recent);
-    }
-    return recent;
+  /** 記憶體裡有的全部，帶發話者名字。還沒追到最新就是空的。 */
+  async squareRecent(chatMid: string): Promise<Msg[]> {
+    if (!this.#squareRooms.get(chatMid)?.ready) return [];
+    return (await this.squareHistory(chatMid, SQUARE_KEEP)).map((m) => ({ ...m, fromName: this.#squareMemberNames.get(m.from) ?? m.fromName }));
   }
 
   /** 這次啟動後在事件裡看過的聊天室。不發請求。 */
@@ -1165,7 +1168,7 @@ export class Line {
    * 三種來源照 linejs 自己的順序試（client/features/message/talk.ts:365）。
    */
   async download(messageId: string, preview = false): Promise<string> {
-    const raw = this.#raw.get(messageId);
+    const raw = this.#rawOf(messageId);
     if (!raw) throw new Error("訊息不在快取裡（先讀一次那個聊天室的歷史）");
 
     const contentType = String(raw.contentType ?? "");

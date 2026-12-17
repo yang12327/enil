@@ -1,5 +1,4 @@
 // 社群（OpenChat）的聊天室清單與翻頁。純函式，只吃存檔與 line.ts 給的內容，不碰 LINE。
-import { addVersion } from "./archive.js";
 import type { Msg, SquareInfo } from "./line.js";
 import { latest } from "./search.js";
 
@@ -32,7 +31,7 @@ export function squareChats(lines: readonly string[], live: SquareInfo[]): Squar
 }
 
 /**
- * 某個聊天室 before 之前的 count 則，舊到新，不含 before 那則。recent：跟 LINE 補來的，存檔沒有的才用得到。
+ * 某個聊天室 before 之前的 count 則，舊到新，不含 before 那則。recent：LINE 給過、還在記憶體的，存檔沒有的才用得到。
  * downloadable：媒體還拿不拿得到；拿不到的標 archived，意思同 history。
  */
 export function squarePage(
@@ -42,7 +41,7 @@ export function squarePage(
   const names = new Map<string, string>();
   for (const m of latest(lines)) {
     if (m.chat !== chat) continue;
-    addVersion(byId, m);
+    byId.set(m.id, m);
     if (m.from && !m.from.startsWith(m.fromName)) names.set(m.from, m.fromName); // 不知道名字時 fromName 是代號的開頭
   }
   for (const m of recent) if (!byId.has(m.id)) byId.set(m.id, { ...m, fromName: names.get(m.from) ?? m.fromName });

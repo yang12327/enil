@@ -142,8 +142,6 @@ function clearQr() {
 
 /** 這一版多了哪些功能，用戶端靠它決定要不要顯示，不必試了再猜錯誤文字。只在 state 的回應裡，不寫進 state.json。 */
 const FEATURES = ["search", "archive", "squareChats", "official"];
-/** 開社群聊天室時最多等 LINE 多久。超過就先給存檔有的，補來的下次就有（用戶端通常只等 5 秒）。 */
-const SQUARE_WAIT_MS = 3_000;
 
 const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
   async state(_line, req) {
@@ -198,13 +196,7 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
   async squareRead(line, req) {
     const chat = String(req.chat ?? "");
     if (!chat.startsWith("m")) throw new Error("缺 chat（squareChatMid，m 開頭）");
-    const recent = await Promise.race([
-      line.squareRecent(chat).catch((err): Msg[] => {
-        console.warn("社群的舊訊息補不到，只給存檔有的：", (err as Error)?.message ?? err);
-        return [];
-      }),
-      new Promise<Msg[]>((resolve) => setTimeout(resolve, SQUARE_WAIT_MS, [])),
-    ]);
+    const recent = await line.squareRecent(chat);
     const before = req.before === undefined ? undefined : String(req.before);
     return squarePage(readArchive(), recent, chat, req.count ?? 20, before, (id) => line.timeOf(id) !== undefined);
   },
@@ -1125,10 +1117,10 @@ async function startLogin(force: boolean): Promise<void> {
 setInterval(async () => {
   if (!line) return;
   try {
-    for (const m of await line.squareMessages()) {
+    await line.squareMessages((m) => {
       archive(m);
       push("square-message", m);
-    }
+    }, (chat) => push("square-ready", { chat }));
   } catch (err) {
     console.warn("OpenChat 拉取失敗：", (err as Error)?.message ?? err);
   }
