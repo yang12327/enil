@@ -12,5 +12,8 @@
   },
   "devDependencies": {
     "tsx": "^4.19.0"
+  },
+  "optionalDependencies": {
+    "@napi-rs/keyring": "2.1.2"
   }
 }
