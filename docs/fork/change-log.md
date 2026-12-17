@@ -4,10 +4,10 @@
 
 ## 2026-12-18　search、archive 指令，TUI 搜尋改問 daemon
 
-- 程式 commit：`218888d`（daemon 與 CLI）、`f023d6e`（TUI），都可送回主倉庫。
+- 程式 commit：`218888d`（daemon 與 CLI）、`f023d6e`、`874dfb2`（TUI），都可送回主倉庫。
 - 既有指令的參數與回傳格式沒有改。
-- 驗證：daemon 與 CLI 在 Windows 11、Node 24 用假的 LINE 連線與假資料跑過。**TUI 還沒編譯也沒跑過測試**，
-  要在 Linux 上做。
+- 驗證：daemon 與 CLI 在 Windows 11、Node 24 用假的 LINE 連線與假資料跑過。TUI 在 GitHub Actions 的
+  Ubuntu 編譯、跑測試，並用 tmux 接假資料實際操作過。macOS 沒有實際操作過。
 
 ## 2026-12-18　存檔讀寫收進 archive.ts
 
