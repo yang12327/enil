@@ -147,6 +147,7 @@ if (!scenario) {
         () => I.previewImport(people, { path, chat: U }), () => I.runImport(people, { path, chat: U, me: "" }), () => I.moveImport("x", true), () => I.moveImport("x", false),
         () => I.deleteImport("x"), () => I.editImport(people, { import: "x" }), async () => I.listImports(), async () => I.importedChats(),
         async () => [...I.withImports([])], async () => I.importedView(U), async () => I.missingImports(), () => f.writeBatch("x", ["{}"]),
+        () => I.restoreBackup("ume", { path }), async () => I.backupContent(), async () => I.exportMessages(),
       ];
       const before = snapshot();
       for (const call of calls) await assert.rejects(call, locked("locked"));
@@ -166,10 +167,18 @@ if (!scenario) {
         await I.editImport(people, { import: one.id, separate: true });
         assert.equal(I.importedChats()[0].name, "搜得到就是外洩群");
         await I.editImport(people, { import: one.id, chat: U });
+        // 從備份還原的也照加密的規則存
+        const bk = join(tmpdir(), `enil-${process.pid}.enilbackup`);
+        writeFileSync(bk, await (await import("./export.js")).makeBackup("ume", null, { archive: [JSON.stringify(msg("77"))], batches: [] }));
+        const restored = (await I.restoreBackup("ume", { path: bk })).archive.id!;
+        rmSync(bk);
+        assert.equal(texts().length, 3); // 撤回的那批不算
         for (const name of readdirSync(dir, { recursive: true, withFileTypes: true }).filter((e) => e.isFile() && e.name !== "vault.json")) {
           const body = readFileSync(join(name.parentPath, name.name), "utf8");
           assert(!body.includes(SECRET) && body.split("\n").slice(0, -1).every((l) => l.startsWith("enil1.")), name.name); // 每一行都能單獨轉
         }
+        await I.moveImport(restored, true); // 下面的則數不含它
+        await I.deleteImport(restored);
         await I.moveImport(two.id, false);
         const { scanSealed } = await import("./vault-backup.js");
         assert.deepEqual([...scanSealed().kids], [mine.kid]);

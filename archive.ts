@@ -191,6 +191,9 @@ export function moveBatch(id: string, removed: boolean): void {
   renameSync(batchFile(id, !removed), batchFile(id, removed));
 }
 
+/** 剛寫好、還沒交出去的一批，後面出錯時收回。 */
+export const discardBatch = (id: string): void => rmSync(batchFile(id, false), { force: true });
+
 /** 真的刪掉。只刪已經撤回的。 */
 export const deleteBatch = (id: string): void => rmSync(batchFile(id, true));
 
