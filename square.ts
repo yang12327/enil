@@ -31,7 +31,7 @@ export function squareChats(lines: readonly string[], live: SquareInfo[]): Squar
 }
 
 /**
- * 某個聊天室 before 之前的 count 則，舊到新，不含 before 那則。recent：LINE 給過、還在記憶體的，存檔沒有的才用得到。
+ * 某個聊天室 before 之前的 count 則，舊到新，不含 before 那則；沒有更舊的是空的，找不到 before 就丟錯。recent：LINE 給過、還在記憶體的，存檔沒有的才用得到。
  * downloadable：媒體還拿不拿得到；拿不到的標 archived，意思同 history。
  */
 export function squarePage(
@@ -48,6 +48,7 @@ export function squarePage(
   // 同一毫秒的要有固定的先後，翻頁才不會漏掉或重複
   const all = [...byId.values()].sort((a, b) => a.time - b.time || a.id.length - b.id.length || (a.id < b.id ? -1 : 1));
   const end = before === undefined ? all.length : all.findIndex((m) => m.id === before);
-  return all.slice(Math.max(0, end - count), Math.max(0, end))
+  if (end < 0) throw new Error("翻頁起點已失效，請重新整理");
+  return all.slice(Math.max(0, end - count), end)
     .map((m) => downloadable(m.id) ? m : { ...m, archived: true });
 }

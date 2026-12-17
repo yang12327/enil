@@ -8,7 +8,7 @@ const SELF = import.meta.url.split("?")[0];
 const WORLD = process.env.ENIL_TEST_WORLD;
 
 /** 假伺服器上的一則。lost：推送不會送來。edit：以編輯的形式推送。 */
-interface M { id: string; chat: string; time: number; text: string; lost?: boolean; edit?: boolean }
+interface M { id: string; chat: string; time: number; text: string; lost?: boolean; edit?: boolean; image?: boolean }
 interface World {
   messages: M[];
   /** 讀歷史會出錯的聊天室。 */
@@ -23,6 +23,10 @@ interface World {
   square?: M[];
   /** 這次讀社群聊天室會出的錯：expired 是位置失效（沒帶位置的照常），offline 是連不上。 */
   squareError?: "expired" | "offline";
+  /** 圖片下載卡住。 */
+  imageStuck?: boolean;
+  /** 下載會失敗的圖片。 */
+  badImage?: string;
   /** 各社群聊天室讀一次要多久。 */
   squareLatency?: Record<string, number>;
   /** 官方帳號的 mid。 */
@@ -42,7 +46,7 @@ export async function login() {
   const log = (s: string) => appendFileSync(`${WORLD}.log`, s + "\n");
   const raw = (m: M) => ({
     id: m.id, from: "u" + "a".repeat(32), to: m.chat, toType: "GROUP", text: m.text,
-    createdTime: m.time, deliveredTime: m.time + 300, contentType: "NONE", contentMetadata: {},
+    createdTime: m.time, deliveredTime: m.time + 300, contentType: m.image ? "IMAGE" : "NONE", contentMetadata: {},
   });
   const expired = () => { throw Object.assign(new Error("Request internal failed"), { data: { errorCode: "ILLEGAL_ARGUMENT" } }); };
   const client: any = new EventEmitter();
@@ -59,7 +63,12 @@ export async function login() {
   };
   client.base = Object.assign(new EventEmitter(), {
     e2ee: { decryptByKeyMaterial() {} },
-    obs: { uploadObjectForService() {}, downloadMessageData: async () => new Blob(["圖"]) },
+    obs: { uploadObjectForService() {}, async downloadMessageData({ messageId }: any) {
+      log("image");
+      while (world().imageStuck) await new Promise((r) => setTimeout(r, 20));
+      if (world().badImage === messageId) throw new Error("抓不到");
+      return new Blob(["圖"]);
+    } },
     getReqseq: async () => 1,
     square: {
       getJoinedSquares: async () => ({ squares: [{ mid: "s1", name: "社群甲" }] }),
@@ -434,7 +443,9 @@ async function test() {
         if (ids.length > 3) break; // 剛好追完，事件還在路上
         assert.deepEqual(ids, some);
         early++;
-        await assert.rejects(a.ask({ cmd: "squareHistory", chat: room(1), count: 5 }).then((r) => { if (r.at(-1).id !== big.at(-1)) throw new Error("給了中段"); throw new Error("過一會兒"); }), /過一會兒/);
+        const r = await a.ask({ cmd: "squareHistory", chat: room(1), count: 5 }).catch((err) => err);
+        if (r instanceof Error) assert.match(r.message, /還在讀|還沒看過/);
+        else assert.equal(r.at(-1).id, big.at(-1), "不給中段");
       }
       assert.ok(early > 10 && reads(a, 1).includes(1_500), `${early}`);
       await a.until("追完的事件", () => events.some((e) => e.event === "square-ready" && e.data.chat === room(1)));
@@ -444,6 +455,8 @@ async function test() {
       // 輪詢自己從頭到尾讀一遍：0、100、…、2300、2350，每個位置只問一次
       const asked = reads(a, 1).filter((at) => at < 2_350);
       assert.deepEqual(asked, Array.from({ length: 24 }, (_, i) => i * 100));
+      await assert.rejects(a.ask({ cmd: "squareHistory", chat: room(9) }), /還沒看過/);
+      await assert.rejects(a.ask({ cmd: "squareRead", chat: room(1), before: "0" }), /翻頁起點已失效/);
       const had = reads(a, 1).length;
       await a.until("再輪詢兩次", () => reads(a, 1).length >= had + 2);
       assert.equal(events.filter((e) => e.event === "square-ready" && e.data.chat === room(1)).length, 1, "追完只說一次");
@@ -496,6 +509,52 @@ async function test() {
       assert.deepEqual(events.filter((e) => e.event === "square-message").length, 3, "舊的沒有重推");
       assert.deepEqual(a.ids(), [one, two, three].map((m) => m.id));
       assert.deepEqual((await a.ask({ cmd: "squareRead", chat: room(1), count: 4 })).map((m: M) => m.id), [big.at(-1), one.id, two.id, three.id]);
+    });
+  }
+  {
+    const a = account({ messages: [], square }, []);
+    await check("社群：位置一直被拒絕，只從頭讀一次", a, async () => {
+      a.start();
+      await a.until("登入", () => a.state().login?.status === "ok");
+      await polled(a);
+      a.put({ messages: [], square, squareError: "expired" });
+      const had = reads(a, 1).length;
+      await a.until("再讀六次", () => reads(a, 1).length >= had + 6);
+      // 失效、從頭、下一頁又被拒絕，之後停在那裡重試
+      assert.deepEqual(reads(a, 1).slice(had).filter((at) => at !== 2_350), [0, ...reads(a, 1).slice(had).filter((at) => at === 100)]);
+      const one = msg(1, Date.now(), { chat: room(1) });
+      const events = a.subscribe();
+      a.put({ messages: [], square: [...square, one] });
+      await a.until("能用了就接著讀", () => got(events, one.id) > 0);
+    });
+  }
+  {
+    const a = account({ messages: [], square }, []);
+    await check("社群：圖片卡住不擋後面的訊息，抓好只補路徑、不再通知", a, async () => {
+      a.start();
+      await a.until("登入", () => a.state().login?.status === "ok");
+      const events = a.subscribe();
+      await polled(a);
+      const at = Date.now();
+      const images = [0, 1, 2, 3, 4].map((i) => msg(1, at + i, { chat: room(1), image: true }));
+      const text = msg(1, at + 5, { chat: room(1) });
+      const fresh = [...images, text].map((m) => m.id);
+      const world = { messages: [], square: [...square, ...images, text], badImage: images[4].id };
+      a.put({ ...world, imageStuck: true });
+      await a.until("文字", () => got(events, text.id) > 0);
+      assert.deepEqual(events.filter((e) => e.event === "square-message").map((e) => e.data.id), fresh, "照順序");
+      assert.deepEqual(a.ids(), fresh);
+      const downloads = () => a.log().filter((l) => l === "image").length;
+      await a.until("開始抓圖", () => downloads() >= 3);
+      await sleep(200);
+      assert.equal(downloads(), 3, "同時最多抓三張");
+      a.put(world);
+      await a.until("圖都抓完", () => downloads() === 5 && a.ids().length === 6 + 4);
+      const page: any[] = await a.ask({ cmd: "squareRead", chat: room(1), count: 6 });
+      assert.deepEqual(page.map((m) => m.id), fresh);
+      assert.deepEqual(page.map((m) => Boolean(m.mediaPath)), [true, true, true, true, false, false]);
+      assert.equal(readFileSync(page[0].mediaPath, "utf8"), "圖");
+      assert.deepEqual(fresh.map((id) => got(events, id)), [1, 1, 1, 1, 1, 1]);
     });
   }
   {

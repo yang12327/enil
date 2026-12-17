@@ -45,7 +45,8 @@ const ids = (ms: Msg[]) => ms.map((m) => m.id);
   assert.equal(all[8].text, "9", "存檔有的用存檔的");
   assert.equal(all[0].fromName, "小明", "補來的用存檔裡的名字");
   assert.deepEqual(all.filter((m) => "archived" in m).map((m) => m.id), ["13"]);
-  assert.deepEqual(squarePage(saved, recent, "m1", 3, "沒這則", () => true), []);
+  assert.throws(() => squarePage(saved, recent, "m1", 3, "沒這則", () => true), /翻頁起點已失效/);
+  assert.deepEqual(squarePage(saved, recent, "m1", 3, "1", () => true), [], "真的沒有更舊的");
 }
 
 console.log("square ok");

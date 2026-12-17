@@ -292,9 +292,9 @@ omarchy plugin add https://github.com/Unayung/omarchy-line.git --enable
 | `sendFile` | `chat` `path` | `{oType,e2ee}` |
 | `download` | `messageId` `preview` | `{path}` |
 | `squares` | — | 加入的 OpenChat |
-| `squareHistory` | `chat` `count` | 某個 OpenChat 最近的訊息，最多 300 則。剛啟動、還沒讀到最新的時候會回錯誤，過一會兒再試 |
+| `squareHistory` | `chat` `count` | 某個 OpenChat 最近的訊息，最多 300 則。剛啟動、還沒讀到最新，或 daemon 還沒看過這個聊天室，會回錯誤 |
 | `squareChats` | — | 社群裡的聊天室（`m` 開頭），最近有訊息的在前：`{mid,type:"SQUARE",name}`，知道才有 `squareMid` `squareName`，有存檔才有 `lastTime` `lastText` `lastFrom`。沒有未讀數；啟動後沒出現過事件、也沒有存檔的列不出來 |
-| `squareRead` | `chat` `count` `before` | 某個聊天室的訊息（舊到新，格式同 `history`，但不含 `before` 那則）。存檔加上記憶體裡的最近 300 則；剛啟動、還沒讀到最新的時候只有存檔。不向 LINE 請求、不標已讀 |
+| `squareRead` | `chat` `count` `before` | 某個聊天室的訊息（舊到新，格式同 `history`，但不含 `before` 那則）。存檔加上記憶體裡的最近 300 則；剛啟動、還沒讀到最新的時候只有存檔。沒有更舊的回空陣列；`before` 找不到回錯誤「翻頁起點已失效，請重新整理」，要從第一頁重拿。不向 LINE 請求、不標已讀 |
 | `file` | `path` | `{b64}`：媒體快取裡某個檔案的內容。給不在同一台機器上的消費者（手機）用 |
 | `sendData` | `chat` `name` `b64` | `sendFile` 的遠端版，檔案內容跟著請求來 |
 | `push-register` | `token` `sandbox` | 登記手機的 VoIP 推播 token |
@@ -307,7 +307,7 @@ omarchy plugin add https://github.com/Unayung/omarchy-line.git --enable
 | event | data |
 |---|---|
 | `message` | 一則新訊息（推送來的，或對帳時補抓的） |
-| `square-message` | OpenChat 的一則新訊息。daemon 每 10 秒拉一次，所以會慢一點 |
+| `square-message` | OpenChat 的一則新訊息。daemon 每 10 秒拉一次，所以會慢一點。圖片在背景下載，這裡還沒有 `mediaPath`，抓好才補進存檔，不會再推一次 |
 | `square-ready` | `{chat}`：這個 OpenChat 聊天室讀到最新了，`squareRead` 的第一頁要重拿，先前只有存檔的部分 |
 | `edit` | 編輯後的訊息（`id` 跟原本那則一樣） |
 | `unsend` | `{chat, messageId}`。同一次收回可能推兩次 |

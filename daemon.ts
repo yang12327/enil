@@ -1120,7 +1120,7 @@ setInterval(async () => {
     await line.squareMessages((m) => {
       archive(m);
       push("square-message", m);
-    }, (chat) => push("square-ready", { chat }));
+    }, archive, (chat) => push("square-ready", { chat }));
   } catch (err) {
     console.warn("OpenChat 拉取失敗：", (err as Error)?.message ?? err);
   }
