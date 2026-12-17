@@ -3,7 +3,7 @@
 // 拿不到就丟 VaultError 說明原因 —— 這裡絕不換成別的來源，也絕不產生新鑰匙。默默換一把，
 // 等於丟掉全部的存檔。錯誤訊息會進 log，不能帶鑰匙或密碼。
 import { execFile, execFileSync } from "node:child_process";
-import { closeSync, existsSync, fstatSync, openSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, linkSync, openSync, readFileSync, realpathSync, rmSync, statfsSync, statSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { join } from "node:path";
 import { IS_WINDOWS, STATE_DIR } from "./paths.js";
@@ -27,7 +27,7 @@ export interface VaultConfig {
 
 export interface StoreOpts {
   passphrase?: string;
-  /** 鑰匙檔跟資料在同一顆硬碟也接受（硬碟被拿走就擋不住） */
+  /** 鑰匙檔跟資料在同一顆硬碟，或查不出來，也接受（硬碟被拿走就擋不住） */
   acceptSameDisk?: boolean;
 }
 
@@ -36,6 +36,18 @@ export class VaultError extends Error {
   constructor(readonly code: "missing" | "locked" | "need-passphrase", message: string) { super(message); }
 }
 const reason = (err: unknown) => (err as Error)?.message ?? String(err);
+const codeOf = (err: unknown) => (err as NodeJS.ErrnoException)?.code;
+
+/** 外部指令最多等多久。SIGKILL：卡住的程式不一定理會一般的結束訊號。 */
+const LIMIT = { timeout: 10_000, killSignal: "SIGKILL" } as const;
+/** 跑一個查詢用的指令，失敗、沒有這個指令、等太久都是 undefined。 */
+function query(cmd: string, ...args: string[]): string | undefined {
+  try {
+    return execFileSync(cmd, args, { ...LIMIT, cwd: import.meta.dirname, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+  } catch {
+    return undefined;
+  }
+}
 
 // 交給外面保管時一律是 base64 的一行文字。
 const encode = (key: Buffer) => key.toString("base64");
@@ -47,18 +59,20 @@ function decode(text: string, from: string): Buffer {
 
 // ------------------------------------------------------------------ keyring
 
+const KEYRING_OPTS = { linux: { store: "secret-service" } } as const;
+
 async function keyringEntry(id: string) {
   try {
     const { AsyncEntry } = await import("@napi-rs/keyring"); // 選用套件，用到才載入
     // Linux 一定要指定：預設會退到核心的 keyutils，那是暫存的，重開機鑰匙就沒了。
-    return new AsyncEntry("enil", id, { linux: { store: "secret-service" } });
+    return new AsyncEntry("enil", id, KEYRING_OPTS);
   } catch (err) {
     throw new VaultError("locked", `系統保管處不能用：${reason(err)}`);
   }
 }
 
-async function keyringGet(id: string): Promise<string | null> {
-  const entry = await keyringEntry(id);
+/** 桌面的保管處鎖著時，這裡會等人解鎖，不設期限。 */
+async function keyringGet(entry: Awaited<ReturnType<typeof keyringEntry>>): Promise<string | null> {
   try {
     return await entry.getPassword();
   } catch (err) {
@@ -73,33 +87,64 @@ const credFile = (id: string) => join(STATE_DIR, `key-${id}.cred`);
 /** 鑰匙走 stdin／stdout，不放在參數裡（別的使用者看得到程序清單）。 */
 function systemdCreds(args: string[], input?: string): Promise<string> {
   return new Promise((resolve, reject) => {
-    const p = execFile("systemd-creds", args, (err, stdout, stderr) => {
+    const p = execFile("systemd-creds", args, LIMIT, (err, stdout, stderr) => {
       if (!err) return resolve(stdout);
-      reject(new VaultError("locked", `systemd-creds ${args[0]} 失敗：${stderr.trim() || err.code}`));
+      const why = err.killed ? `${LIMIT.timeout / 1000} 秒沒有回應` : stderr.trim() || err.code;
+      reject(new VaultError("locked", `systemd-creds ${args[0]} 失敗：${why}`));
     });
     p.stdin?.on("error", () => { /* 指令先結束了，原因在上面 */ });
     p.stdin?.end(input);
   });
 }
 
-// ------------------------------------------------------------------ file
-
-/** 這個路徑的資料實際在哪幾顆硬碟。查不出來（不是 Linux、記憶體檔案系統、網路磁碟）就是空的。 */
-function disksOf(path: string): string[] {
-  const run = (cmd: string, ...args: string[]) => execFileSync(cmd, args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+function readCred(id: string): string {
   try {
-    const source = run("findmnt", "-no", "SOURCE", "--target", path).trim().replace(/\[.*\]$/, ""); // btrfs、掛進來的目錄會帶 [路徑]
-    if (!source.startsWith("/dev/")) return [];
-    return run("lsblk", "-nsro", "NAME,TYPE", source).split("\n").filter((l) => l.endsWith(" disk")).map((l) => l.split(" ")[0]);
-  } catch {
-    return [];
+    return readFileSync(credFile(id), "utf8");
+  } catch (err) {
+    if (codeOf(err) === "ENOENT") throw new VaultError("missing", `找不到 systemd 保管的鑰匙：${credFile(id)}`);
+    throw new VaultError("locked", `systemd 保管的鑰匙讀不了：${reason(err)}`);
   }
 }
-function sameDisk(a: string, b: string): boolean {
-  if (statSync(a).dev === statSync(b).dev) return true;
-  const other = disksOf(b);
-  return disksOf(a).some((d) => other.includes(d));
+
+/** 先寫好暫存檔再放到正式位置：寫到一半失敗不留殘檔，已經有的也不會被蓋掉（link 遇到同名會失敗）。 */
+function writeCred(id: string, sealed: string): void {
+  const tmp = credFile(id) + ".tmp";
+  try {
+    writeFileSync(tmp, sealed, { mode: 0o600, flush: true });
+    linkSync(tmp, credFile(id));
+  } catch (err) {
+    throw new VaultError("locked", codeOf(err) === "EEXIST" ? `已經有同名的鑰匙，不覆蓋：${credFile(id)}` : `systemd 保管的鑰匙寫不進去：${reason(err)}`);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
 }
+
+// ------------------------------------------------------------------ file
+
+/** 這個路徑的資料實際在哪幾顆硬碟。查不出來（不是 Linux、網路磁碟、容器的儲存層）就是空的。 */
+function disksOf(path: string): string[] {
+  const source = query("findmnt", "-no", "SOURCE", "--target", path)?.trim().replace(/\[.*\]$/, ""); // btrfs、掛進來的目錄會帶 [路徑]
+  if (!source?.startsWith("/dev/")) return [];
+  return (query("lsblk", "-nsro", "NAME,TYPE", source) ?? "").split("\n").filter((l) => l.endsWith(" disk")).map((l) => l.split(" ")[0]);
+}
+/** 記憶體檔案系統（tmpfs、ramfs），關機就沒了。 */
+const inMemory = (path: string) => process.platform === "linux" && [0x01021994, 0x858458f6].includes(statfsSync(path).type >>> 0);
+
+/** 兩個路徑是不是在同一顆硬碟。查不出來要講，不能當成不同顆。 */
+export function diskRelation(a: string, b: string): "same" | "different" | "unknown" {
+  if (statSync(a).dev === statSync(b).dev) return "same";
+  if (inMemory(a) || inMemory(b)) return "different";
+  const [x, y] = [disksOf(a), disksOf(b)];
+  if (!x.length || !y.length) return "unknown";
+  return x.some((d) => y.includes(d)) ? "same" : "different";
+}
+
+/**
+ * 鑰匙檔的權限是不是太寬。systemd 的系統服務用 ACL 只授權給服務的帳號，權限位元看起來是 0440，所以允許群組可讀。
+ * 只認 /run/credentials：那裡只有 root 能建東西，別人把環境變數指到自己的資料夾不算數。realPath 要先解開捷徑與 ..。
+ */
+export const tooOpen = (realPath: string, mode: number): boolean =>
+  (mode & (realPath.startsWith("/run/credentials/") ? 0o037 : 0o077)) !== 0;
 
 /** 由外面交進來的鑰匙檔：ENIL_KEY_FILE，沒設就看 systemd 給的 $CREDENTIALS_DIRECTORY/enil-key。 */
 export function readKeyFile({ acceptSameDisk }: StoreOpts = {}): Buffer {
@@ -111,17 +156,15 @@ export function readKeyFile({ acceptSameDisk }: StoreOpts = {}): Buffer {
   try {
     fd = openSync(path, "r");
   } catch (err) {
-    throw new VaultError((err as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "locked", `鑰匙檔讀不了：${reason(err)}`);
+    throw new VaultError(codeOf(err) === "ENOENT" ? "missing" : "locked", `鑰匙檔讀不了：${reason(err)}`);
   }
   try {
     const st = fstatSync(fd);
     if (!st.isFile()) throw new VaultError("locked", `鑰匙檔不是一般檔案：${path}`);
-    // systemd 用 ACL 只授權給服務的帳號，權限位元看起來是 0440，所以它給的允許群組那一位可讀。
-    const tooOpen = st.mode & (ENIL_KEY_FILE ? 0o077 : 0o037);
-    if (tooOpen) throw new VaultError("locked", `鑰匙檔的權限太寬，別人也讀得到：${path}（請改成 0600）`);
-    if (!acceptSameDisk && sameDisk(path, STATE_DIR)) {
-      throw new VaultError("locked", `鑰匙檔跟資料在同一顆硬碟，硬碟被拿走就擋不住：${path}`);
-    }
+    if (tooOpen(realpathSync(path), st.mode)) throw new VaultError("locked", `鑰匙檔的權限太寬，別人也讀得到：${path}（請改成 0600）`);
+    const disk = acceptSameDisk ? "different" : diskRelation(path, STATE_DIR);
+    if (disk === "same") throw new VaultError("locked", `鑰匙檔跟資料在同一顆硬碟，硬碟被拿走就擋不住：${path}`);
+    if (disk === "unknown") throw new VaultError("locked", `查不出鑰匙檔跟資料是不是在同一顆硬碟，是的話硬碟被拿走就擋不住：${path}`);
     return decode(readFileSync(fd, "utf8"), "鑰匙檔");
   } finally {
     closeSync(fd);
@@ -134,22 +177,22 @@ const bindOf = (id: string, kid: string) => `enil-vault 1 ${id} ${kid}`;
 
 /** 向選定的來源拿鑰匙，並核對編號。 */
 export async function loadKey(cfg: VaultConfig, opts: StoreOpts = {}): Promise<Buffer> {
+  if (cfg.v !== 1) throw new VaultError("locked", `不認得的 vault.json 版本（${cfg.v}），請更新 enil`);
   const key = await fetchKey(cfg, opts);
-  if (keyId(key) !== cfg.kid) throw new VaultError("missing", `拿到的是另一把鑰匙（${keyId(key)}，要的是 ${cfg.kid}）`);
+  const kid = keyId(key);
+  if (kid !== cfg.kid) throw new VaultError("missing", `拿到的是另一把鑰匙（${kid}，要的是 ${cfg.kid}）`);
   return key;
 }
 
 async function fetchKey({ store, id, kid, wrapped }: VaultConfig, opts: StoreOpts): Promise<Buffer> {
   switch (store) {
     case "keyring": {
-      const text = await keyringGet(id);
+      const text = await keyringGet(await keyringEntry(id));
       if (text === null) throw new VaultError("missing", "系統保管處裡沒有 enil 的鑰匙");
       return decode(text, "系統保管處");
     }
-    case "systemd": {
-      if (!existsSync(credFile(id))) throw new VaultError("missing", `找不到 systemd 保管的鑰匙：${credFile(id)}`);
-      return decode(await systemdCreds(["decrypt", "--user", "--name=enil-key", credFile(id), "-"]), "systemd 保管處");
-    }
+    case "systemd":
+      return decode(await systemdCreds(["decrypt", "--user", "--name=enil-key", "-", "-"], readCred(id)), "systemd 保管處");
     case "file":
       return readKeyFile(opts);
     case "passphrase": {
@@ -171,22 +214,28 @@ async function fetchKey({ store, id, kid, wrapped }: VaultConfig, opts: StoreOpt
  * 同一個 id 已經有東西就拒絕，不蓋掉。file 是外面交進來的，不由 enil 寫，用 readKeyFile。
  */
 export async function saveKey(store: Exclude<StoreName, "file">, id: string, key: Buffer, opts: StoreOpts = {}): Promise<VaultConfig> {
+  if (key.length !== 32) throw new Error("鑰匙長度不對");
   const cfg: VaultConfig = { v: 1, id, kid: keyId(key), store, on: false };
   if (store === "keyring") {
-    if (await keyringGet(id) !== null) throw new VaultError("locked", "系統保管處已經有同名的鑰匙，不覆蓋");
+    const entry = await keyringEntry(id);
+    if (await keyringGet(entry) !== null) throw new VaultError("locked", "系統保管處已經有同名的鑰匙，不覆蓋");
     try {
-      await (await keyringEntry(id)).setPassword(encode(key));
+      await entry.setPassword(encode(key));
     } catch (err) {
       throw new VaultError("locked", `系統保管處存不進去：${reason(err)}`);
     }
   } else if (store === "systemd") {
-    const sealed = await systemdCreds(["encrypt", "--user", "--name=enil-key", "-", "-"], encode(key));
-    writeFileSync(credFile(id), sealed, { mode: 0o600, flag: "wx" });
+    writeCred(id, await systemdCreds(["encrypt", "--user", "--name=enil-key", "-", "-"], encode(key)));
   } else {
     if (opts.passphrase === undefined) throw new VaultError("need-passphrase", "要輸入密碼");
     cfg.wrapped = await wrapKey(opts.passphrase, key, bindOf(id, cfg.kid));
   }
-  await loadKey(cfg, opts); // 編號對得上就是同一把
+  try {
+    if (!(await loadKey(cfg, opts)).equals(key)) throw new VaultError("locked", "讀回來的不是同一把");
+  } catch (err) {
+    if (store === "passphrase") throw err; // 只在 cfg 裡，沒有寫到外面
+    throw new VaultError((err as VaultError).code ?? "locked", `鑰匙已經寫入 ${store}（id ${id}），但還沒驗證成功：${reason(err)}`);
+  }
   return cfg;
 }
 
@@ -194,7 +243,7 @@ export async function saveKey(store: Exclude<StoreName, "file">, id: string, key
 
 export interface HostFacts {
   platform: string;
-  /** 桌面的保管處有回應 */
+  /** 桌面的保管處有回應（開了 linger 就不問，一律 false） */
   secretService: boolean;
   /** 開了 linger：開機就啟動，那時還沒有人解鎖桌面的保管處 */
   linger: boolean;
@@ -207,18 +256,18 @@ export interface HostFacts {
   keyFile: boolean;
 }
 
-export async function probeHost(): Promise<HostFacts> {
-  const run = (cmd: string, ...args: string[]) => {
-    try { return execFileSync(cmd, args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }); } catch { return undefined; }
-  };
+export function probeHost(): HostFacts {
   const linux = process.platform === "linux";
+  const linger = linux && existsSync(`/var/lib/systemd/linger/${userInfo().username}`);
+  // 另開程序問，卡住才能真的停掉。開了 linger 就不會用桌面的保管處，不必問。
+  const ask = `new (require("@napi-rs/keyring").Entry)("enil", "probe", ${JSON.stringify(KEYRING_OPTS)}).getPassword()`;
   return {
     platform: process.platform,
-    secretService: linux && await keyringGet("probe").then(() => true, () => false),
-    linger: linux && existsSync(`/var/lib/systemd/linger/${userInfo().username}`),
-    systemd: linux ? Number(/^systemd (\d+)/.exec(run("systemctl", "--version") ?? "")?.[1]) || undefined : undefined,
+    secretService: linux && !linger && query(process.execPath, "-e", ask) !== undefined,
+    linger,
+    systemd: linux ? Number(/^systemd (\d+)/.exec(query("systemctl", "--version") ?? "")?.[1]) || undefined : undefined,
     userCreds: linux && existsSync("/run/systemd/io.systemd.Credentials"),
-    tpm: linux && run("systemd-creds", "has-tpm2") !== undefined, // 完整可用才會 exit 0
+    tpm: linux && query("systemd-creds", "has-tpm2") !== undefined, // 完整可用才會 exit 0
     keyFile: Boolean(process.env.ENIL_KEY_FILE || process.env.CREDENTIALS_DIRECTORY),
   };
 }

@@ -2,10 +2,12 @@
 //
 // 最要緊的一件事：選定的來源拿不到鑰匙時就停住，不換別的來源、不產生新鑰匙。
 // Windows 與 macOS 會在真的系統保管處存一把 enil-test- 開頭的假鑰匙，結束時刪掉。
+// 沒裝 @napi-rs/keyring 就跳過那一段。
 
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
-import { registerHooks } from "node:module";
+import { registerHooks, syncBuiltinESMExports } from "node:module";
+import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { inspect } from "node:util";
@@ -17,7 +19,7 @@ delete process.env.CREDENTIALS_DIRECTORY;
 import assert from "node:assert";
 
 // 假的系統保管處：store 是內容，broken 是打不開。fake 關掉就用真的。
-const ring = { store: new Map<string, string>(), broken: "", options: undefined as unknown };
+const ring = { store: new Map<string, string>(), broken: "", lossy: false, options: undefined as unknown };
 (globalThis as any).ring = ring;
 let fake = true;
 let loads = 0; // 有沒有人去載入 keyring 套件
@@ -25,7 +27,7 @@ const FAKE = "data:text/javascript," + encodeURIComponent(`export class AsyncEnt
   constructor(service, id, options) { this.id = id; globalThis.ring.options = options; }
   #check() { if (globalThis.ring.broken) throw new Error(globalThis.ring.broken); }
   async getPassword() { this.#check(); return globalThis.ring.store.get(this.id) ?? null; }
-  async setPassword(v) { this.#check(); globalThis.ring.store.set(this.id, v); }
+  async setPassword(v) { this.#check(); globalThis.ring.store.set(this.id, globalThis.ring.lossy ? "壞掉" : v); }
 }`);
 registerHooks({
   resolve(specifier, context, next) {
@@ -35,8 +37,18 @@ registerHooks({
   },
 });
 
+// failCred 開著時，寫 .cred 只寫進前半就丟錯，模擬硬碟滿。
+let failCred = false;
+const { writeFileSync: realWrite } = fs;
+fs.writeFileSync = ((f: any, data: string, ...rest: any[]) => {
+  if (!failCred || !String(f).includes(".cred")) return (realWrite as any)(f, data, ...rest);
+  realWrite(f, data.slice(0, data.length >> 1));
+  throw new Error("ENOSPC");
+}) as any;
+syncBuiltinESMExports();
+
 const { keyId, newKey } = await import("./vault-format.js");
-const { loadKey, readKeyFile, recommend, saveKey, storeFrom, VaultError } = await import("./vault-store.js");
+const { diskRelation, loadKey, readKeyFile, recommend, saveKey, storeFrom, tooOpen, VaultError } = await import("./vault-store.js");
 type Config = Awaited<ReturnType<typeof saveKey>>;
 
 const posix = process.platform !== "win32";
@@ -70,6 +82,17 @@ try {
   await fails(() => loadKey(saved), "missing", /另一把鑰匙/);
   ring.store.set("t", "亂寫的");
   await fails(() => loadKey(saved), "locked", /不是 enil 的鑰匙/);
+  await fails(() => loadKey({ ...saved, v: 2 } as any), "locked", /版本（2）/);
+  // 存進去但讀回來不對：要講已經寫入、是哪一個
+  ring.lossy = true;
+  await fails(() => saveKey("keyring", "寫壞的", key), "locked", /已經寫入 keyring（id 寫壞的），但還沒驗證成功/);
+  ring.lossy = false;
+  // 長度不對：每種來源都在寫入前就擋
+  const size = ring.store.size;
+  for (const store of ["keyring", "systemd", "passphrase"] as const) {
+    await assert.rejects(saveKey(store, "短的", Buffer.alloc(1), { passphrase: pass }), /長度不對/);
+  }
+  assert.equal(ring.store.size, size);
 
   // ---- passphrase
   const withPass = await saveKey("passphrase", "t", key, { passphrase: pass });
@@ -90,14 +113,13 @@ try {
       chmodSync(file, mode);
       await fails(() => readKeyFile({ acceptSameDisk: true }), "locked", /權限太寬/);
     }
-    // systemd 給的目錄：權限位元會是 0440（實際用 ACL 只給服務的帳號）
+    // 自己把 CREDENTIALS_DIRECTORY 指到一般資料夾：照 0600 檢查，不放寬
     delete process.env.ENIL_KEY_FILE;
     process.env.CREDENTIALS_DIRECTORY = dir;
     chmodSync(file, 0o440);
-    assert.deepEqual(await loadKey(cfg("file"), { acceptSameDisk: true }), key);
-    chmodSync(file, 0o444);
     await fails(() => readKeyFile({ acceptSameDisk: true }), "locked", /權限太寬/);
     chmodSync(file, 0o600);
+    assert.deepEqual(await loadKey(cfg("file"), { acceptSameDisk: true }), key);
     writeFileSync(file, text.slice(0, -4));
     await fails(() => readKeyFile({ acceptSameDisk: true }), "locked", /不是 enil 的鑰匙/);
     rmSync(file);
@@ -110,19 +132,35 @@ try {
     await fails(() => readKeyFile({ acceptSameDisk: true }), "locked", /Windows/);
   }
 
+  // 真的 systemd 位置才允許 0440。那裡只有 root 能建檔，這裡只驗判斷本身。
+  const cred = "/run/credentials/enil.service/enil-key";
+  assert.deepEqual([0o400, 0o440, 0o444, 0o460].map((m) => tooOpen(cred, m)), [false, false, true, true]);
+  for (const path of ["/tmp/run/credentials/x/enil-key", "/run/credentials-x/enil-key"]) assert(tooOpen(path, 0o440));
+
+  assert.equal(diskRelation(dir, tmpdir()), "same");
+  if (process.platform === "linux") assert.equal(diskRelation("/dev/shm", "/proc"), "different"); // 記憶體檔
+  if (posix) assert.equal(process.platform === "linux" ? diskRelation("/proc", "/sys") : diskRelation("/dev", dir), "unknown");
+
   // ---- systemd：用假的指令確認鑰匙不放在參數裡。真的 systemd 要在 Linux 上另外跑。
   if (posix) {
     const bin = join(dir, "bin");
     mkdirSync(bin);
-    writeFileSync(join(bin, "systemd-creds"), `#!/bin/sh\necho "$@" >> "${dir}/args"\n[ "$1" = encrypt ] && exec cat\nexec cat "$4"\n`, { mode: 0o755 });
+    writeFileSync(join(bin, "systemd-creds"), `#!/bin/sh\necho "$@" >> "${dir}/args"\nexec cat\n`, { mode: 0o755 });
     process.env.PATH = `${bin}:${PATH}`;
     const bySystemd = await saveKey("systemd", "t", key);
     assert.deepEqual(await loadKey(bySystemd), key);
-    await assert.rejects(saveKey("systemd", "t", newKey()), /EEXIST/); // 不覆蓋
+    await fails(() => saveKey("systemd", "t", newKey()), "locked", /不覆蓋/);
     assert.deepEqual(await loadKey(bySystemd), key);
+    failCred = true;
+    await fails(() => saveKey("systemd", "滿了", key), "locked", /寫不進去/);
+    failCred = false;
+    assert.deepEqual(readdirSync(dir).filter((f) => f.includes(".cred")), ["key-t.cred"]); // 沒有殘檔
+    assert.deepEqual(await loadKey(await saveKey("systemd", "滿了", key)), key); // 可以直接重試
     assert(!readFileSync(join(dir, "args"), "utf8").includes(text));
     writeFileSync(join(bin, "systemd-creds"), "#!/bin/sh\necho 解不開 >&2\nexit 1\n");
     await fails(() => loadKey(bySystemd), "locked", /解不開/);
+    writeFileSync(join(bin, "systemd-creds"), "#!/bin/sh\nexec sleep 60\n");
+    await fails(() => loadKey(bySystemd), "locked", /10 秒沒有回應/);
     process.env.PATH = PATH;
   }
 
@@ -152,6 +190,8 @@ try {
   await stops(cfg("systemd", { id: "沒有", wrapped }), others, "missing");
   writeFileSync(join(dir, "key-壞的.cred"), "壞的");
   await stops(cfg("systemd", { id: "壞的", wrapped }), others, "locked");
+  mkdirSync(join(dir, "key-讀不了.cred")); // 檔案在但讀不了，不能說成沒有
+  await stops(cfg("systemd", { id: "讀不了", wrapped }), others, "locked");
   process.env.ENIL_KEY_FILE = join(dir, "沒有這個檔");
   await stops(cfg("file", { wrapped }), others, posix ? "missing" : "locked");
   delete process.env.ENIL_KEY_FILE;
@@ -190,18 +230,20 @@ try {
 
   // ---- 真的系統保管處：另一個程序也拿得到同一把
   fake = false;
-  if (process.platform !== "linux") {
-    const { Entry } = await import("@napi-rs/keyring");
-    const id = `enil-test-${process.pid}`;
+  const keyring = process.platform === "linux" ? undefined : await import("@napi-rs/keyring").catch(() => undefined);
+  if (!keyring) console.log("跳過：真的系統保管處（Linux，或沒裝 @napi-rs/keyring）");
+  else {
+    const id = `enil-test-${randomUUID()}`;
+    const item = new keyring.Entry("enil", id);
     try {
       const real = await saveKey("keyring", id, key);
       const code = `import("./vault-store.ts").then((m) => m.loadKey(${JSON.stringify(real)})).then(() => console.log("same"))`;
       const out = execFileSync(process.execPath, ["--import", "tsx", "-e", code], { encoding: "utf8" });
       assert.equal(out.trim(), "same");
     } finally {
-      new Entry("enil", id).deletePassword();
+      if (item.getPassword() === text) item.deletePassword(); // 只刪自己存進去的
     }
-    assert.equal(new Entry("enil", id).getPassword(), null);
+    assert.equal(item.getPassword(), null);
   }
 } finally {
   rmSync(dir, { recursive: true, force: true });
