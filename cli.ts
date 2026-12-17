@@ -16,10 +16,12 @@
 // ENIL_READONLY=1 時，會送出或標已讀的指令 exit 3（見下面 readonlyBlocked）
 import { connect } from "node:net";
 import { parseArgs } from "node:util";
-import { readArchive } from "./archive.js";
+import { readArchive, unreadableLines } from "./archive.js";
 import { SOCK } from "./paths.js";
 import { runBroadcast } from "./broadcast.js";
+import { ask as askHuman } from "./prompt.js";
 import { archiveFrom, searchArchive } from "./search.js";
+import { openVault } from "./vault.js";
 
 class DaemonDown extends Error {
   constructor() { super("daemon 沒在跑（npm run daemon）"); }
@@ -45,6 +47,13 @@ function ask(req: unknown): Promise<any> {
 
 const printLines = (lines: readonly string[]) => { if (lines.length) process.stdout.write(lines.join("\n") + "\n"); };
 
+/** 有幾行解不開：其他的照給，但要講出來，而且失敗代碼不是 0，接著處理的程式才知道少了東西。 */
+const warnUnreadable = ({ unreadable }: { unreadable?: number }) => {
+  if (!unreadable) return;
+  console.error(`⚠️  存檔有 ${unreadable} 行加密過但解不開，結果裡沒有那幾行`);
+  process.exitCode = 1;
+};
+
 /** archive --follow：一直印到連線斷掉（丟錯）。 */
 function follow(req: unknown): Promise<never> {
   return new Promise((_, reject) => {
@@ -58,7 +67,7 @@ function follow(req: unknown): Promise<never> {
         const res = JSON.parse(buf);
         buf = next;
         if (res.event) printLines([res.data]);
-        else if (res.ok) printLines(res.data.lines);
+        else if (res.ok) { warnUnreadable(res.data); printLines(res.data.lines); }
         else { sock.destroy(); reject(new Error(res.error)); return; }
       }
     });
@@ -166,13 +175,19 @@ if (onArchive) {
   const { chat } = opts;
   const limit = opts.limit === undefined ? undefined : Number(opts.limit);
   const query = words.join(" ");
-  /** daemon 在就問它，沒在跑才自己讀。 */
-  const askOr = async (req: unknown, local: () => unknown): Promise<any> => {
-    const res = await ask(req).catch((err) => {
-      if (err instanceof DaemonDown) return { ok: true, data: local() };
-      throw err;
+  /** daemon 在就問它，沒在跑才自己拿鑰匙、自己讀。拿不到鑰匙就報錯，不能印出空的。 */
+  const askOr = async (req: unknown, local: () => object): Promise<any> => {
+    const res = await ask(req).catch(async (err) => {
+      if (!(err instanceof DaemonDown)) throw err;
+      let locked = await openVault();
+      if (locked?.code === "need-passphrase" && process.stdin.isTTY) {
+        locked = await openVault({ passphrase: await askHuman("開機密碼：", true, process.stderr), remember: false });
+      }
+      if (locked) throw new Error(`存檔已加密，讀不了：${locked.message}`);
+      return { ok: true, data: { ...local(), unreadable: unreadableLines() || undefined } };
     });
     if (!res.ok) throw new Error(res.error);
+    warnUnreadable(res.data);
     return res.data;
   };
   try {

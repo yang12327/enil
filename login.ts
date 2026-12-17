@@ -4,6 +4,7 @@ import { BaseClient } from "@evex/linejs/base";
 import qrcode from "qrcode-terminal";
 import { STORAGE_FILE, prepareStorage } from "./paths.js";
 import { SafeFileStorage } from "./storage.js";
+import { requireVault } from "./vault.js";
 import nacl from "tweetnacl";
 import crypto from "node:crypto";
 
@@ -180,6 +181,7 @@ export async function login(
   handlers: LoginHandlers = {},
   opts: LoginOptions = {},
 ): Promise<Client> {
+  requireVault(); // 沒有鑰匙就讀不到憑證，不能當成「沒登入過」去開 QR
   const qrAllowed = opts.qrAllowed ?? false;
   const needQr = (reason?: string, retryable = false) => {
     if (!qrAllowed) throw new NeedsQrLogin(reason, retryable);

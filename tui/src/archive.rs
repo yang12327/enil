@@ -35,12 +35,11 @@ pub fn search(query: &str, limit: usize) -> Found {
         Ok(v) => {
             let count = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0) as usize;
             let rows = v.get("messages").and_then(Value::as_array);
-            Ok(Found {
-                hits: rows.into_iter().flatten().filter_map(hit).collect(),
-                total: count("total"),
-                searched: count("searched"),
-                error: None,
-            })
+            let hits: Vec<Hit> = rows.into_iter().flatten().filter_map(hit).collect();
+            let bad = count("unreadable");
+            // 有找到就照常列出；一筆都沒有時，不能說成沒有符合的
+            let error = (bad > 0 && hits.is_empty()).then(|| format!("存檔有 {bad} 行加密過但解不開，其他的沒有符合"));
+            Ok(Found { hits, total: count("total"), searched: count("searched"), error })
         }
         Err(e) if e.starts_with("不認得的指令") || e.starts_with("daemon 沒在跑") => {
             search_file(&client::state_dir().join("archive.jsonl"), query)
@@ -82,7 +81,7 @@ fn load(path: &Path) -> Result<Vec<Hit>, String> {
     let mut rows: Vec<Value> = Vec::new();
     for line in raw.lines() {
         if encrypted(line) {
-            return Err("部分存檔已加密，請更新 daemon".into());
+            return Err("存檔已加密，要由 daemon 讀：請先啟動 daemon；開著的話請更新它".into());
         }
         let Ok(mut m) = serde_json::from_str::<Value>(line) else { continue };
         if !m.is_object() {

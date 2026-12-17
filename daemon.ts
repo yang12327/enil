@@ -20,10 +20,13 @@ import { basename, join, sep } from "node:path";
 import { callerOf, type Chat, type ChatEvent, Line, type Msg } from "./line.js";
 import { NeedsQrLogin } from "./login.js";
 import { Backlog, type Last, type Latest, type Missing, within } from "./catchup.js";
-import { APNS_FILE, CATCHUP_FILE, expandHome, IS_WINDOWS, MEDIA_DIR, PUSH_DEVICES_FILE, REMOTE_TOKEN_FILE, replaceFile, sockPaths, STATE_DIR, STATE_FILE } from "./paths.js";
-import { appendArchive, archiveLines, olderFrom, readArchive, timeIn } from "./archive.js";
+import { APNS_FILE, CATCHUP_FILE, expandHome, IS_WINDOWS, MEDIA_DIR, PUSH_DEVICES_FILE, REMOTE_TOKEN_FILE, sockPaths, STATE_DIR } from "./paths.js";
+import { appendArchive, archiveLines, olderFrom, readArchive, timeIn, unreadableLines } from "./archive.js";
 import { archiveFrom, searchArchive } from "./search.js";
 import { checkCommand } from "./request.js";
+import { loadVip, saveVip, stateHidden, writeStateFile } from "./state-file.js";
+import { openVault, remembered, requireVault, vaultState } from "./vault.js";
+import { VaultError } from "./vault-store.js";
 import { activityPayload, apnsPush, voipPush, type ApnsConfig, type PushDevice } from "./apns.js";
 import { isVip, MAC_REPLY_BUTTON, macAlertArgs, setVip, vipAlertArgs, vipList } from "./vip.js";
 
@@ -62,8 +65,10 @@ interface VipAlert {
   time: number;
 }
 
-/** 離線期間漏掉、還沒補完的部分。 */
-const backlog = new Backlog(CATCHUP_FILE);
+/** 離線期間漏掉、還沒補完的部分。restore() 才讀，登入一定在那之後。 */
+let backlog: Backlog;
+/** 上次留下的東西讀回來了沒。加密開著時要先拿到鑰匙；還沒讀回來就不能寫，會蓋掉。 */
+let restored = false;
 
 let state: State = {
   me: null,
@@ -71,7 +76,7 @@ let state: State = {
   login: { status: "starting" },
   chats: [],
   vip: [],
-  missing: backlog.missing,
+  missing: [],
 };
 let line: Line | undefined;
 /** macOS 開著的 VIP 對話框，一個聊天室一個（見 macAlert）。writeState 會用到，所以宣告在這。
@@ -88,15 +93,19 @@ function writeState() {
   }
   // macOS 的對話框跟著一起收：讀過（或那則被收回）就關掉，跟 omarchy 的大卡片一樣。
   for (const [chat, dialog] of macAlerts) if (!state.vip.some((a) => a.chat === chat)) dialog?.kill();
-  // 先寫暫存再 rename：讀的人（FileView）不會看到寫到一半的檔案。
-  const tmp = `${STATE_FILE}.tmp`;
   try {
-    writeFileSync(tmp, JSON.stringify(state, null, 2));
-    replaceFile(tmp, STATE_FILE);
+    writeStateFile(state);
   } catch (err) {
     // Windows：別的程式一直開著 state.json 就換不掉。少更新一次，下次再寫，不能拖垮 daemon。
     if (!IS_WINDOWS) throw err;
     console.warn("state.json 這次沒寫成：", (err as Error).message);
+  }
+  if (restored) {
+    try {
+      saveVip(state.vip);
+    } catch (err) {
+      console.warn("還沒讀的提醒這次沒存成：", (err as Error).message);
+    }
   }
   syncActivities();
 }
@@ -146,10 +155,18 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
     if ("viewing" in req) {
       viewing = req.viewing ? { chat: String(req.viewing), until: Date.now() + VIEWING_TTL_MS } : undefined;
     }
-    return state;
+    return { ...state, vault: vaultState() };
+  },
+  /** 用開機密碼保管鑰匙時，由人輸入密碼。 */
+  async unlock(_line, req) {
+    const failed = await openVault({ passphrase: String(req.passphrase ?? ""), remember: req.remember !== false });
+    if (failed) throw failed;
+    wake?.();
+    return { remembered: remembered() };
   },
   async login() {
     if (line) return { status: "ok" };
+    requireVault();
     void startLogin(true);
     return { status: "starting" };
   },
@@ -200,6 +217,7 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
     // 伺服器給不滿（只留約兩週、或翻到底了）：從自己存的 archive 補更舊的。
     if (msgs.length >= count) return msgs;
     const lines = archiveLines();
+    if (!msgs.length && unreadableLines()) throw new VaultError("locked", `存檔有 ${unreadableLines()} 行加密過但解不開，沒辦法確定有沒有更舊的訊息`);
     const edge = msgs.length ? msgs[0].time
       : req.before ? line.timeOf(String(req.before)) ?? timeIn(lines, String(req.before))
       : Number.MAX_SAFE_INTEGER;
@@ -207,10 +225,10 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
     return [...olderFrom(lines, req.chat, edge, count - msgs.length, new Set(msgs.map((m) => m.id))), ...msgs];
   },
   async search(_line, req) {
-    return searchArchive(readArchive(), String(req.query ?? ""), req.chat, req.limit);
+    return { ...searchArchive(readArchive(), String(req.query ?? ""), req.chat, req.limit), unreadable: unreadableLines() || undefined };
   },
   async archive(_line, req) {
-    return { lines: archiveFrom(readArchive(), req.chat, req.since) };
+    return { lines: archiveFrom(readArchive(), req.chat, req.since), unreadable: unreadableLines() || undefined };
   },
   async download(line, req) {
     // 用 messageId 而不是 id：請求信封本身有一個對帳用的 id，
@@ -346,7 +364,7 @@ let activitySig = "";
 const starting = new Set<string>();
 
 function syncActivities(force = false) {
-  if (!apns) return;
+  if (!apns || !restored) return; // 提醒還沒讀回來，不能當成讀完了而把卡片收掉
   const sig = state.vip.map((a) => a.id).join(",");
   if (!force && sig === activitySig) return;
   // 提醒變多才出聲；變少（讀掉一部分）或只是補內容就安靜更新。
@@ -534,7 +552,7 @@ function raiseVip(alert: VipAlert, fromMid: string, ring: boolean) {
   void avatar.then((path) => {
     if (path && state.vip.includes(alert)) { alert.avatar = path; writeState(); }
   });
-  if (!hasOverlay()) alertVip(chat, name, from, text, avatar);
+  if (stateHidden() || !hasOverlay()) alertVip(chat, name, from, text, avatar);
 }
 
 /**
@@ -882,13 +900,23 @@ async function claimSocket(sock: string): Promise<void> {
 mkdirSync(STATE_DIR, { recursive: true });
 const [SOCK, ...ALSO] = sockPaths(STATE_DIR); // 要在目錄建好之後算，ALSO 只有 Windows 的預設目錄才有
 // 上一次還沒讀的 VIP 提醒：只放在記憶體的話，daemon 一重開就沒了，而那則訊息已經存檔過，
-// 補抓時也不會再當成新的 —— 提醒就這樣被吞掉。從上次的 state 讀回來。
-try {
-  const prev = JSON.parse(readFileSync(STATE_FILE, "utf8"));
-  if (Array.isArray(prev.vip)) state.vip = prev.vip;
+// 補抓時也不會再當成新的 —— 提醒就這樣被吞掉。從上次存的讀回來。
+function restore() {
+  state.vip = loadVip();
   // 重啟不算「提醒有變」：這些上次就通報過了，不要每次重啟都再響一輪。
   activitySig = state.vip.map((a) => a.id).join(",");
-} catch { /* 第一次跑，或檔案壞了 */ }
+  backlog = new Backlog(CATCHUP_FILE);
+  state.missing = backlog.missing;
+  restored = true;
+}
+/** 拿鑰匙最多擋住啟動多久。系統保管處可能正在等人按同意。 */
+const VAULT_WAIT_MS = 5_000;
+let opening = openVault(); // 沒開加密就馬上好
+await Promise.race([opening, new Promise((resolve) => setTimeout(resolve, VAULT_WAIT_MS))]);
+/** 還在等鑰匙就說明原因，不然 state 看起來像正在登入。 */
+const showLocked = () => { state.login = { status: "idle", error: vaultState().error }; };
+if (vaultState().error) showLocked();
+else restore();
 try {
   for (const sock of [SOCK, ...ALSO]) await claimSocket(sock);
 } catch (err) {
@@ -913,7 +941,7 @@ const sha = (s: string) => createHash("sha256").update(s).digest();
 // 先雜湊再比：timingSafeEqual 要兩邊等長，而且長度本身也不該漏出去。
 const tokenOk = (t: unknown) => typeof t === "string" && timingSafeEqual(sha(t), sha(REMOTE_TOKEN));
 
-const NO_SESSION = new Set(["state", "login", "file", "push-register", "vip", "search", "archive"]);
+const NO_SESSION = new Set(["state", "login", "unlock", "file", "push-register", "vip", "search", "archive"]);
 
 const onConn = (remote: boolean) => (sock: Socket) => {
   let authed = !remote;
@@ -949,19 +977,25 @@ const onConn = (remote: boolean) => (sock: Socket) => {
         }
         // 同樣要的是連線本身。先給 since 之後已經有的（沒給就只要新的），同一輪就登記，中間不會漏。
         if (req.cmd === "archive" && req.follow) {
+          requireVault();
           const lines = req.since === undefined ? [] : archiveFrom(readArchive(), req.chat, req.since);
+          const unreadable = req.since === undefined ? undefined : unreadableLines() || undefined;
           followers.set(sock, req.chat);
-          sock.write(JSON.stringify({ ok: true, id: reqId, data: { lines } }) + "\n");
+          sock.write(JSON.stringify({ ok: true, id: reqId, data: { lines, unreadable } }) + "\n");
           continue;
         }
         const handler = handlers[req.cmd];
         if (!handler) throw new Error(`不認得的指令：${req.cmd}`);
         // state 在登入前就能查（UI 靠它顯示 QR）；file、push-register、vip、search、archive 不碰 LINE；其餘指令要有 session。
-        if (!NO_SESSION.has(req.cmd) && !line) throw new Error("還沒登入");
+        if (!NO_SESSION.has(req.cmd) && !line) {
+          requireVault();
+          throw new Error("還沒登入");
+        }
         // id 原樣回傳：呼叫端同時發多筆時才不會把回應對錯請求。
         reply = JSON.stringify({ ok: true, id: reqId, data: await handler(line!, req) });
       } catch (err) {
-        reply = JSON.stringify({ ok: false, id: reqId, error: (err as Error)?.message ?? String(err) });
+        const code = err instanceof VaultError ? `vault-${err.code}` : undefined;
+        reply = JSON.stringify({ ok: false, id: reqId, error: (err as Error)?.message ?? String(err), code });
       }
       sock.write(reply + "\n");
     }
@@ -1124,9 +1158,26 @@ setInterval(async () => {
   }
 }, RESYNC_MS);
 
-seedKnownFromArchive();
-// 啟動只試快取憑證；沒有就停在 idle 等人按登入。
-void startLogin(false);
+/** 等鑰匙時叫醒下面的等待。 */
+let wake: (() => void) | undefined;
+/**
+ * 沒有鑰匙就讀不到憑證與存檔：不登入、不產生 QR、不寫檔，隔一陣子再試（systemd、系統保管處可能比 daemon 晚準備好）。
+ * 有了才讀回上次的資料。啟動只試快取憑證；沒有就停在 idle 等人按登入。
+ */
+async function begin() {
+  for (let delay = RETRY_MIN_MS; vaultState().error; delay = Math.min(delay * 2, RETRY_MAX_MS)) {
+    if (!await opening) break;
+    console.warn(`🔒 ${vaultState().error}（${Math.round(delay / 1000)} 秒後再試）`);
+    showLocked();
+    writeState();
+    await new Promise<void>((resolve) => { wake = resolve; setTimeout(resolve, delay); });
+    opening = openVault();
+  }
+  if (!restored) restore();
+  seedKnownFromArchive();
+  await startLogin(false);
+}
+void begin();
 
 // linejs 背景的 noop（連線檢查）失敗時沒有 .catch —— 被踢的那一刻，NOT_AUTHORIZED_DEVICE 會從
 // 這裡冒出來，以前整個 daemon 就當掉、重開後只說「沒有可用的憑證」。那種當成被踢處理；
