@@ -693,6 +693,7 @@ async function test() {
     await check("匯入 40 萬則：途中收得到新訊息；隨時強制結束，不是全部就是沒有", a, async () => {
       await up(a);
       const events = a.subscribe();
+      await a.until("訂閱好了", () => events.length > 0); // 不然第一則可能比訂閱早到
       let done = false;
       const run = a.ask({ cmd: "importRun", path, chat: u }).finally(() => done = true);
       const sent: M[] = [];
@@ -706,7 +707,9 @@ async function test() {
       assert.ok(during >= 3, `途中只收到 ${during} 則`);
       await a.until("全部收到", () => sent.every((m) => a.ids().includes(m.id)));
       assert.equal(new Set(a.ids()).size, a.ids().length);
-      await a.until("每則都通知", () => events.filter((e) => e.event === "message").length === sent.length);
+      const told = () => events.filter((e) => e.event === "message").map((e) => e.data.id);
+      await a.until("最後一則的通知", () => told().includes(sent.at(-1)!.id));
+      assert.deepEqual(told(), sent.map((m) => m.id), "每則通知一次");
       console.log(`　　　途中收到 ${during}/${sent.length} 則`);
 
       const t0 = Date.now();
