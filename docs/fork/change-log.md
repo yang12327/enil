@@ -2,6 +2,14 @@
 
 新的放上面。
 
+## 2026-12-18　官方帳號標記、社群聊天室
+
+- 兩個 feat commit，都可送回主倉庫。
+- `chats`、`contacts` 多 `official`；`state` 的回應多 `features`（不寫進 `state.json`）。
+- 新指令 `squareChats`、`squareRead`，新事件 `square-message`；既有 `squares`、`squareHistory` 的格式沒有改。
+- 修正：社群事件很多時，`squareHistory` 拿不到最新的。
+- 驗證：Windows 11、Node 24，用假的 LINE 連線。沒有登入 LINE，真帳號核對還沒做。
+
 ## 2026-12-18　長時間離線後的補抓
 
 - 新增 `catchup.ts` 與測試，`daemon.ts`、`line.ts` 接上（可送回主倉庫）。`state.json` 多一個 `missing`，其他格式沒有改。
