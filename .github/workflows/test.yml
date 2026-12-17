@@ -1,5 +1,5 @@
 # 只屬於這個 fork：送回主倉庫時不帶這個檔。
-# 只跑不碰 LINE 的測試，不登入、不啟動 daemon，也不需要任何 secret。
+# 只跑不碰 LINE 的測試，登入都是假的，也不需要任何 secret。
 name: 測試
 
 # 每個分支推送就跑，結果會掛在該 commit 上，PR 也看得到。不另外聽 pull_request，避免同一個 commit 跑兩次。
