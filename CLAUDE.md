@@ -75,7 +75,12 @@ storage 裡的 keyId 標籤是對的、內容是錯的，光看檔案完全看�
   `requiredToFetchChatEvents` 欄位就是在說這件事，我看過卻沒在意。現在通知流只拿來
   撿聊天室名字與發話者名字（聊天室事件流裡沒有 `senderDisplayName`）。
   第一次拉某個聊天室時沒有游標，伺服器會從歷史開頭給 —— 那些不能交出去，否則會
-  重灌 archive、讓 watcher 重複通報。用 `#squareSince` 與已交出 id 的集合擋兩道。
+  重灌 archive、讓 watcher 重複通報。用每個聊天室的 `since` 與已交出 id 的集合擋兩道。
+- **OpenChat 的歷史只能從舊往新翻**，要最新的就得從頭讀到尾。只有輪詢（`#squarePoll`）會讀，
+  每個聊天室的最後 300 則留在記憶體，`squareHistory` 與 `squareRead` 都從那裡拿，不要另外去讀。
+  一輪最多 20 頁，沒追到最新之前手上的是中段，不能當最近的訊息給出去。
+  `syncToken` 失效時 LINE 回什麼**沒有用真帳號驗證過**，現在只認 `ILLEGAL_ARGUMENT`，
+  而且只從頭讀一次，再被拒絕就留在原地重試。
 - **OpenChat 的圖不能走 E2EE 分支**。square 訊息也有 `chunks`，所以
   `download()` 原本的分支順序會先進 `downloadMediaByE2EE`，而它在
   `base/obs/mod.ts:441` 明確擋掉非 `u`/`c` 開頭的 mid，直接丟 `Invalid mid`。

@@ -20,7 +20,8 @@ export interface Found {
 // 存檔整份重讀過的話 lines 會是另一個陣列，就重來。
 // ponytail: 等於多留一份解析過的存檔在記憶體。大到有感再建索引。
 let parsed: { lines: readonly string[]; read: number; byId: Map<string, Msg> } | undefined;
-function latest(lines: readonly string[]): Iterable<Msg> {
+/** 存檔裡每則的最後版本。 */
+export function latest(lines: readonly string[]): Iterable<Msg> {
   if (parsed?.lines !== lines) parsed = { lines, read: 0, byId: new Map() };
   for (; parsed.read < lines.length; parsed.read++) {
     refuseEncrypted(lines[parsed.read]);

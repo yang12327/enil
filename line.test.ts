@@ -12,7 +12,7 @@ import assert from "node:assert";
 import { createHash, createHmac } from "node:crypto";
 // 動態 import：靜態 import 會被提到最前面，比上面那行設環境變數還早執行，
 // 那樣 paths.js 算出來的就是真的狀態目錄。
-const { callerOf, plainAllowed, chunkedMac, rejectEmptyUpload, flexOf, safeExt, mentionsOf, mentionMeta, reactionName, stickerOf, packOf } = await import("./line.js");
+const { callerOf, isOfficial, plainAllowed, chunkedMac, rejectEmptyUpload, flexOf, safeExt, mentionsOf, mentionMeta, reactionName, stickerOf, packOf } = await import("./line.js");
 
 const flex = flexOf(JSON.stringify({
   type: "bubble",
@@ -33,6 +33,10 @@ const flex = flexOf(JSON.stringify({
 assert.deepEqual(flex.images, ["https://cdn.example/a.jpg"]);
 assert.equal(flex.text, "商品名稱\nNT$990\n[查看]");   // span 蓋過 text、空白行不留
 assert.deepEqual(flex.links, ["https://example.com/item"]); // 同一個連結只留一次
+
+// 官方帳號：只認明確的 true，其他一律當一般聊天。怎麼加到好友的（type）不算數。
+assert.equal(isOfficial({ capableBuddy: true }), true);
+for (const c of [undefined, {}, { capableBuddy: false }, { capableBuddy: 1 }, { capableBuddy: "true" }, { type: "PROMOTION_BOT" }]) assert.equal(isOfficial(c), false);
 
 assert.deepEqual(flexOf("不是 JSON"), { images: [], text: "", links: [] });
 

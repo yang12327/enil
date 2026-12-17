@@ -1,4 +1,4 @@
-// 補抓接在 daemon 裡的自我檢查：npx tsx daemon.test.ts
+// daemon 整機的自我檢查：補抓、官方帳號、社群。npx tsx daemon.test.ts
 //
 // 真的啟動 daemon，但 login.js 換成下面的假 LINE，不碰 LINE、不需要憑證。每一段用自己的暫存狀態目錄。
 // 同一個檔有三種身分：測試本身、daemon 的 --import（換掉 login.js）、假的 login.js。
@@ -8,7 +8,7 @@ const SELF = import.meta.url.split("?")[0];
 const WORLD = process.env.ENIL_TEST_WORLD;
 
 /** 假伺服器上的一則。lost：推送不會送來。edit：以編輯的形式推送。 */
-interface M { id: string; chat: string; time: number; text: string; lost?: boolean; edit?: boolean }
+interface M { id: string; chat: string; time: number; text: string; lost?: boolean; edit?: boolean; image?: boolean }
 interface World {
   messages: M[];
   /** 讀歷史會出錯的聊天室。 */
@@ -19,6 +19,18 @@ interface World {
   unread?: Record<string, number>;
   /** 拿清單要多久。 */
   listLatency?: number;
+  /** 社群聊天室的訊息，舊到新。 */
+  square?: M[];
+  /** 這次讀社群聊天室會出的錯：expired 是位置失效（沒帶位置的照常），offline 是連不上。 */
+  squareError?: "expired" | "offline";
+  /** 圖片下載卡住。 */
+  imageStuck?: boolean;
+  /** 下載會失敗的圖片。 */
+  badImage?: string;
+  /** 各社群聊天室讀一次要多久。 */
+  squareLatency?: Record<string, number>;
+  /** 官方帳號的 mid。 */
+  official?: string[];
   /** 每次讀歷史要多久。 */
   latency?: number;
 }
@@ -34,8 +46,9 @@ export async function login() {
   const log = (s: string) => appendFileSync(`${WORLD}.log`, s + "\n");
   const raw = (m: M) => ({
     id: m.id, from: "u" + "a".repeat(32), to: m.chat, toType: "GROUP", text: m.text,
-    createdTime: m.time, deliveredTime: m.time + 300, contentType: "NONE", contentMetadata: {},
+    createdTime: m.time, deliveredTime: m.time + 300, contentType: m.image ? "IMAGE" : "NONE", contentMetadata: {},
   });
+  const expired = () => { throw Object.assign(new Error("Request internal failed"), { data: { errorCode: "ILLEGAL_ARGUMENT" } }); };
   const client: any = new EventEmitter();
   client.getMyProfile = async () => ({ mid: "ume", displayName: "我" });
   client.listen = () => {
@@ -50,11 +63,38 @@ export async function login() {
   };
   client.base = Object.assign(new EventEmitter(), {
     e2ee: { decryptByKeyMaterial() {} },
-    obs: { uploadObjectForService() {} },
+    obs: { uploadObjectForService() {}, async downloadMessageData({ messageId }: any) {
+      log("image");
+      while (world().imageStuck) await new Promise((r) => setTimeout(r, 20));
+      if (world().badImage === messageId) throw new Error("抓不到");
+      return new Blob(["圖"]);
+    } },
     getReqseq: async () => 1,
-    square: { fetchMyEvents: async () => ({ events: [] }), fetchSquareChatEvents: async () => ({ events: [] }) },
+    square: {
+      getJoinedSquares: async () => ({ squares: [{ mid: "s1", name: "社群甲" }] }),
+      // 第一次（沒有游標）會重播聊天室的資料，跟真的一樣
+      fetchMyEvents: async ({ syncToken }: any) => syncToken && world().squareError === "expired" ? expired() : ({
+        syncToken: "x",
+        events: syncToken ? [] : [...new Set((world().square ?? []).map((m) => m.chat))].map((m) => ({
+          payload: { notifiedCreateSquareChatMember: { chat: { squareChatMid: m, squareMid: "s1", name: "聊天室" + m.slice(-1) } }, notifiedUpdateSquare: { square: { mid: "s1", name: "社群甲" } } },
+        })),
+      }),
+      async fetchSquareChatEvents({ squareChatMid, syncToken, limit }: any) {
+        const ms = (world().square ?? []).filter((m) => m.chat === squareChatMid);
+        const at = Number(syncToken ?? 0);
+        log(`square ${squareChatMid} ${at}`);
+        const { squareError: bad, squareLatency: slow } = world();
+        await new Promise((r) => setTimeout(r, slow?.[squareChatMid] ?? 0));
+        if (bad === "offline") throw new Error("fetch failed");
+        if (bad === "expired" && syncToken) expired();
+        const got = ms.slice(at, at + limit);
+        return { syncToken: String(at + got.length), events: got.map((m) => ({ payload: { receiveMessage: { squareMessage: { message: { ...raw(m), from: "p" + "a".repeat(32) } } } } })) };
+      },
+      markAsRead: async () => log("read"),
+    },
     talk: {
       noop: async () => {},
+      sendChatChecked: async () => log("read"),
       async getMessageBoxes() {
         const w = world();
         log("list");
@@ -66,7 +106,7 @@ export async function login() {
         return {
           hasNext: false,
           messageBoxes: [...by].map(([id, m]) => ({
-            id, midType: "GROUP", unreadCount: w.unread?.[id] ?? 1, lastDeliveredMessageId: { messageId: BigInt(m.id), deliveredTime: m.time + 300 },
+            id, midType: id[0] === "u" ? "USER" : "GROUP", unreadCount: w.unread?.[id] ?? 1, lastDeliveredMessageId: { messageId: BigInt(m.id), deliveredTime: m.time + 300 },
           })),
         };
       },
@@ -83,7 +123,11 @@ export async function login() {
         return page;
       },
       getChats: async ({ chatMids }: any) => ({ chats: chatMids.map((m: string) => ({ chatMid: m, chatName: "群" + Number(m.slice(1)) })) }),
-      getContacts: async ({ mids }: any) => mids.map((m: string) => ({ mid: m, displayName: "人" })),
+      getAllContactIds: async () => [...new Set(world().messages.map((m) => m.chat))].filter((m) => m[0] === "u"),
+      async getContacts({ mids }: any) {
+        log("contacts");
+        return mids.map((m: string) => ({ mid: m, displayName: "人", capableBuddy: world().official?.includes(m) ?? false }));
+      },
     },
   });
   return client;
@@ -94,9 +138,9 @@ if (WORLD) {
     registerHooks({
       resolve: (spec, ctx, next) => spec === "./login.js" ? { url: `${SELF}?fake`, shortCircuit: true, format: "module" } : next(spec, ctx),
     });
-    // 一分鐘一次的對帳、兩頁之間的一秒，都縮短
+    // 一分鐘一次的對帳、十秒一次的社群、兩頁之間的一秒，都縮短
     const { setInterval: every, setTimeout: after } = globalThis;
-    globalThis.setInterval = ((f: () => void, ms: number) => every(f, ms === 60_000 ? 250 : ms)) as typeof setInterval;
+    globalThis.setInterval = ((f: () => void, ms: number) => every(f, ms === 60_000 ? 250 : ms === 10_000 ? 1_000 : ms)) as typeof setInterval;
     globalThis.setTimeout = ((f: () => void, ms: number) => after(f, ms === 1_000 ? 5 : ms)) as typeof setTimeout;
   }
 } else {
@@ -108,6 +152,7 @@ async function test() {
   const assert = (await import("node:assert")).default;
   const { spawn } = await import("node:child_process");
   const { chmodSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } = await import("node:fs");
+  const { connect } = await import("node:net");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
   const HOUR = 3600_000;
@@ -153,6 +198,29 @@ async function test() {
       archive: () => readFileSync(at("archive.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as M),
       ids: () => a.archive().map((m) => m.id),
       log: () => existsSync(at("world.json.log")) ? readFileSync(at("world.json.log"), "utf8").split("\n").filter(Boolean) : [],
+      /** 照 socket 的契約問一次。 */
+      ask: (req: object) => new Promise<any>((resolve, reject) => {
+        let buf = "";
+        const s = connect(/👂 (.+)/.exec(out)![1].trim(), () => s.write(JSON.stringify(req) + "\n"));
+        s.on("error", reject).on("data", (d) => {
+          buf += d;
+          if (!buf.includes("\n")) return;
+          s.destroy();
+          const r = JSON.parse(buf);
+          if (r.ok) resolve(r.data); else reject(new Error(r.error));
+        });
+      }),
+      /** 開一條訂閱，收到的事件都放進回傳的陣列。 */
+      subscribe() {
+        const events: { event: string; data: any }[] = [];
+        let buf = "";
+        const s = connect(/👂 (.+)/.exec(out)![1].trim(), () => s.write('{"cmd":"subscribe"}\n'));
+        s.on("error", () => {}).on("data", (d) => {
+          buf += d;
+          for (let nl; (nl = buf.indexOf("\n")) >= 0; buf = buf.slice(nl + 1)) events.push(JSON.parse(buf.slice(0, nl)));
+        });
+        return events;
+      },
       state: () => { try { return JSON.parse(readFileSync(at("state.json"), "utf8")); } catch { return {}; } },
       async until(what: string, ok: () => boolean, ms = 20_000) {
         for (const end = Date.now() + ms; !ok(); await sleep(30)) if (Date.now() > end) assert.fail(`等不到：${what}\n${out}`);
@@ -307,6 +375,217 @@ async function test() {
       await a.until("幾份清單", () => a.log().filter((l) => l === "listed").length >= 4);
       let open = 0;
       for (const l of a.log().filter((x) => x.startsWith("list"))) { open += l === "list" ? 1 : -1; assert.ok(open <= 1, "同時拿了兩份清單"); }
+    });
+  }
+
+  {
+    const [shop, friend] = ["u" + "1".repeat(32), "u" + "2".repeat(32)];
+    const all = [shop, friend, c(1)].map((chat, i) => msg(1, now - HOUR + i, { chat }));
+    const a = account({ messages: all, official: [shop] }, all);
+    await check("官方帳號：聊天室與好友都標得出來，其他的沒有這個欄位，不多問 LINE", a, async () => {
+      a.start();
+      await a.until("登入", () => a.state().login?.status === "ok");
+      const marked = (list: any[]) => Object.fromEntries(list.map((x) => [x.mid, "official" in x ? x.official : "沒有"]));
+      assert.deepEqual(marked(await a.ask({ cmd: "chats" })), { [shop]: true, [friend]: "沒有", [c(1)]: "沒有" });
+      const asked = a.log().filter((l) => l === "contacts").length;
+      assert.deepEqual(marked(await a.ask({ cmd: "contacts" })), { [shop]: true, [friend]: "沒有" });
+      assert.equal(a.log().filter((l) => l === "contacts").length, asked);
+      const s = await a.ask({ cmd: "state" });
+      assert.ok(s.features.includes("official"));
+      assert.ok(!("features" in a.state()), "state.json 的格式不變");
+    });
+  }
+
+  // 社群。房間 1 的事件多到從頭翻 20 頁翻不完；房間 2 很短；房間 3 只有存檔知道。
+  const room = (n: number) => "m" + String(n).padStart(32, "0");
+  const square = [
+    ...span(1, now - 50 * HOUR, now - HOUR, 2_350).map((m) => ({ ...m, chat: room(1) })),
+    ...span(1, now - 5 * HOUR, now - 2 * HOUR, 30).map((m) => ({ ...m, chat: room(2) })),
+  ];
+  const big = square.filter((m) => m.chat === room(1)).map((m) => m.id);
+  const polled = (a: Account) => a.until("社群追到最新", () => a.log().filter((l) => l === `square ${room(2)} 30`).length > 1 && a.log().includes(`square ${room(1)} 2350`));
+  {
+    const a = account({ messages: [], square }, []);
+    await check("社群：既有的 squares、squareHistory 回傳不變", a, async () => {
+      a.start();
+      await a.until("登入", () => a.state().login?.status === "ok");
+      await polled(a);
+      assert.deepEqual(await a.ask({ cmd: "squares" }), [{ mid: "s1", type: "SQUARE", name: "社群甲", unread: 0, lastTime: 0 }]);
+      const got = await a.ask({ cmd: "squareHistory", chat: room(2), count: 2 });
+      assert.deepEqual(got, square.slice(-2).map((m) => ({
+        id: m.id, chat: room(2), from: "p" + "a".repeat(32), fromName: "paaaaaaa", text: m.text, time: m.time,
+        contentType: "NONE", decryptFailed: false, hasMedia: false, chatName: "聊天室2",
+      })));
+    });
+  }
+  const reads = (a: Account, n: number) => a.log().filter((l) => l.startsWith(`square ${room(n)} `)).map((l) => Number(l.split(" ")[2]));
+  const pages = async (a: Account, n: number) => {
+    const all: string[] = [];
+    for (let before: string | undefined; ;) {
+      const page: M[] = await a.ask({ cmd: "squareRead", chat: room(n), count: 70, before });
+      if (!page.length) return all;
+      all.unshift(...page.map((m) => m.id));
+      before = page[0].id;
+    }
+  };
+  const got = (events: { event: string; data: any }[], id: string) => events.filter((e) => e.event === "square-message" && e.data.id === id).length;
+  {
+    // 存檔裡零星有幾則，中間缺的等追到最新才補得齊
+    const a = account({ messages: [], square, squareLatency: { [room(1)]: 40 } }, [2_000, 2_300, 2_340].map((i) => square[i]));
+    await check("社群：一開機就連開很多則的聊天室，不多問 LINE、不給中段，追完後第一頁不漏", a, async () => {
+      a.start();
+      await a.until("登入", () => a.state().login?.status === "ok");
+      const events = a.subscribe();
+      const some = [2_000, 2_300, 2_340].map((i) => big[i]);
+      let early = 0;
+      for (; !events.some((e) => e.event === "square-ready" && e.data.chat === room(1)); await sleep(20)) {
+        const ids = await pages(a, 1);
+        if (ids.length > 3) break; // 剛好追完，事件還在路上
+        assert.deepEqual(ids, some);
+        early++;
+        const r = await a.ask({ cmd: "squareHistory", chat: room(1), count: 5 }).catch((err) => err);
+        if (r instanceof Error) assert.match(r.message, /還在讀|還沒看過/);
+        else assert.equal(r.at(-1).id, big.at(-1), "不給中段");
+      }
+      assert.ok(early > 10 && reads(a, 1).includes(1_500), `${early}`);
+      await a.until("追完的事件", () => events.some((e) => e.event === "square-ready" && e.data.chat === room(1)));
+      assert.deepEqual((await a.ask({ cmd: "squareRead", chat: room(1), count: 50 })).map((m: M) => m.id), big.slice(-50));
+      assert.deepEqual(await pages(a, 1), [big[2_000], ...big.slice(-300)]);
+      assert.deepEqual((await a.ask({ cmd: "squareHistory", chat: room(1), count: 5 })).map((m: M) => m.id), big.slice(-5));
+      // 輪詢自己從頭到尾讀一遍：0、100、…、2300、2350，每個位置只問一次
+      const asked = reads(a, 1).filter((at) => at < 2_350);
+      assert.deepEqual(asked, Array.from({ length: 24 }, (_, i) => i * 100));
+      await assert.rejects(a.ask({ cmd: "squareHistory", chat: room(9) }), /還沒看過/);
+      await assert.rejects(a.ask({ cmd: "squareRead", chat: room(1), before: "0" }), /翻頁起點已失效/);
+      const had = reads(a, 1).length;
+      await a.until("再輪詢兩次", () => reads(a, 1).length >= had + 2);
+      assert.equal(events.filter((e) => e.event === "square-ready" && e.data.chat === room(1)).length, 1, "追完只說一次");
+    });
+  }
+  {
+    const a = account({ messages: [], square }, []);
+    await check("社群：一輪比間隔久，同一則只通知、只存一次，不等比較慢的聊天室", a, async () => {
+      a.start();
+      await a.until("登入", () => a.state().login?.status === "ok");
+      const events = a.subscribe();
+      await polled(a);
+      const fresh = msg(1, Date.now(), { chat: room(1) });
+      // 兩個都比一秒的間隔久，房間 2 排在後面
+      a.put({ messages: [], square: [...square, fresh], squareLatency: { [room(1)]: 1_300, [room(2)]: 4_000 } });
+      const slow = reads(a, 2).length;
+      await a.until("新訊息", () => got(events, fresh.id) > 0);
+      const at = Date.now();
+      await a.until("房間 2 又讀了兩次", () => reads(a, 2).length >= slow + 2);
+      assert.ok(Date.now() - at > 2_000, "沒有等房間 2");
+      assert.equal(got(events, fresh.id), 1);
+      assert.equal(a.ids().filter((id) => id === fresh.id).length, 1);
+    });
+  }
+  {
+    const a = account({ messages: [], square }, []);
+    await check("社群：位置失效就從頭追，通知過的不重推；連不上就從原來的位置再試", a, async () => {
+      a.start();
+      await a.until("登入", () => a.state().login?.status === "ok");
+      const events = a.subscribe();
+      await polled(a);
+      const [one, two, three] = [0, 1, 2].map((i) => msg(1, Date.now() + i, { chat: room(1) }));
+      a.put({ messages: [], square: [...square, one] });
+      await a.until("第一則", () => got(events, one.id) > 0);
+
+      a.put({ messages: [], square: [...square, one, two], squareError: "offline" });
+      let had = reads(a, 1).length;
+      await a.until("連不上兩輪", () => reads(a, 1).length >= had + 3);
+      a.put({ messages: [], square: [...square, one, two] });
+      await a.until("第二則", () => got(events, two.id) > 0);
+      assert.equal(reads(a, 1).filter((at) => at === 0).length, 1, "連不上不從頭");
+
+      a.put({ messages: [], square: [...square, one, two, three], squareError: "expired" });
+      had = reads(a, 1).filter((at) => at === 0).length;
+      await a.until("從頭追", () => reads(a, 1).filter((at) => at === 0).length > had);
+      a.put({ messages: [], square: [...square, one, two, three] });
+      await a.until("第三則", () => got(events, three.id) > 0);
+      await a.until("又追到最新", () => events.filter((e) => e.event === "square-ready" && e.data.chat === room(1)).length === 2);
+      assert.deepEqual([one, two, three].map((m) => got(events, m.id)), [1, 1, 1]);
+      assert.deepEqual(events.filter((e) => e.event === "square-message").length, 3, "舊的沒有重推");
+      assert.deepEqual(a.ids(), [one, two, three].map((m) => m.id));
+      assert.deepEqual((await a.ask({ cmd: "squareRead", chat: room(1), count: 4 })).map((m: M) => m.id), [big.at(-1), one.id, two.id, three.id]);
+    });
+  }
+  {
+    const a = account({ messages: [], square }, []);
+    await check("社群：位置一直被拒絕，只從頭讀一次", a, async () => {
+      a.start();
+      await a.until("登入", () => a.state().login?.status === "ok");
+      await polled(a);
+      a.put({ messages: [], square, squareError: "expired" });
+      const had = reads(a, 1).length;
+      await a.until("再讀六次", () => reads(a, 1).length >= had + 6);
+      // 失效、從頭、下一頁又被拒絕，之後停在那裡重試
+      assert.deepEqual(reads(a, 1).slice(had).filter((at) => at !== 2_350), [0, ...reads(a, 1).slice(had).filter((at) => at === 100)]);
+      const one = msg(1, Date.now(), { chat: room(1) });
+      const events = a.subscribe();
+      a.put({ messages: [], square: [...square, one] });
+      await a.until("能用了就接著讀", () => got(events, one.id) > 0);
+    });
+  }
+  {
+    const a = account({ messages: [], square }, []);
+    await check("社群：圖片卡住不擋後面的訊息，抓好只補路徑、不再通知", a, async () => {
+      a.start();
+      await a.until("登入", () => a.state().login?.status === "ok");
+      const events = a.subscribe();
+      await polled(a);
+      const at = Date.now();
+      const images = [0, 1, 2, 3, 4].map((i) => msg(1, at + i, { chat: room(1), image: true }));
+      const text = msg(1, at + 5, { chat: room(1) });
+      const fresh = [...images, text].map((m) => m.id);
+      const world = { messages: [], square: [...square, ...images, text], badImage: images[4].id };
+      a.put({ ...world, imageStuck: true });
+      await a.until("文字", () => got(events, text.id) > 0);
+      assert.deepEqual(events.filter((e) => e.event === "square-message").map((e) => e.data.id), fresh, "照順序");
+      assert.deepEqual(a.ids(), fresh);
+      const downloads = () => a.log().filter((l) => l === "image").length;
+      await a.until("開始抓圖", () => downloads() >= 3);
+      await sleep(200);
+      assert.equal(downloads(), 3, "同時最多抓三張");
+      a.put(world);
+      await a.until("圖都抓完", () => downloads() === 5 && a.ids().length === 6 + 4);
+      const page: any[] = await a.ask({ cmd: "squareRead", chat: room(1), count: 6 });
+      assert.deepEqual(page.map((m) => m.id), fresh);
+      assert.deepEqual(page.map((m) => Boolean(m.mediaPath)), [true, true, true, true, false, false]);
+      assert.equal(readFileSync(page[0].mediaPath, "utf8"), "圖");
+      assert.deepEqual(fresh.map((id) => got(events, id)), [1, 1, 1, 1, 1, 1]);
+    });
+  }
+  {
+    const only = msg(1, now - 80 * HOUR, { chat: room(3) });
+    const a = account({ messages: [], square }, [only]);
+    writeFileSync(a.at("archive.jsonl"), JSON.stringify({ ...only, from: "pb", fromName: "小明", contentType: "NONE", chatName: "存檔裡的名字" }) + "\n");
+    await check("社群：清單、翻頁、新訊息事件", a, async () => {
+      a.start();
+      await a.until("登入", () => a.state().login?.status === "ok");
+      const events = a.subscribe();
+      // 還沒問過 LINE，名字就從存檔來
+      assert.deepEqual(await a.ask({ cmd: "squareChats" }), [
+        { mid: room(3), type: "SQUARE", name: "存檔裡的名字", lastTime: only.time, lastText: only.text, lastFrom: "小明" },
+      ]);
+      await polled(a);
+      assert.deepEqual((await a.ask({ cmd: "squareChats" })).slice(1).map((x: any) => [x.mid, x.name, x.squareMid, x.squareName]),
+        [[room(1), "聊天室1", "s1", "社群甲"], [room(2), "聊天室2", "s1", "社群甲"]]);
+
+      const saved = readFileSync(a.at("archive.jsonl"), "utf8");
+      assert.deepEqual(await pages(a, 1), big.slice(-300), "舊到新，不重複不漏");
+      assert.equal(readFileSync((await a.ask({ cmd: "download", messageId: big.at(-300) })).path, "utf8"), "圖", "只在記憶體的也下載得到");
+      assert.equal(readFileSync(a.at("archive.jsonl"), "utf8"), saved, "不重寫存檔");
+      assert.ok(!a.log().includes("read"), "不標已讀");
+      await assert.rejects(a.ask({ cmd: "squareRead", chat: "s1" }), /m 開頭/);
+
+      const fresh = msg(1, Date.now(), { chat: room(1) });
+      a.put({ messages: [], square: [...square, fresh] });
+      await a.until("新訊息事件", () => got(events, fresh.id) > 0);
+      assert.deepEqual((await a.ask({ cmd: "squareRead", chat: room(1), count: 2 })).map((m: M) => m.id), [big.at(-1), fresh.id]);
+      assert.equal((await a.ask({ cmd: "squareChats" }))[0].mid, room(1));
+      assert.ok(!events.some((e) => e.event === "message"));
     });
   }
 

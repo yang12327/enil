@@ -185,6 +185,8 @@ npm run line search 開會 筆電           # 搜尋存檔（每個詞都要有�
 npx tsx cli.ts archive --follow        # 存檔一行一則輸出；--follow 持續輸出新訊息
 npm run line squares                   # 加入的 OpenChat（不在 chats 裡）
 npm run line sread <squareChatMid> 20  # 讀某個 OpenChat
+npm run line squarechats               # 社群裡的聊天室，squareChatMid 從這裡看
+npm run line squareread <squareChatMid> 20 [before]  # 同上但以存檔為主，可以往前翻
 ```
 
 `read` 回傳的每則訊息除了文字，還有圖片與影片的縮圖路徑、FLEX 版面的文字與連結、
@@ -275,22 +277,24 @@ omarchy plugin add https://github.com/Unayung/omarchy-line.git --enable
 
 | cmd | 參數 | 回傳 |
 |---|---|---|
-| `state` | — | 上面那份快照 |
+| `state` | — | 上面那份快照，多一個 `features`：這一版支援的功能（`search` `archive` `squareChats` `official`），舊版沒有 |
 | `login` | — | 觸發 QR 登入（沒有快取憑證時） |
-| `chats` | `limit` `query` | 聊天室陣列（含 `lastText`／`lastFrom` 預覽；前 60 個帶 `avatar`） |
+| `chats` | `limit` `query` | 聊天室陣列（含 `lastText`／`lastFrom` 預覽；前 60 個帶 `avatar`）。官方帳號多 `official: true`，不確定就沒有 |
 | `history` | `chat` `count` `markRead` `before` | 訊息陣列（舊到新） |
 | `send` | `chat` `text` `mentions` | `{sent:true}`。`mentions` 是 `[{mid,start,end}]`，位置是 `text` 的 UTF-16 索引 |
 | `unsend` | `messageId` | `{unsent:true}`（只能收回自己的，LINE 限 24 小時內） |
 | `react` | `messageId` `type` | `{reacted:true}`。`type`：`NICE` `LOVE` `FUN` `AMAZING` `SAD` `OMG`，`UNDO` 收回自己的回應 |
 | `members` | `chat` | 群組成員 `[{mid,name}]`，不含自己 |
-| `contacts` | — | 好友清單 `[{mid,name}]`，含還沒聊過的人（快取 10 分鐘） |
+| `contacts` | — | 好友清單 `[{mid,name,official?}]`，含還沒聊過的人（快取 10 分鐘） |
 | `sendSticker` | `chat` `sticker:{id,pkg,ver}` | `{sent:true}` |
 | `stickerImage` | `id` | 某張貼圖的圖檔 `{path, animated}`：有動畫版就給 APNG（`animated: true`），沒有就是靜態圖 |
 | `stickerPacks` | — | 擁有的貼圖組 `[{pkg,ver,name,stickers:[id]}]`，最近下載的在前（快取 30 分鐘） |
 | `sendFile` | `chat` `path` | `{oType,e2ee}` |
 | `download` | `messageId` `preview` | `{path}` |
 | `squares` | — | 加入的 OpenChat |
-| `squareHistory` | `chat` `count` | 某個 OpenChat 的訊息 |
+| `squareHistory` | `chat` `count` | 某個 OpenChat 最近的訊息，最多 300 則。剛啟動、還沒讀到最新，或 daemon 還沒看過這個聊天室，會回錯誤 |
+| `squareChats` | — | 社群裡的聊天室（`m` 開頭），最近有訊息的在前：`{mid,type:"SQUARE",name}`，知道才有 `squareMid` `squareName`，有存檔才有 `lastTime` `lastText` `lastFrom`。沒有未讀數；啟動後沒出現過事件、也沒有存檔的列不出來 |
+| `squareRead` | `chat` `count` `before` | 某個聊天室的訊息（舊到新，格式同 `history`，但不含 `before` 那則）。存檔加上記憶體裡的最近 300 則；剛啟動、還沒讀到最新的時候只有存檔。沒有更舊的回空陣列；`before` 找不到回錯誤「翻頁起點已失效，請重新整理」，要從第一頁重拿。不向 LINE 請求、不標已讀 |
 | `file` | `path` | `{b64}`：媒體快取裡某個檔案的內容。給不在同一台機器上的消費者（手機）用 |
 | `sendData` | `chat` `name` `b64` | `sendFile` 的遠端版，檔案內容跟著請求來 |
 | `push-register` | `token` `sandbox` | 登記手機的 VoIP 推播 token |
@@ -299,11 +303,12 @@ omarchy plugin add https://github.com/Unayung/omarchy-line.git --enable
 
 `subscribe` 把那條連線變成推送用的：先回一行 `{ok:true}`，之後每有事件就寫一行
 `{"event":…,"data":…}`，直到連線關閉。登入前就能訂。請求照舊另開連線，不要跟訂閱共用。
-OpenChat 不會被推送。
 
 | event | data |
 |---|---|
 | `message` | 一則新訊息（推送來的，或對帳時補抓的） |
+| `square-message` | OpenChat 的一則新訊息。daemon 每 10 秒拉一次，所以會慢一點。圖片在背景下載，這裡還沒有 `mediaPath`，抓好才補進存檔，不會再推一次 |
+| `square-ready` | `{chat}`：這個 OpenChat 聊天室讀到最新了，`squareRead` 的第一頁要重拿，先前只有存檔的部分 |
 | `edit` | 編輯後的訊息（`id` 跟原本那則一樣） |
 | `unsend` | `{chat, messageId}`。同一次收回可能推兩次 |
 | `read` | `{chat, reader, messageId}`：誰讀到哪則 |

@@ -67,6 +67,8 @@ npx tsx cli.ts search <詞...> [--chat mid] [--limit N]         # 搜尋存檔�
 npx tsx cli.ts archive [--chat mid] [--since 時間] [--follow]  # 存檔原樣輸出，一行一則
 npx tsx cli.ts squares                        # 加入的 OpenChat（不在 chats 裡）
 npx tsx cli.ts sread <squareChatMid> [count]  # 讀某個 OpenChat 聊天室的訊息
+npx tsx cli.ts squarechats                    # 社群裡的聊天室（m 開頭），sread 要的 mid 從這裡看
+npx tsx cli.ts squareread <squareChatMid> [count] [before]  # 以存檔為主，可以往前翻
 npx tsx cli.ts login                          # 沒有快取憑證時觸發 QR 登入
 npx tsx cli.ts state                          # daemon 快照
 ```
@@ -102,9 +104,9 @@ LINE 限制了（`ABUSE_BLOCK` / `EXCEED_DAILY_QUOTA` / `FEATURE_RESTRICTED` …
 `squares` 列出加入的 OpenChat。它們**不會出現在 `chats`** —— OpenChat 在協定上
 是另一套 API（square），`chats` 只認一般聊天室。
 
-讀 OpenChat 用 `sread`，不是 `read`（`read` 只認一般聊天室）。它拉的是那個聊天室
-完整的事件流，所以**比 archive 完整** —— archive 只有 daemon 啟動之後的，`sread`
-連啟動前的都拿得到：
+讀 OpenChat 用 `sread`，不是 `read`（`read` 只認一般聊天室）。它給的是那個聊天室
+最近的訊息（最多 300 則），連 daemon 啟動前的都有 —— archive 只有啟動之後的。
+daemon 剛啟動時要先從頭讀一遍，還沒讀完會回錯誤，過一會兒再試：
 
 ```bash
 npx tsx cli.ts sread m290e5a05910d59960aeb8c91cb1ad85e 20 \
@@ -125,7 +127,7 @@ npx tsx cli.ts sread m290e5a05910d59960aeb8c91cb1ad85e 20 \
 | `m` | squareChat，社群底下的聊天室 | archive 的 `chat` |
 | `p` | squareMember，社群裡的成員 | archive 的 `from` |
 
-所以**不能拿 `squares` 的 mid 去比對 archive 的 `chat`**，那是兩種東西。要篩某個
+所以**不能拿 `squares` 的 mid 去比對 archive 的 `chat`**，那是兩種東西。`m` 開頭的用 `squarechats` 查。要篩某個
 OpenChat 的訊息用 `chatName`（只有 OpenChat 訊息會帶這個欄位）：
 
 ```bash
@@ -188,6 +190,7 @@ npx tsx cli.ts archive --follow              # 持續輸出新訊息（含編輯
 - `search` 回 `{ total, searched, messages }`：符合幾則、找過幾則、最新的幾則（預設 80）。
   同一則只出現一次，編輯過的是新版。
 - `archive` 是存檔的原樣：重連可能重複寫同一則，編輯過的會再多一行（`id` 一樣）。
+  OpenChat 的圖片也是：先有一行沒有 `mediaPath` 的，圖抓好了再多一行有的。
   錯誤印在 stderr，接 `jq` 時記得看一下。
 - `--since` 給毫秒（訊息的 `time`）或 ISO 時間（只寫日期是 UTC），從第一則不早於它的那行開始，後面整段照原本順序輸出，
   不是只給比較新的：裡面可能有更舊的訊息和編輯（時間舊、寫得晚）。
