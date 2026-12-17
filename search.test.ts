@@ -30,6 +30,10 @@ assert.equal(searchArchive(lines, "o", undefined, 1).total, 2); // 有上限，�
 lines.push(`{"id":"1","chat":"cA","fromName":"Alice","text":"後天開會","time":999}`);
 assert.deepEqual(searchArchive(lines, "後天").messages.map((m) => m.time), [100]);
 assert.deepEqual(ids("明天"), []);
+
+// 沒有發話者名字的，不能被「undefined」找到
+assert.equal(searchArchive([`{"id":"1","chat":"c","text":"x","time":1}`], "undefined").total, 0);
+
 const many = Array.from({ length: 100 }, (_, i) => JSON.stringify({ id: String(i), chat: "c", fromName: "a", text: "x", time: i }));
 const found = searchArchive(many, "x");
 assert.deepEqual([found.total, found.messages.length, found.messages[0].id], [100, 80, "99"]);
@@ -41,6 +45,13 @@ const edit = `{"id":"1","chat":"cA","text":"改","time":100}`;
 assert.deepEqual(archiveFrom([...lines, edit], undefined, 400), [...lines.slice(5), edit]);
 assert.deepEqual(archiveFrom([...lines, edit], "cA", 400), [lines[6], edit]);
 assert.deepEqual(archiveFrom(lines, undefined, 5000), []);
+
+// 斷線後用 --since 重接：重疊的整段照原本順序重送，裡面有比 since 舊的，斷線期間的編輯也在
+const row = (id: string, time: number, text = "x") => JSON.stringify({ id, chat: "c", fromName: "a", text, time });
+const before = [row("a", 100), row("b", 300), row("c", 400), row("a", 100, "編輯"), row("d", 110)];
+const after = [row("c", 400, "編輯"), row("e", 120), row("f", 500)]; // 斷線期間寫進去的
+assert.deepEqual(archiveFrom([...before, ...after], undefined, 400), [...before.slice(2), ...after]); // 收過最大的時間
+assert.deepEqual(archiveFrom([...before, ...after], undefined, 110), [...before.slice(1), ...after]); // 最後收到那則的時間
 
 // 有加密的行：丟錯講清楚，重問一次也一樣，不能變成「找不到」
 const mixed = [...lines, "enil1.abcd1234.xxxx"];

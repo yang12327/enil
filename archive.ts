@@ -46,11 +46,11 @@ export function timeIn(lines: readonly string[], id: string): number | undefined
 let cache: { lines: string[]; size: number } | undefined;
 
 /**
- * 整份存檔，一行一個元素。檔案大小跟快取記的一樣就不重讀。回傳的是快取本身，不能改。
+ * 整份存檔，一行一個元素。還沒有存檔是空的，有卻讀不了就丟錯。檔案大小跟快取記的一樣就不重讀。回傳的是快取本身，不能改。
  * 只看大小：只有 daemon 會寫這個檔，別人把它改成一樣大的內容看不出來，要重開 daemon。
  * ponytail: 每次仍整份掃過。大到有感再按聊天室建索引。
  */
-export function archiveLines(): readonly string[] {
+export function readArchive(): readonly string[] {
   try {
     if (cache?.size !== statSync(ARCHIVE_FILE).size) {
       const raw = readFileSync(ARCHIVE_FILE);
@@ -59,10 +59,16 @@ export function archiveLines(): readonly string[] {
       cache = { lines, size: raw.length };
     }
     return cache.lines;
-  } catch {
+  } catch (err) {
     cache = undefined;
-    return []; // 還沒有存檔
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw new Error(`存檔讀不了：${(err as Error).message}`);
   }
+}
+
+/** 同上，但讀不了也當成空的：history 這些沒有存檔也要能動。 */
+export function archiveLines(): readonly string[] {
+  try { return readArchive(); } catch { return []; }
 }
 
 /** 存一則，同時加進記憶體，回傳寫進去的那一行。寫不進去就丟錯，記憶體不會多出硬碟沒有的東西。 */

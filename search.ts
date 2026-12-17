@@ -1,4 +1,4 @@
-// 搜尋與匯出存檔。純函式，只吃 archiveLines() 給的內容 —— daemon 與「daemon 沒開時的 CLI」共用。
+// 搜尋與匯出存檔。純函式，只吃 readArchive() 給的內容 —— daemon 與「daemon 沒開時的 CLI」共用。
 import { addVersion } from "./archive.js";
 import type { Msg } from "./line.js";
 
@@ -38,7 +38,7 @@ export function searchArchive(lines: readonly string[], query: string, chat?: st
     const text = m.text || m.flexText || m.altText;
     if (!text || (chat && m.chat !== chat)) continue;
     searched++;
-    const hay = `${text} ${m.fromName}`.toLowerCase();
+    const hay = `${text} ${m.fromName ?? ""}`.toLowerCase();
     if (terms.length && terms.every((t) => hay.includes(t))) hits.push(m);
   }
   hits.sort((a, b) => b.time - a.time);
@@ -48,6 +48,7 @@ export function searchArchive(lines: readonly string[], query: string, chat?: st
 /**
  * 存檔原本的每一行。since 是毫秒：從第一則不早於它的那行開始，後面全給，不逐行比時間 ——
  * 編輯與補抓的訊息時間比較舊、寫得比較晚，逐行比的話斷線期間的這些就補不到。
+ * 所以會重送收過的行，也會有比 since 舊的，由接的人處理（見 SKILL.md）。
  */
 export function archiveFrom(lines: readonly string[], chat?: string, since?: number): readonly string[] {
   lines.forEach(refuseEncrypted);

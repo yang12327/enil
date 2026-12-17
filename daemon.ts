@@ -20,8 +20,9 @@ import { basename, join, sep } from "node:path";
 import { callerOf, type Chat, type ChatEvent, Line, type Msg } from "./line.js";
 import { NeedsQrLogin } from "./login.js";
 import { APNS_FILE, expandHome, IS_WINDOWS, MEDIA_DIR, PUSH_DEVICES_FILE, REMOTE_TOKEN_FILE, replaceFile, sockPaths, STATE_DIR, STATE_FILE } from "./paths.js";
-import { appendArchive, archiveLines, olderFrom, timeIn } from "./archive.js";
+import { appendArchive, archiveLines, olderFrom, readArchive, timeIn } from "./archive.js";
 import { archiveFrom, searchArchive } from "./search.js";
+import { checkCommand } from "./request.js";
 import { activityPayload, apnsPush, voipPush, type ApnsConfig, type PushDevice } from "./apns.js";
 import { isVip, MAC_REPLY_BUTTON, macAlertArgs, setVip, vipAlertArgs, vipList } from "./vip.js";
 
@@ -199,10 +200,10 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
     return [...olderFrom(lines, req.chat, edge, count - msgs.length, new Set(msgs.map((m) => m.id))), ...msgs];
   },
   async search(_line, req) {
-    return searchArchive(archiveLines(), String(req.query ?? ""), req.chat, req.limit);
+    return searchArchive(readArchive(), String(req.query ?? ""), req.chat, req.limit);
   },
   async archive(_line, req) {
-    return { lines: archiveFrom(archiveLines(), req.chat, req.since) };
+    return { lines: archiveFrom(readArchive(), req.chat, req.since) };
   },
   async download(line, req) {
     // 用 messageId 而不是 id：請求信封本身有一個對帳用的 id，
@@ -843,11 +844,6 @@ const sha = (s: string) => createHash("sha256").update(s).digest();
 // 先雜湊再比：timingSafeEqual 要兩邊等長，而且長度本身也不該漏出去。
 const tokenOk = (t: unknown) => typeof t === "string" && timingSafeEqual(sha(t), sha(REMOTE_TOKEN));
 
-/** 從手機連進來的可以用哪些指令。QR 登入要有人拿手機掃螢幕，手機自己掃不到自己；存檔不整份給出去。 */
-function remoteAllows(cmd: string): boolean {
-  return cmd !== "login" && cmd !== "archive";
-}
-
 const NO_SESSION = new Set(["state", "login", "file", "push-register", "vip", "search", "archive"]);
 
 const onConn = (remote: boolean) => (sock: Socket) => {
@@ -874,7 +870,7 @@ const onConn = (remote: boolean) => (sock: Socket) => {
           sock.write(JSON.stringify({ ok: true, id: reqId, data: { authed: true } }) + "\n");
           continue;
         }
-        if (remote && !remoteAllows(req.cmd)) throw new Error(`這個指令不能從遠端用：${req.cmd}`);
+        checkCommand(req.cmd, remote);
         // subscribe 要的是這條連線本身，handlers 拿不到，所以在這層處理。
         // 登入前就能訂：訂閱者不必等 daemon 登入完再重連。
         if (req.cmd === "subscribe") {
@@ -884,7 +880,7 @@ const onConn = (remote: boolean) => (sock: Socket) => {
         }
         // 同樣要的是連線本身。先給 since 之後已經有的（沒給就只要新的），同一輪就登記，中間不會漏。
         if (req.cmd === "archive" && req.follow) {
-          const lines = req.since === undefined ? [] : archiveFrom(archiveLines(), req.chat, req.since);
+          const lines = req.since === undefined ? [] : archiveFrom(readArchive(), req.chat, req.since);
           followers.set(sock, req.chat);
           sock.write(JSON.stringify({ ok: true, id: reqId, data: { lines } }) + "\n");
           continue;

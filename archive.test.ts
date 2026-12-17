@@ -2,7 +2,7 @@
 //
 // 守的是兩件事：記憶體裡的存檔跟硬碟一致（又不是每次重讀），以及斷電、編輯之後訊息不會不見或變舊。
 
-import fs, { mkdtempSync, rmSync } from "node:fs";
+import fs, { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -31,7 +31,7 @@ fs.appendFileSync = ((f: any, data: string, ...rest: any[]) => {
 }) as any;
 syncBuiltinESMExports();
 
-const { appendArchive, archiveLines, olderFrom, timeIn } = await import("./archive.js");
+const { appendArchive, archiveLines, olderFrom, readArchive, timeIn } = await import("./archive.js");
 const { ARCHIVE_FILE } = await import("./paths.js");
 
 const msg = (id: string, time: number, text: string, extra: Partial<Msg> = {}) =>
@@ -43,6 +43,13 @@ const sameAsDisk = () => assert.equal(archiveLines().join("\n") + "\n", readFile
 
 try {
   assert.deepEqual(archiveLines(), []); // 還沒有存檔
+  assert.deepEqual(readArchive(), []);
+  // 有卻讀不了：搜尋與匯出要知道，history 照舊當成空的
+  mkdirSync(ARCHIVE_FILE);
+  assert.throws(readArchive, /存檔讀不了/);
+  assert.deepEqual(archiveLines(), []);
+  rmSync(ARCHIVE_FILE, { recursive: true });
+  reads = 0;
 
   // 第一次讀進來之後，再讀、收新訊息、存編輯都不重讀，而且跟硬碟一致
   appendArchive(msg("1", 100, "早"));

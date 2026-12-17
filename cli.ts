@@ -16,7 +16,7 @@
 // ENIL_READONLY=1 時，會送出或標已讀的指令 exit 3（見下面 readonlyBlocked）
 import { connect } from "node:net";
 import { parseArgs } from "node:util";
-import { archiveLines } from "./archive.js";
+import { readArchive } from "./archive.js";
 import { SOCK } from "./paths.js";
 import { runBroadcast } from "./broadcast.js";
 import { archiveFrom, searchArchive } from "./search.js";
@@ -39,6 +39,7 @@ function ask(req: unknown): Promise<any> {
       try { resolve(JSON.parse(buf.slice(0, buf.indexOf("\n")))); } catch (e) { reject(e); }
     });
     sock.on("error", (e) => reject(connError(e)));
+    sock.on("close", () => reject(new Error("跟 daemon 的連線斷了，沒收到完整的回應"))); // 已經收完的話這行沒作用
   });
 }
 
@@ -139,6 +140,11 @@ if (cmd === "broadcast" && !readonlyBlocked) {
 // 後面通常接 jq，錯誤混進去會被篩掉，看起來就像「沒有」。
 const onArchive = cmd === "search" || cmd === "archive";
 if (onArchive) {
+  // 接 head 之類的，拿夠了就會先關掉：安靜結束，不是錯誤。
+  process.stdout.on("error", (err: NodeJS.ErrnoException) => {
+    if (err.code === "EPIPE") process.exit();
+    throw err;
+  });
   let opts: { chat?: string; limit?: string; since?: string; follow?: boolean } = {};
   let words: string[] = [];
   let since: number | undefined;
@@ -174,12 +180,12 @@ if (onArchive) {
       console.error(`${usageError}\n${USAGE}`);
       process.exitCode = 2;
     } else if (cmd === "search") {
-      const found = await askOr({ cmd, query, chat, limit }, () => searchArchive(archiveLines(), query, chat, limit));
+      const found = await askOr({ cmd, query, chat, limit }, () => searchArchive(readArchive(), query, chat, limit));
       console.log(JSON.stringify(found, null, 2));
     } else if (opts.follow) {
       await follow({ cmd, chat, since, follow: true });
     } else {
-      printLines((await askOr({ cmd, chat, since }, () => ({ lines: archiveFrom(archiveLines(), chat, since) }))).lines);
+      printLines((await askOr({ cmd, chat, since }, () => ({ lines: archiveFrom(readArchive(), chat, since) }))).lines);
     }
   } catch (err) {
     const message = (err as Error).message;
