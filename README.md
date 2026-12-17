@@ -222,6 +222,21 @@ npx tsx cli.ts import-edit <id> --person 舊名=<mid> # 改對到哪個聊天室
 - 時間照這台電腦的時區讀，差幾個整數小時可以用 `--shift-hours` 調整，不支援差半小時的時區。
 - TUI 在 daemon 開著時搜得到匯入的；daemon 沒開時它自己讀存檔，搜不到匯入的（CLI 的 `search` 可以）。
 
+要拿到別處看，或換一台電腦，可以匯出或做完整備份（daemon 要開著、登入過，只能在這台電腦做）：
+
+```bash
+npx tsx cli.ts export <mid> 小明.txt            # 一個聊天室匯出成官方格式的 txt
+npx tsx cli.ts export --all ~/LINE匯出           # 全部：一個聊天室一個檔，放進一個空的資料夾
+npx tsx cli.ts backup --all ~/LINE.enilbackup    # 完整備份，會問密碼（兩次）；只備份一個聊天室就給 mid
+npx tsx cli.ts restore ~/LINE.enilbackup         # 預覽會還原多少；加 --yes 才還原
+```
+
+- txt 沒有加密，也沒有訊息編號：給人看、給別的程式讀，再匯入只能比分鐘與內容。txt 和沒密碼的備份都是明文，要自己收好或用完刪掉。
+- 完整備份有存檔的原始資料（編輯前後的版本都在）、每一批匯入與它的對應結果，檔尾有總則數與檢查碼。
+  不含登入憑證、E2EE 私鑰、加密鑰匙、照片影片的原檔。密碼至少 12 個字，忘了就打不開；不設密碼要用 `--no-password` 並再確認一次。
+- 還原整份核對過才寫：密碼錯、檔案被截斷或改過都報錯，什麼都不寫。別的 LINE 帳號的備份不收。
+- 還原的放在 `imports/`，跟匯入的一樣可以撤回；存檔那部分是一批，用原本的訊息編號去掉重複，匯入的每批用原本的編號，同一份還原兩次不會多。
+
 ## VIP
 
 在 TUI 裡對某個聊天室按 `Ctrl-P` 設成 VIP（名單存在 `~/.local/state/enil/vip`，一行一個
@@ -331,6 +346,9 @@ omarchy plugin add https://github.com/Unayung/omarchy-line.git --enable
 | `importUploadCancel` | 選填 `upload` | 不傳了，回 `{canceled: true}`。不給 `upload` 就取消正在收的那個。預覽或匯入正在用、或沒有這次上傳時不取消，回 `{canceled: false, reason}` |
 | `importRemove` `importRestore` `importDelete` | `import` | 撤回、放回來、刪掉（只刪撤回的）。`import` 是匯入的 `id` |
 | `importEdit` | `import`，`chat` 或 `separate`、`me` `people`、`preview` | 改對應，沒給的不變。`people` 給空字串是取消對應。換聊天室時自動對到的會重新對；手動指定、但不是新聊天室現在成員的也重新對（社群查不到成員，一律算不是），列在 `confirm: [{name,was}]`，請人確認。`preview: true` 只看結果，不寫 |
+| `exportTxt` | 選填 `chat` | 匯出 txt 用的內容 `[{mid,name,direct,messages}]`，去掉重複、舊到新；不給 `chat` 是全部。只能在這台電腦用 |
+| `exportBackup` | 選填 `chat` | 完整備份用的內容 `{account,chat,content:{archive,batches}}`，沒加密，檔案由呼叫的人寫。只能在這台電腦用 |
+| `importBackup` | `path`，選填 `passphrase` `preview` | 從 `.enilbackup` 還原。回 `{total, archive:{added,duplicates,id}, imports:{added,duplicates}}`；`preview: true` 只算不寫。`archive.id` 是存檔那批的匯入 `id`，可以 `importRemove` |
 | `importedChats` | — | 另外放的聊天室 `[{mid,name,lastTime,readOnly:true}]`，`mid` 是 `imported-` 開頭。`history` 讀得到，傳訊息會回錯誤 |
 | `vip` | `chat` `on` | VIP 名單 `[mid]`。帶 `chat` 就是設定（`on: true`）或取消，不帶只讀 |
 | `subscribe` | — | 見下 |

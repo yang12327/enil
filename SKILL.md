@@ -213,6 +213,9 @@ npx tsx cli.ts import-edit <id> [--chat mid | --separate] [--me 名字] [--perso
 npx tsx cli.ts importedchats                   # 另外放的聊天室，只能看
 ```
 
+匯出與完整備份（`export`、`backup`、`restore`）會問密碼或要人確認，要在終端機裡由使用者自己跑，agent 不要代打密碼。
+txt 與沒密碼的備份是明文，做之前先跟使用者確認要放哪裡。還原沒有 `--yes` 只預覽（exit 2），還原的可以 `import-remove` 撤回。
+
 網頁傳檔走 socket 的 `importUploadStart` → `importUploadChunk`（每段 1 MB、base64）→ `importPreview`／`importRun` 帶 `upload`，格式見 README。
 內容只在記憶體，10 分鐘沒動靜就丟掉；超過 32 MB 要在電腦上用指令。
 
