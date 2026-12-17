@@ -21,6 +21,8 @@ export interface Chat {
   name: string;
   unread: number;
   lastTime: number;
+  /** 官方帳號。不確定就沒有這個欄位 */
+  official?: true;
   /** 大頭貼的本機路徑（一對一是對方的照片，群組是群組圖）。只有清單前面那些有 */
   avatar?: string;
 }
@@ -346,6 +348,8 @@ export class Line {
   #names = new Map<string, string>();
   /** mid → 大頭貼在 CDN 上的路徑（picturePath）。跟名字同一趟 getContacts 拿到的。 */
   #pictures = new Map<string, string>();
+  /** 官方帳號的 mid。也是同一趟 getContacts 拿到的。 */
+  #official = new Set<string>();
   #anchors = new Map<string, any>();
   /** 上次拿清單時的未讀數與類型，全部的聊天室都有。 */
   #boxes = new Map<string, { unread: number; type: ChatType }>();
@@ -421,6 +425,7 @@ export class Line {
       name: this.#names.get(b.id) ?? b.id.slice(0, 10),
       unread: Number(b.unreadCount ?? 0),
       lastTime: Number(b.lastDeliveredMessageId?.deliveredTime ?? 0),
+      ...this.#officialFlag(b.id),
     }));
     // 大頭貼只給前面這些 —— 清單畫面用得到的就這麼多。搜尋會一次要幾百個聊天室，
     // 全抓等於對 CDN 連發幾百個請求。抓過的有快取，每分鐘的 resync 不會重抓。
@@ -670,13 +675,13 @@ export class Line {
     await this.#base.talk.react({ id: BigInt(messageId), reaction: type as any });
   }
 
-  #contacts?: { at: number; list: { mid: string; name: string }[] };
+  #contacts?: { at: number; list: { mid: string; name: string; official?: true }[] };
 
   /**
    * 好友清單：mid 與顯示名稱。給「跟還沒聊過的好友開對話」用 —— chats() 只列有訊息的聊天室。
    * 好友不常變，快取 10 分鐘；每次打開搜尋都拉幾百人沒有必要。
    */
-  async contacts(): Promise<{ mid: string; name: string }[]> {
+  async contacts(): Promise<{ mid: string; name: string; official?: true }[]> {
     if (this.#contacts && Date.now() - this.#contacts.at < CONTACTS_TTL_MS) return this.#contacts.list;
     const ids: unknown = await this.#base.talk.getAllContactIds({ syncReason: "INTERNAL" } as any);
     const mids = (Array.isArray(ids) ? ids : []).map(String).filter((m) => m.startsWith("u") && m !== this.me.mid);
@@ -685,7 +690,7 @@ export class Line {
       const batch = mids.slice(i, i + CONTACTS_BATCH);
       await this.#resolveNames(batch, batch.map(() => "USER"));
     }
-    const list = mids.map((mid) => ({ mid, name: this.#names.get(mid) ?? mid.slice(0, 8) }));
+    const list = mids.map((mid) => ({ mid, name: this.#names.get(mid) ?? mid.slice(0, 8), ...this.#officialFlag(mid) }));
     this.#contacts = { at: Date.now(), list };
     return list;
   }
@@ -1236,6 +1241,8 @@ export class Line {
     };
   }
 
+  #officialFlag(mid: string): { official?: true } { return this.#official.has(mid) ? { official: true } : {}; }
+
   // 群組/聊天室的名稱在 getChats，一對一的在 getContacts。
   async #resolveNames(mids: string[], types: string[]): Promise<void> {
     const chatMids: string[] = [];
@@ -1257,11 +1264,20 @@ export class Line {
       try {
         for (const c of await this.#base.talk.getContacts({ mids: [...new Set(userMids)] })) {
           this.#names.set(c.mid, c.displayName || c.mid.slice(0, 10));
+          if (isOfficial(c)) this.#official.add(c.mid);
           if (c.picturePath) this.#pictures.set(c.mid, c.picturePath);
         }
       } catch { /* 同上 */ }
     }
   }
+}
+
+/**
+ * 是不是官方帳號。capableBuddy 的意思是從 linejs 的型別推的，還沒用真帳號核對過，所以只認明確的 true。
+ * Contact.type 不能用：那是「怎麼加到好友的」。
+ */
+export function isOfficial(contact: any): boolean {
+  return contact?.capableBuddy === true;
 }
 
 /** 訊息屬於哪個聊天室：一對一時對方是 from（別人發的）或 to（自己發的）。 */

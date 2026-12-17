@@ -1,4 +1,4 @@
-// 補抓接在 daemon 裡的自我檢查：npx tsx daemon.test.ts
+// daemon 整機的自我檢查：補抓、官方帳號。npx tsx daemon.test.ts
 //
 // 真的啟動 daemon，但 login.js 換成下面的假 LINE，不碰 LINE、不需要憑證。每一段用自己的暫存狀態目錄。
 // 同一個檔有三種身分：測試本身、daemon 的 --import（換掉 login.js）、假的 login.js。
@@ -19,6 +19,8 @@ interface World {
   unread?: Record<string, number>;
   /** 拿清單要多久。 */
   listLatency?: number;
+  /** 官方帳號的 mid。 */
+  official?: string[];
   /** 每次讀歷史要多久。 */
   latency?: number;
 }
@@ -66,7 +68,7 @@ export async function login() {
         return {
           hasNext: false,
           messageBoxes: [...by].map(([id, m]) => ({
-            id, midType: "GROUP", unreadCount: w.unread?.[id] ?? 1, lastDeliveredMessageId: { messageId: BigInt(m.id), deliveredTime: m.time + 300 },
+            id, midType: id[0] === "u" ? "USER" : "GROUP", unreadCount: w.unread?.[id] ?? 1, lastDeliveredMessageId: { messageId: BigInt(m.id), deliveredTime: m.time + 300 },
           })),
         };
       },
@@ -83,7 +85,11 @@ export async function login() {
         return page;
       },
       getChats: async ({ chatMids }: any) => ({ chats: chatMids.map((m: string) => ({ chatMid: m, chatName: "群" + Number(m.slice(1)) })) }),
-      getContacts: async ({ mids }: any) => mids.map((m: string) => ({ mid: m, displayName: "人" })),
+      getAllContactIds: async () => [...new Set(world().messages.map((m) => m.chat))].filter((m) => m[0] === "u"),
+      async getContacts({ mids }: any) {
+        log("contacts");
+        return mids.map((m: string) => ({ mid: m, displayName: "人", capableBuddy: world().official?.includes(m) ?? false }));
+      },
     },
   });
   return client;
@@ -108,6 +114,7 @@ async function test() {
   const assert = (await import("node:assert")).default;
   const { spawn } = await import("node:child_process");
   const { chmodSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } = await import("node:fs");
+  const { connect } = await import("node:net");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
   const HOUR = 3600_000;
@@ -153,6 +160,18 @@ async function test() {
       archive: () => readFileSync(at("archive.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as M),
       ids: () => a.archive().map((m) => m.id),
       log: () => existsSync(at("world.json.log")) ? readFileSync(at("world.json.log"), "utf8").split("\n").filter(Boolean) : [],
+      /** 照 socket 的契約問一次。 */
+      ask: (req: object) => new Promise<any>((resolve, reject) => {
+        let buf = "";
+        const s = connect(/👂 (.+)/.exec(out)![1].trim(), () => s.write(JSON.stringify(req) + "\n"));
+        s.on("error", reject).on("data", (d) => {
+          buf += d;
+          if (!buf.includes("\n")) return;
+          s.destroy();
+          const r = JSON.parse(buf);
+          if (r.ok) resolve(r.data); else reject(new Error(r.error));
+        });
+      }),
       state: () => { try { return JSON.parse(readFileSync(at("state.json"), "utf8")); } catch { return {}; } },
       async until(what: string, ok: () => boolean, ms = 20_000) {
         for (const end = Date.now() + ms; !ok(); await sleep(30)) if (Date.now() > end) assert.fail(`等不到：${what}\n${out}`);
@@ -307,6 +326,24 @@ async function test() {
       await a.until("幾份清單", () => a.log().filter((l) => l === "listed").length >= 4);
       let open = 0;
       for (const l of a.log().filter((x) => x.startsWith("list"))) { open += l === "list" ? 1 : -1; assert.ok(open <= 1, "同時拿了兩份清單"); }
+    });
+  }
+
+  {
+    const [shop, friend] = ["u" + "1".repeat(32), "u" + "2".repeat(32)];
+    const all = [shop, friend, c(1)].map((chat, i) => msg(1, now - HOUR + i, { chat }));
+    const a = account({ messages: all, official: [shop] }, all);
+    await check("官方帳號：聊天室與好友都標得出來，其他的沒有這個欄位，不多問 LINE", a, async () => {
+      a.start();
+      await a.until("登入", () => a.state().login?.status === "ok");
+      const marked = (list: any[]) => Object.fromEntries(list.map((x) => [x.mid, "official" in x ? x.official : "沒有"]));
+      assert.deepEqual(marked(await a.ask({ cmd: "chats" })), { [shop]: true, [friend]: "沒有", [c(1)]: "沒有" });
+      const asked = a.log().filter((l) => l === "contacts").length;
+      assert.deepEqual(marked(await a.ask({ cmd: "contacts" })), { [shop]: true, [friend]: "沒有" });
+      assert.equal(a.log().filter((l) => l === "contacts").length, asked);
+      const s = await a.ask({ cmd: "state" });
+      assert.ok(s.features.includes("official"));
+      assert.ok(!("features" in a.state()), "state.json 的格式不變");
     });
   }
 

@@ -139,6 +139,9 @@ function clearQr() {
 
 // ------------------------------------------------------------------ 指令
 
+/** 這一版多了哪些功能，用戶端靠它決定要不要顯示，不必試了再猜錯誤文字。只在 state 的回應裡，不寫進 state.json。 */
+const FEATURES = ["search", "archive", "official"];
+
 const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
   async state(_line, req) {
     // 互動介面順便回報「使用者現在正盯著哪個聊天室」（null = 沒有）。只有 VIP 提醒用得到：
@@ -146,7 +149,7 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
     if ("viewing" in req) {
       viewing = req.viewing ? { chat: String(req.viewing), until: Date.now() + VIEWING_TTL_MS } : undefined;
     }
-    return state;
+    return { ...state, features: FEATURES };
   },
   async login() {
     if (line) return { status: "ok" };

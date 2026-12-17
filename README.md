@@ -275,15 +275,15 @@ omarchy plugin add https://github.com/Unayung/omarchy-line.git --enable
 
 | cmd | 參數 | 回傳 |
 |---|---|---|
-| `state` | — | 上面那份快照 |
+| `state` | — | 上面那份快照，多一個 `features`：這一版支援的功能（`search` `archive` `official`），舊版沒有 |
 | `login` | — | 觸發 QR 登入（沒有快取憑證時） |
-| `chats` | `limit` `query` | 聊天室陣列（含 `lastText`／`lastFrom` 預覽；前 60 個帶 `avatar`） |
+| `chats` | `limit` `query` | 聊天室陣列（含 `lastText`／`lastFrom` 預覽；前 60 個帶 `avatar`）。官方帳號多 `official: true`，不確定就沒有 |
 | `history` | `chat` `count` `markRead` `before` | 訊息陣列（舊到新） |
 | `send` | `chat` `text` `mentions` | `{sent:true}`。`mentions` 是 `[{mid,start,end}]`，位置是 `text` 的 UTF-16 索引 |
 | `unsend` | `messageId` | `{unsent:true}`（只能收回自己的，LINE 限 24 小時內） |
 | `react` | `messageId` `type` | `{reacted:true}`。`type`：`NICE` `LOVE` `FUN` `AMAZING` `SAD` `OMG`，`UNDO` 收回自己的回應 |
 | `members` | `chat` | 群組成員 `[{mid,name}]`，不含自己 |
-| `contacts` | — | 好友清單 `[{mid,name}]`，含還沒聊過的人（快取 10 分鐘） |
+| `contacts` | — | 好友清單 `[{mid,name,official?}]`，含還沒聊過的人（快取 10 分鐘） |
 | `sendSticker` | `chat` `sticker:{id,pkg,ver}` | `{sent:true}` |
 | `stickerImage` | `id` | 某張貼圖的圖檔 `{path, animated}`：有動畫版就給 APNG（`animated: true`），沒有就是靜態圖 |
 | `stickerPacks` | — | 擁有的貼圖組 `[{pkg,ver,name,stickers:[id]}]`，最近下載的在前（快取 30 分鐘） |
