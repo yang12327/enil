@@ -5,7 +5,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import { basename } from "node:path";
-import { batchFiles, deleteBatch, moveBatch, readArchive, readBatch, writeBatch } from "./archive.js";
+import { batchFiles, byPlace, deleteBatch, moveBatch, readArchive, readBatch, readBatchHead, writeBatch } from "./archive.js";
 import { ChatView, hoursOff, NO_MID } from "./import-merge.js";
 import type { Line, Msg } from "./line.js";
 import { type LineTxtResult, parseLineTxt } from "./line-txt.js";
@@ -30,8 +30,10 @@ interface Head {
   chatName: string;
   /** 檔案裡哪個名字是自己。空的是都不是 */
   me: string;
-  /** 檔案裡的名字 → mid，含自己。沒有的就照檔案裡的名字顯示 */
+  /** 檔案裡的名字 → mid，含自己。沒有的、空的就照檔案裡的名字顯示 */
   people: Record<string, string>;
+  /** people 裡哪些是人手動指定的（含指定不要對）。其他的換聊天室時重新對 */
+  given: string[];
   /** 時間照哪個時區讀的，另外加了幾小時 */
   timezone: string;
   shiftHours: number;
@@ -60,7 +62,7 @@ export interface ImportRequest {
   /** 同一個檔匯入過，還是要再匯入 */
   again?: boolean;
 }
-type Account = Pick<Line, "me" | "chats" | "squareChats" | "members" | "nameOf">;
+type Account = Pick<Line, "me" | "chatList" | "squareChats" | "members" | "nameOf">;
 
 // ------------------------------------------------------------------ 已經匯入的
 
@@ -73,19 +75,34 @@ let known: Map<string, Entry> | undefined;
 /** 有匯入訊息的聊天室，用到才建。 */
 const views = new Map<string, ChatView>();
 
-function read(id: string, removed: boolean): { head: Head; rows: string[] } {
-  const [first, ...rows] = readBatch(id, removed);
-  const head = JSON.parse(first ?? "") as Head;
-  if (head.total !== rows.length) throw new Error(`應該有 ${head.total} 則，只有 ${rows.length} 則`);
-  return { head, rows };
+/** 讀不了的原因。錯誤原文可能帶著路徑或訊息內容，不能直接給出去。 */
+class Broken extends Error {}
+const reasonOf = (err: unknown) => err instanceof Broken ? err.message : `檔案讀不了（${(err as NodeJS.ErrnoException).code ?? "不明"}）`;
+const parsed = <T>(line: string, what: string, ok: (x: T) => boolean): T => {
+  try { const x = JSON.parse(line) as T; if (ok(x)) return x; } catch { /* 下面講 */ }
+  throw new Broken(`${what}壞了`);
+};
+const headOf = (line: string) => parsed<Head>(line, "說明", (h) => typeof h.chat === "string" && typeof h.people === "object");
+const rowOf = (line: string, i: number) => parsed<Row>(line, `第 ${i + 1} 則`, (r) => typeof r.time === "number" && typeof r.text === "string" && typeof r.fromName === "string");
+
+function load(id: string, removed: boolean): Entry {
+  const e: Entry = { id, removed };
+  try {
+    if (removed) e.head = headOf(readBatchHead(id, true)); // 撤回的還用不到內容
+    else {
+      const [first, ...rows] = readBatch(id, false);
+      e.head = headOf(first ?? "");
+      if (e.head.total !== rows.length) throw new Broken(`應該有 ${e.head.total} 則，只有 ${rows.length} 則`);
+    }
+  } catch (err) {
+    e.error = reasonOf(err);
+  }
+  return e;
 }
 
 /** 有哪些批次，先匯入的在前。 */
 function entries(): Entry[] {
-  known ??= new Map(batchFiles().map(({ id, removed }): [string, Entry] => {
-    try { return [id, { id, removed, head: read(id, removed).head }]; }
-    catch (err) { return [id, { id, removed, error: (err as Error).message }]; }
-  }));
+  known ??= new Map(batchFiles().map(({ id, removed }) => [id, load(id, removed)]));
   return [...known.values()].sort((a, b) => (a.head?.at ?? 0) - (b.head?.at ?? 0));
 }
 
@@ -95,7 +112,7 @@ const midIn = (people: Record<string, string>, name: string) => Object.hasOwn(pe
 const messagesOf = (head: Head, rows: Row[]): Msg[] => rows.map((r, i) => ({
   id: `${NO_MID}${head.id}-${i + 1}`,
   chat: head.chat,
-  from: r.fromName && (midIn(head.people, r.fromName) ?? NO_MID + r.fromName),
+  from: r.fromName && (midIn(head.people, r.fromName) || NO_MID + r.fromName),
   fromName: r.fromName,
   text: r.text,
   time: r.time,
@@ -108,42 +125,52 @@ const messagesOf = (head: Head, rows: Row[]): Msg[] => rows.map((r, i) => ({
   timePrecision: "minute",
 }));
 
-/** 某聊天室已經匯入的，後面可以再加一批還沒寫進去的。 */
+/** 沒撤回、讀得了的。 */
+const usable = () => entries().flatMap((e) => e.removed || e.error || !e.head ? [] : [e.head]);
+
+/** 某聊天室已經匯入的，後面可以再加一批還沒寫進去的。讀到壞掉的一批就記下來、略過。 */
 function viewWith(chat: string, extra?: { head: Head; rows: Row[] }): ChatView {
-  const heads = entries().flatMap((e) => !e.removed && e.head?.chat === chat ? [e.head] : []);
-  const batches = heads.map((head) => ({ id: head.id, rows: messagesOf(head, read(head.id, false).rows.map((l) => JSON.parse(l))) }));
+  const batches = usable().filter((head) => head.chat === chat).flatMap((head) => {
+    try { return [{ id: head.id, rows: messagesOf(head, readBatch(head.id, false).slice(1).map(rowOf)) }]; }
+    catch (err) { known!.get(head.id)!.error = reasonOf(err); return []; }
+  });
   if (extra) batches.push({ id: extra.head.id, rows: messagesOf(extra.head, extra.rows) });
   return new ChatView(chat, batches, views.get(chat)?.served);
 }
 
 /** 某聊天室合在一起的樣子。沒有匯入過就是 undefined。 */
 export function importedView(chat: string): ChatView | undefined {
-  if (!entries().some((e) => !e.removed && e.head?.chat === chat)) return undefined;
+  if (!usable().some((head) => head.chat === chat)) return undefined;
   let v = views.get(chat);
   if (!v) views.set(chat, v = viewWith(chat));
   return v;
 }
 
-/** 存檔加上匯入的，去掉重複。有一批讀不了就丟錯，不能當成沒有。 */
-export function* withImports(lines: readonly string[]): Generator<Msg> {
-  const bad = entries().find((e) => !e.removed && e.error);
-  if (bad) throw new Error(`匯入的 ${bad.id} 讀不了：${bad.error}`);
-  const chats = new Set(entries().flatMap((e) => e.removed ? [] : [e.head!.chat]));
-  for (const m of latest(lines)) if (!chats.has(m.chat)) yield m;
-  for (const chat of chats) yield* importedView(chat)!.sync(lines).list();
+/** 存檔加上匯入的，去掉重複，沒有順序。給 chat 就只保證那個聊天室的齊全。讀不了的那幾批要另外問 missingImports()。 */
+export function withImports(lines: readonly string[], chat?: string): Iterable<Msg> {
+  const chats = new Set(usable().map((head) => head.chat).filter((c) => chat === undefined || c === chat));
+  if (!chats.size) return latest(lines);
+  return function* () {
+    for (const m of latest(lines)) if (!chats.has(m.chat)) yield m;
+    for (const c of chats) yield* importedView(c)!.sync(lines).saved();
+  }();
 }
+
+/** 讀不了、所以沒算進去的那幾批。說明壞掉的不知道是哪個聊天室的，問哪個都會給。 */
+export const missingImports = (chat?: string): { import: string; error: string }[] => entries().flatMap((e) =>
+  !e.removed && e.error && (chat === undefined || !e.head || e.head.chat === chat) ? [{ import: e.id, error: e.error }] : []);
 
 /** 匯入的訊息，一則一行，格式跟存檔一樣。 */
 export function importedLines(lines: readonly string[], chat?: string, since = -Infinity): string[] {
-  const out: string[] = [];
-  for (const m of withImports(lines)) if (m.imported && (!chat || m.chat === chat) && m.time >= since) out.push(JSON.stringify(m));
-  return out;
+  const out: Msg[] = [];
+  for (const m of withImports(lines, chat)) if (m.imported && (!chat || m.chat === chat) && m.time >= since) out.push(m);
+  return out.sort(byPlace).map((m) => JSON.stringify(m));
 }
 
 /** 「另外放」的聊天室，最近有訊息的在前。 */
 export function importedChats(): { mid: string; name: string; lastTime: number; readOnly: true }[] {
-  return entries().flatMap(({ removed, head }) =>
-    !removed && head && isImportedChat(head.chat) ? [{ mid: head.chat, name: head.chatName, lastTime: head.to, readOnly: true as const }] : [])
+  return usable().flatMap((head) =>
+    isImportedChat(head.chat) ? [{ mid: head.chat, name: head.chatName, lastTime: head.to, readOnly: true as const }] : [])
     .sort((a, b) => b.lastTime - a.lastTime);
 }
 
@@ -157,13 +184,16 @@ let busy = false;
 async function alone<T>(work: () => T | Promise<T>): Promise<T> {
   if (busy) throw new Error("正在處理另一個匯入，等它做完");
   busy = true;
-  try { return await work(); } finally { busy = false; }
+  try { return await work(); } catch (err) {
+    const { code, path } = err as NodeJS.ErrnoException;
+    throw path ? new Error(`檔案讀寫失敗（${code}）`) : err; // 原本的錯誤帶著路徑
+  } finally { busy = false; }
 }
 
 function entry(id: unknown, removed: boolean): Entry {
   entries();
   const e = known!.get(String(id));
-  if (!e) throw new Error(`沒有這次匯入：${id}`);
+  if (!e) throw new Error("沒有這次匯入");
   if (e.removed !== removed) throw new Error(removed ? "還沒撤回" : "已經撤回了，要先放回來");
   return e;
 }
@@ -172,7 +202,7 @@ function entry(id: unknown, removed: boolean): Entry {
 export const moveImport = (id: unknown, removed: boolean) => alone(() => {
   const e = entry(id, !removed);
   moveBatch(e.id, removed);
-  e.removed = removed;
+  known!.set(e.id, load(e.id, removed));
   if (e.head) views.delete(e.head.chat);
   return { id: e.id, removed };
 });
@@ -185,28 +215,59 @@ export const deleteImport = (id: unknown) => alone(() => {
   return { id: e.id, deleted: true };
 });
 
-/** 改對到哪個聊天室、誰是誰。沒給的不變。 */
-export const editImport = (line: Account, req: { import: string } & Pick<ImportRequest, "chat" | "separate" | "me" | "people">) => alone(async () => {
+/** 改對到哪個聊天室、誰是誰。沒給的不變；換聊天室時，自動對到的重新對。preview：只看結果，不寫。 */
+export const editImport = (line: Account, req: { import: string; preview?: boolean } & Pick<ImportRequest, "chat" | "separate" | "me" | "people">) => alone(async () => {
   const e = entry(req.import, false);
-  if (!e.head) throw new Error(`這一批讀不了：${e.error}`);
-  const { rows } = read(e.id, false);
-  const speakers = new Set(rows.map((l) => (JSON.parse(l) as Row).fromName).filter(Boolean));
-  const chat = req.separate ? SEPARATE + e.id : req.chat ?? e.head.chat;
-  const me = req.me ?? e.head.me;
-  const { [e.head.me]: _, ...before } = e.head.people;
+  if (!e.head || e.error) throw new Error(`這一批讀不了：${e.error}`);
+  const old = e.head;
+  const rows = readBatch(e.id, false).slice(1);
+  const speakers = new Set<string>();
+  try { rows.forEach((l, i) => speakers.add(rowOf(l, i).fromName)); } catch (err) { throw new Error(`這一批讀不了：${reasonOf(err)}`); }
+  speakers.delete("");
+  const chat = req.separate ? SEPARATE + e.id : checkedChat(req.chat ?? old.chat);
+  const me = req.me ?? old.me;
+  const moved = chat !== old.chat;
+  // 沒換聊天室也沒換自己是誰，就沒有人要重新對，不用問 LINE
+  const names = moved || me !== old.me ? await namesIn(line, chat) : new Map<string, Set<string>>();
+  const here = new Set([...names.values()].flatMap((mids) => [...mids]));
+  const keep: Record<string, string> = {};
+  const given = new Set(Object.keys(req.people ?? {}));
+  const confirm: { name: string; was: string }[] = [];
+  for (const name of speakers) {
+    const was = midIn(old.people, name) ?? "";
+    if (given.has(name)) continue;
+    if (!old.given.includes(name)) {
+      if (!moved && name !== me && name !== old.me) keep[name] = was;
+    } else if (!moved || !was || isImportedChat(chat) || here.has(was) || (was === line.me.mid && !chat.startsWith("m"))) {
+      keep[name] = was;
+      given.add(name);
+    } else confirm.push({ name, was }); // 手動指定的人不在新的聊天室裡
+  }
   const head: Head = {
-    ...e.head, chat, me,
-    people: peopleOf(line, chat, me, speakers, await namesIn(line, await checkedChat(line, chat)), { ...before, ...req.people }).people,
+    ...old, chat, me, given: [...given],
+    people: peopleOf(line, chat, me, speakers, names, { ...keep, ...req.people }).people,
   };
+  const { unknown: _, ...shown } = head;
+  if (req.preview) return { ...shown, confirm };
   await writeBatch(e.id, function* () { yield JSON.stringify(head); yield* rows; }());
-  views.delete(e.head.chat);
+  views.delete(old.chat);
   views.delete(chat);
   e.head = head;
-  const { unknown: __, ...shown } = head;
-  return shown;
+  return { ...shown, confirm };
 });
 
 // ------------------------------------------------------------------ 預覽與匯入
+
+/** 預覽完通常馬上就會匯入，五分鐘內不再問 LINE 一樣的事。 */
+const asked = new Map<string, { at: number; answer: Promise<any> }>();
+function once<T>(key: string, ask: () => Promise<T>): Promise<T> {
+  const had = asked.get(key);
+  if (had && Date.now() - had.at < 5 * 60_000) return had.answer;
+  const answer = ask();
+  asked.set(key, { at: Date.now(), answer });
+  answer.catch(() => asked.delete(key));
+  return answer;
+}
 
 /** 聊天室裡的人：名字 → 有哪些 mid。成員加上存檔裡出現過的。 */
 async function namesIn(line: Account, chat: string): Promise<Map<string, Set<string>>> {
@@ -215,30 +276,30 @@ async function namesIn(line: Account, chat: string): Promise<Map<string, Set<str
     if (mid !== line.me.mid && !mid.startsWith(name)) names.set(name, (names.get(name) ?? new Set()).add(mid)); // 不知道名字時是代號的開頭
   };
   if (chat.startsWith("u")) add(await line.nameOf(chat), chat);
-  if (chat.startsWith("c")) for (const m of await line.members(chat)) add(m.name, m.mid);
+  if (chat.startsWith("c")) for (const m of await once(chat, () => line.members(chat))) add(m.name, m.mid);
   if (!isImportedChat(chat)) for (const m of latest(readArchive())) if (m.chat === chat && m.from && m.fromName) add(m.fromName, m.from);
   return names;
 }
 
-async function checkedChat(line: Account, chat: string): Promise<string> {
+function checkedChat(chat: string): string {
   if (isImportedChat(chat) || /^[ucrm]\w+$/.test(chat)) return chat;
-  throw new Error(`不是聊天室的代號：${chat}`);
+  throw new Error("chat 不是聊天室的代號");
 }
 
 /** 檔案裡的每個名字是誰。同名的不猜，也回報出來。 */
 function peopleOf(
   line: Account, chat: string, me: string, speakers: Set<string>, names: Map<string, Set<string>>, given: Record<string, string> = {},
 ): { people: Record<string, string>; sameName: string[] } {
-  const strange = [me, ...Object.keys(given)].find((n) => n && !speakers.has(n));
-  if (strange) throw new Error(`檔案裡沒有這個人：${strange}`);
+  if (me && !speakers.has(me)) throw new Error("me 給的名字不在檔案裡");
+  if (Object.keys(given).some((n) => !speakers.has(n))) throw new Error("people 有不在檔案裡的名字");
   const people: Record<string, string> = {};
   const sameName: string[] = [];
   for (const name of speakers) {
     const mids = [...names.get(name) ?? []];
     if (mids.length > (name === me ? 0 : 1)) sameName.push(name);
-    const mid = name === me ? (chat.startsWith("m") ? mids[0] : line.me.mid) // 在社群裡，自己的代號是另一個
-      : midIn(given, name) ?? (mids.length === 1 ? mids[0] : undefined);
-    if (mid) people[name] = mid;
+    // 在社群裡自己的代號是另一個，同名的不一定是自己，所以不猜
+    const mid = midIn(given, name) ?? (name !== me ? mids.length === 1 ? mids[0] : undefined : chat.startsWith("m") ? undefined : line.me.mid);
+    if (mid !== undefined) people[name] = mid;
   }
   return { people, sameName };
 }
@@ -246,7 +307,7 @@ function peopleOf(
 /** 檔頭的名字最像哪些聊天室。只有一個完全相同、裡面的人也對得上，才先選好。 */
 async function findChat(line: Account, r: LineTxtResult, speakers: Set<string>) {
   const all = [
-    ...(await line.chats(Number.MAX_SAFE_INTEGER)).map(({ mid, name, type, lastTime }) => ({ mid, name, type, lastTime })),
+    ...(await once("chats", () => line.chatList(Number.MAX_SAFE_INTEGER))).map(({ mid, name, type, lastTime }) => ({ mid, name, type, lastTime })),
     ...line.squareChats().map(({ mid, name }) => ({ mid, name, type: "SQUARE" as const, lastTime: 0 })),
   ];
   const name = r.header?.chatName ?? "";
@@ -267,17 +328,18 @@ async function plan(line: Account, req: ImportRequest) {
   const path = expandHome(String(req.path ?? ""));
   const { size } = await stat(path);
   if (size > MAX_BYTES) throw new Error("檔案超過 200 MB");
-  const bytes = await readFile(path);
+  let bytes: Buffer | undefined = await readFile(path);
   const hash = createHash("sha256").update(bytes).digest("hex");
   const already = entries().findLast((e) => e.head?.hash === hash);
   const id = Date.now().toString(36) + randomBytes(3).toString("hex");
   const shiftHours = req.shiftHours ?? 0;
   if (!Number.isInteger(shiftHours) || Math.abs(shiftHours) > 26) throw new Error("時差要是整數小時");
 
-  const chatGiven = req.separate ? SEPARATE + id : req.chat === undefined ? undefined : await checkedChat(line, String(req.chat));
+  const chatGiven = req.separate ? SEPARATE + id : req.chat === undefined ? undefined : checkedChat(String(req.chat));
   let names = chatGiven ? await namesIn(line, chatGiven) : undefined;
   // 空格分隔的版本要先知道有誰，才切得開名字與內容
   const r = parseLineTxt(bytes, { dateOrder: req.dateOrder, names: [...req.names ?? [], ...names ? [line.me.displayName, ...names.keys()] : []] });
+  bytes = undefined; // 可能有上百 MB，用完就放掉
   await breathe();
   const count = new Map<string, number>();
   for (const m of r.messages) if (m.name) count.set(m.name, (count.get(m.name) ?? 0) + 1);
@@ -308,6 +370,7 @@ async function plan(line: Account, req: ImportRequest) {
   const rows = r.messages.map((m): Row => ({
     time: time(m), fromName: m.name ?? "", text: m.text, ...(m.kind !== "text" && { kind: m.kind }),
   }));
+  r.messages = [];
 
   await breathe();
 
@@ -327,15 +390,16 @@ async function plan(line: Account, req: ImportRequest) {
     let from = Infinity, to = -Infinity;
     for (const { time } of rows) { from = Math.min(from, time); to = Math.max(to, time); }
     head = {
-      id, at: Date.now(), file: basename(path), hash, chat, chatName: r.header?.chatName ?? basename(path), me: me ?? "", people,
+      id, at: Date.now(), file: basename(path), hash, chat, chatName: r.header?.chatName ?? basename(path), me: me ?? "", people, given: Object.keys(req.people ?? {}),
       timezone: Intl.DateTimeFormat().resolvedOptions().timeZone, shiftHours, total: rows.length, from, to, unknown: r.unknown,
     };
     await breathe();
     view = viewWith(chat, { head, rows }).sync(readArchive());
     while (view.settle(2_000)) await breathe();
-    added = view.list().filter((m) => m.imported === id).length;
-    const hours = hoursOff(messagesOf(head, rows), view.real());
+    added = view.list().reduce((n, m) => n + Number(m.imported === id), 0);
+    const hours = hoursOff(rows, view.real());
     if (hours) warnings.push({ type: "hours-off", hours });
+    if (missingImports(chat).length) warnings.push({ type: "broken-import" });
   }
   const shown = (m: Row) => ({ ...m, time: new Date(m.time).toISOString() });
   const preview = {

@@ -1,4 +1,5 @@
 // 社群（OpenChat）的聊天室清單與翻頁。純函式，只吃存檔與 line.ts 給的內容，不碰 LINE。
+import { byPlace } from "./archive.js";
 import type { Msg, SquareInfo } from "./line.js";
 import { latest } from "./search.js";
 
@@ -45,8 +46,7 @@ export function squarePage(
     if (m.from && !m.from.startsWith(m.fromName)) names.set(m.from, m.fromName); // 不知道名字時 fromName 是代號的開頭
   }
   for (const m of recent) if (!byId.has(m.id)) byId.set(m.id, { ...m, fromName: names.get(m.from) ?? m.fromName });
-  // 同一毫秒的要有固定的先後，翻頁才不會漏掉或重複
-  const all = [...byId.values()].sort((a, b) => a.time - b.time || a.id.length - b.id.length || (a.id < b.id ? -1 : 1));
+  const all = [...byId.values()].sort(byPlace);
   const end = before === undefined ? all.length : all.findIndex((m) => m.id === before);
   if (end < 0) throw new Error("翻頁起點已失效，請重新整理");
   return all.slice(Math.max(0, end - count), end)

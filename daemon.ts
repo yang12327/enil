@@ -21,10 +21,10 @@ import { callerOf, type Chat, type ChatEvent, Line, type Msg } from "./line.js";
 import { NeedsQrLogin } from "./login.js";
 import { Backlog, type Last, type Latest, type Missing, within } from "./catchup.js";
 import { APNS_FILE, CATCHUP_FILE, expandHome, IS_WINDOWS, MEDIA_DIR, PUSH_DEVICES_FILE, REMOTE_TOKEN_FILE, replaceFile, sockPaths, STATE_DIR, STATE_FILE } from "./paths.js";
-import { appendArchive, archiveLines, cleanBatches, readArchive } from "./archive.js";
-import { ChatView, historyPage } from "./import-merge.js";
-import { deleteImport, editImport, importedChats, importedLines, importedView, isImportedChat, listImports, moveImport, previewImport, runImport, withImports } from "./imports.js";
-import { archiveFrom, searchArchive } from "./search.js";
+import { appendArchive, archiveLines, cleanBatches, readArchive, roomOf } from "./archive.js";
+import { historyPage } from "./import-merge.js";
+import { deleteImport, editImport, importedChats, importedLines, importedView, isImportedChat, listImports, missingImports, moveImport, previewImport, runImport, withImports } from "./imports.js";
+import { archiveFrom, latest, searchArchive } from "./search.js";
 import { checkCommand } from "./request.js";
 import { squareChats, squarePage } from "./square.js";
 import { activityPayload, apnsPush, voipPush, type ApnsConfig, type PushDevice } from "./apns.js";
@@ -200,8 +200,10 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
     if (!chat.startsWith("m")) throw new Error("缺 chat（squareChatMid，m 開頭）");
     const recent = await line.squareRecent(chat);
     const before = req.before === undefined ? undefined : String(req.before);
-    importedView(chat)?.serve(recent);
-    return squarePage(withImports(readArchive()), recent, chat, req.count ?? 20, before, (id) => line.timeOf(id) !== undefined);
+    const lines = readArchive();
+    const view = importedView(chat);
+    view?.serve(recent);
+    return squarePage(view ? view.sync(lines).list() : latest(lines), recent, chat, req.count ?? 20, before, (id) => line.timeOf(id) !== undefined);
   },
   async history(line, req) {
     if (!req.chat) throw new Error("缺 chat");
@@ -223,10 +225,11 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
     if (msgs.length >= count && !view) return msgs;
     view?.serve(msgs);
     const before = req.before === undefined ? undefined : String(req.before);
-    return historyPage((view ?? new ChatView(chat, [])).sync(archiveLines()).list(), msgs, count, before, line.timeOf(before ?? ""));
+    const lines = archiveLines();
+    return historyPage(view ? view.sync(lines).list() : roomOf(lines, chat), msgs, count, before, line.timeOf(before ?? ""));
   },
   async search(_line, req) {
-    return searchArchive(withImports(readArchive()), String(req.query ?? ""), req.chat, req.limit);
+    return searchArchive(withImports(readArchive(), req.chat), String(req.query ?? ""), req.chat, req.limit);
   },
   async archive(_line, req) {
     const lines = readArchive();
@@ -947,6 +950,9 @@ const tokenOk = (t: unknown) => typeof t === "string" && timingSafeEqual(sha(t),
 
 const NO_SESSION = new Set(["state", "login", "file", "push-register", "vip", "search", "archive", "imports", "importRemove", "importRestore", "importDelete", "importedChats"]);
 
+/** 回應裡有匯入訊息的指令。 */
+const WITH_IMPORTS = new Set(["history", "squareRead", "search"]);
+
 const onConn = (remote: boolean) => (sock: Socket) => {
   let authed = !remote;
   let buf = "";
@@ -992,7 +998,10 @@ const onConn = (remote: boolean) => (sock: Socket) => {
         // state 在登入前就能查（UI 靠它顯示 QR）；file、push-register、vip、search、archive、大部分 import 不碰 LINE；其餘指令要有 session。
         if (!NO_SESSION.has(req.cmd) && !line) throw new Error("還沒登入");
         // id 原樣回傳：呼叫端同時發多筆時才不會把回應對錯請求。
-        reply = JSON.stringify({ ok: true, id: reqId, data: await handler(line!, req) });
+        const data = await handler(line!, req);
+        // 有一批匯入的讀不了：照樣給其他的，但要講少了哪一批。
+        const missing = WITH_IMPORTS.has(req.cmd) || (req.cmd === "archive" && req.imported) ? missingImports(req.chat) : [];
+        reply = JSON.stringify({ ok: true, id: reqId, data, ...(missing.length && { missingImports: missing }) });
       } catch (err) {
         reply = JSON.stringify({ ok: false, id: reqId, error: (err as Error)?.message ?? String(err) });
       }

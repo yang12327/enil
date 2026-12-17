@@ -19,7 +19,7 @@ import { connect } from "node:net";
 import { resolve as absolute } from "node:path";
 import { parseArgs } from "node:util";
 import { readArchive } from "./archive.js";
-import { importedLines, withImports } from "./imports.js";
+import { importedLines, missingImports, withImports } from "./imports.js";
 import { expandHome, SOCK } from "./paths.js";
 import { runBroadcast } from "./broadcast.js";
 import { archiveFrom, searchArchive } from "./search.js";
@@ -45,6 +45,11 @@ function ask(req: unknown): Promise<any> {
     sock.on("close", () => reject(new Error("跟 daemon 的連線斷了，沒收到完整的回應"))); // 已經收完的話這行沒作用
   });
 }
+
+/** 匯入的有幾批讀不了：結果照給，但要講少了哪一批。 */
+const warnMissing = (missing: { import: string; error: string }[] = []) => {
+  for (const m of missing) console.error(`少了匯入的 ${m.import}：${m.error}`);
+};
 
 const printLines = (lines: readonly string[]) => { if (lines.length) process.stdout.write(lines.join("\n") + "\n"); };
 
@@ -88,7 +93,7 @@ const USAGE = "用法：\n" +
   "         [--date-order mdy|dmy] [--shift-hours=N] [--again] [--yes]（沒有 --yes 只預覽）\n" +
   "  imports              （匯入紀錄）\n" +
   "  import-remove | import-restore | import-delete <id>（撤回、放回來、刪掉已撤回的）\n" +
-  "  import-edit <id> [--chat mid | --separate] [--me 名字] [--person 名字=mid]…（改對應）\n" +
+  "  import-edit <id> [--chat mid | --separate] [--me 名字] [--person 名字=mid]… [--yes]（改對應，沒有 --yes 只預覽）\n" +
   "  importedchats        （另外放的聊天室，只能看）\n" +
   "  squares              （加入的 OpenChat，不在 chats 裡）\n" +
   "  squarechats          （社群裡的聊天室，m 開頭）\n" +
@@ -181,10 +186,11 @@ if (onArchive) {
   /** daemon 在就問它，沒在跑才自己讀。 */
   const askOr = async (req: unknown, local: () => unknown): Promise<any> => {
     const res = await ask(req).catch((err) => {
-      if (err instanceof DaemonDown) return { ok: true, data: local() };
+      if (err instanceof DaemonDown) return { ok: true, data: local(), missingImports: cmd === "search" || imported ? missingImports(chat) : [] };
       throw err;
     });
     if (!res.ok) throw new Error(res.error);
+    warnMissing(res.missingImports);
     return res.data;
   };
   try {
@@ -192,7 +198,7 @@ if (onArchive) {
       console.error(`${usageError}\n${USAGE}`);
       process.exitCode = 2;
     } else if (cmd === "search") {
-      const found = await askOr({ cmd, query, chat, limit }, () => searchArchive(withImports(readArchive()), query, chat, limit));
+      const found = await askOr({ cmd, query, chat, limit }, () => searchArchive(withImports(readArchive(), chat), query, chat, limit));
       console.log(JSON.stringify(found, null, 2));
     } else if (opts.follow) {
       await follow({ cmd, chat, since, follow: true });
@@ -217,19 +223,19 @@ function importReq(): object | undefined {
     const mapping = { chat: text, separate: yes, me: text, person: list };
     const { values: o, positionals: [target, ...extra] } = parseArgs({
       args: rest, allowPositionals: true,
-      options: cmd === "import-edit" ? mapping : { ...mapping, name: list, "date-order": text, "shift-hours": text, again: yes, yes },
+      options: cmd === "import-edit" ? { ...mapping, yes } : { ...mapping, name: list, "date-order": text, "shift-hours": text, again: yes, yes },
     }) as { values: Record<string, any>; positionals: string[] };
     if (!target || extra.length) return undefined;
     if (o["date-order"] && !["mdy", "dmy"].includes(o["date-order"])) throw new Error("--date-order 只能是 mdy 或 dmy");
     const shiftHours = o["shift-hours"] === undefined ? undefined : Number(o["shift-hours"]);
-    if (Number.isNaN(shiftHours)) throw new Error(`--shift-hours 要是數字：${o["shift-hours"]}`); // JSON 沒有 NaN，送過去會變成沒給
-    const people = o.person && Object.fromEntries(o.person.map((p: string) => {
+    if (Number.isNaN(shiftHours)) throw new Error("--shift-hours 要是數字"); // JSON 沒有 NaN，送過去會變成沒給
+    const people = o.person && Object.fromEntries(o.person.map((p: string, i: number) => {
       const at = p.lastIndexOf("="); // 名字裡可能有等號，mid 不會有
-      if (at < 1) throw new Error(`--person 要寫成 名字=mid：${p}`);
+      if (at < 1) throw new Error(`第 ${i + 1} 個 --person 要寫成 名字=mid`);
       return [p.slice(0, at), p.slice(at + 1)];
     }));
     const shared = { chat: o.chat, separate: o.separate, me: o.me, people };
-    return cmd === "import-edit" ? { cmd: "importEdit", import: target, ...shared } : {
+    return cmd === "import-edit" ? { cmd: "importEdit", import: target, ...shared, preview: !o.yes } : {
       cmd: o.yes ? "importRun" : "importPreview", path: absolute(expandHome(target)), ...shared, names: o.name,
       dateOrder: o["date-order"], shiftHours, again: o.again,
     };
@@ -303,8 +309,10 @@ if (req) {
     const res = await ask(req);
     console.log(JSON.stringify(res.ok ? res.data : res, null, 2));
     process.exitCode = res.ok ? 0 : 1;
-    if (res.ok && (req as { cmd: string }).cmd === "importPreview") {
-      console.error("\n沒有 --yes，還沒匯入。確認上面的內容無誤再加 --yes。");
+    warnMissing(res.missingImports);
+    const { cmd, preview } = req as { cmd: string; preview?: boolean };
+    if (res.ok && (cmd === "importPreview" || (cmd === "importEdit" && preview))) {
+      console.error("\n沒有 --yes，什麼都還沒改。確認上面的內容無誤再加 --yes。");
       process.exitCode = 2;
     }
   } catch (err) {

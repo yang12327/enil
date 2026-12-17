@@ -417,6 +417,17 @@ export class Line {
 
   /** 聊天室清單，最近有動靜的在前。 */
   async chats(limit = 30): Promise<Chat[]> {
+    const out = await this.chatList(limit);
+    // 大頭貼只給前面這些 —— 清單畫面用得到的就這麼多。搜尋會一次要幾百個聊天室，
+    // 全抓等於對 CDN 連發幾百個請求。抓過的有快取，每分鐘的 resync 不會重抓。
+    await Promise.all(out.slice(0, AVATAR_CHATS).map(async (c) => {
+      c.avatar = await this.#avatarOf(c.mid);
+    }));
+    return out;
+  }
+
+  /** 同上，但不抓大頭貼，也就不會寫任何檔案。 */
+  async chatList(limit: number): Promise<Chat[]> {
     const boxes: any[] = [];
     let cursor: string | undefined;
     let truncated = true;
@@ -463,7 +474,7 @@ export class Line {
     const shown = live.slice(0, limit);
     await this.#resolveNames(shown.map((b) => b.id), shown.map((b) => String(b.midType)));
 
-    const out: Chat[] = shown.map((b) => ({
+    return shown.map((b) => ({
       mid: b.id,
       type: String(b.midType) as ChatType,
       name: this.#names.get(b.id) ?? b.id.slice(0, 10),
@@ -471,12 +482,6 @@ export class Line {
       lastTime: Number(b.lastDeliveredMessageId?.deliveredTime ?? 0),
       ...this.#officialFlag(b.id),
     }));
-    // 大頭貼只給前面這些 —— 清單畫面用得到的就這麼多。搜尋會一次要幾百個聊天室，
-    // 全抓等於對 CDN 連發幾百個請求。抓過的有快取，每分鐘的 resync 不會重抓。
-    await Promise.all(out.slice(0, AVATAR_CHATS).map(async (c) => {
-      c.avatar = await this.#avatarOf(c.mid);
-    }));
-    return out;
   }
 
   /** 每個聊天室最後一則的位置，新的在前。是 chats() 拿過的全部，不受它的 limit 影響；這裡不發請求。 */

@@ -209,13 +209,15 @@ npx tsx cli.ts import 聊天.txt                      # 預覽：對到哪個聊
 npx tsx cli.ts import 聊天.txt --me 我的名字 --yes   # 匯入。群組一定要說哪個名字是你
 npx tsx cli.ts imports                              # 匯入紀錄
 npx tsx cli.ts import-remove <id>                   # 整批撤回；import-restore 放回來，import-delete 刪掉已撤回的
-npx tsx cli.ts import-edit <id> --person 舊名=<mid> # 改對到哪個聊天室、誰是誰，不用重新匯入
+npx tsx cli.ts import-edit <id> --person 舊名=<mid> # 改對到哪個聊天室、誰是誰，不用重新匯入；一樣先預覽，加 --yes 才改
 ```
 
-- 重複匯入、檔案互相重疊、daemon 之後又收到同一則，都只會看到一則。
+- 重複匯入、檔案互相重疊、daemon 之後又收到同一則，都只會看到一則。兩份檔案的寫法差太多、比不出來時會留下兩則。
 - 匯入的另外存在 `imports/`，`archive.jsonl` 不動；不提醒、不算未讀。時間只到分鐘，沒有照片原檔、已讀數和表情。
 - 已經退出的群組用 `--separate` 另外放，只能看，不能傳訊息。
 - daemon 要開著而且已經登入，匯入時要跟 LINE 核對聊天室和成員。支援中、英、日文的檔案，最大 200 MB。
+- 時間照這台電腦的時區讀，差幾個整數小時可以用 `--shift-hours` 調整，不支援差半小時的時區。
+- TUI 在 daemon 開著時搜得到匯入的；daemon 沒開時它自己讀存檔，搜不到匯入的（CLI 的 `search` 可以）。
 
 ## VIP
 
@@ -290,6 +292,10 @@ omarchy plugin add https://github.com/Unayung/omarchy-line.git --enable
 **`~/.local/state/enil/sock`** —— unix socket（Windows 是 named pipe，見[上面](#windows)），一行一個 JSON 請求，回一行 JSON。
 請求可帶 `id`，回應原樣奉還（同時發多筆才不會對錯）。`history` 的 `before` 給某則
 訊息 id 就取「那則之前」的，用來往前翻頁 —— 注意錨點那則會被重複回傳，呼叫端要去重。
+起點哪裡都找不到（例如那批匯入撤回了）會回錯誤「翻頁起點已失效，請重新整理」。
+
+`history`、`squareRead`、`search`、`archive`（帶 `imported`）的回應，匯入的有幾批讀不了時，會跟 `data` 並列多一個
+`missingImports: [{import,error}]`：其他的照給，但要讓人知道少了。
 
 | cmd | 參數 | 回傳 |
 |---|---|---|
@@ -318,7 +324,7 @@ omarchy plugin add https://github.com/Unayung/omarchy-line.git --enable
 | `importRun` | 同上，加 `again` | 匯入，多回一個 `id`。同一個檔匯入過就回錯誤，`again: true` 才會再匯入 |
 | `imports` | — | 匯入紀錄，新的在前。`removed: true` 是撤回的，有 `error` 的讀不了 |
 | `importRemove` `importRestore` `importDelete` | `import` | 撤回、放回來、刪掉（只刪撤回的）。`import` 是匯入的 `id` |
-| `importEdit` | `import`，`chat` 或 `separate`、`me` `people` | 改對應，沒給的不變。`people` 給空字串是取消對應 |
+| `importEdit` | `import`，`chat` 或 `separate`、`me` `people`、`preview` | 改對應，沒給的不變。`people` 給空字串是取消對應。換聊天室時自動對到的會重新對；手動指定、但不在新聊天室裡的也重新對，列在 `confirm: [{name,was}]`，請人確認。`preview: true` 只看結果，不寫 |
 | `importedChats` | — | 另外放的聊天室 `[{mid,name,lastTime,readOnly:true}]`，`mid` 是 `imported-` 開頭。`history` 讀得到，傳訊息會回錯誤 |
 | `vip` | `chat` `on` | VIP 名單 `[mid]`。帶 `chat` 就是設定（`on: true`）或取消，不帶只讀 |
 | `subscribe` | — | 見下 |

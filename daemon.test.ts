@@ -31,6 +31,8 @@ interface World {
   squareLatency?: Record<string, number>;
   /** 官方帳號的 mid。 */
   official?: string[];
+  /** 群組有大頭貼。 */
+  pictures?: boolean;
   /** 每次讀歷史要多久。 */
   latency?: number;
 }
@@ -122,7 +124,7 @@ export async function login() {
         if (w.bad?.includes(q.messageBoxId)) throw new Error("讀不到");
         return page;
       },
-      getChats: async ({ chatMids }: any) => ({ chats: chatMids.map((m: string) => ({ chatMid: m, chatName: "群" + Number(m.slice(1)) })) }),
+      getChats: async ({ chatMids }: any) => ({ chats: chatMids.map((m: string) => ({ chatMid: m, chatName: "群" + Number(m.slice(1)), picturePath: world().pictures ? "/" + m : undefined })) }),
       getAllContactIds: async () => [...new Set(world().messages.map((m) => m.chat))].filter((m) => m[0] === "u"),
       async getContacts({ mids }: any) {
         log("contacts");
@@ -138,6 +140,9 @@ if (WORLD) {
     registerHooks({
       resolve: (spec, ctx, next) => spec === "./login.js" ? { url: `${SELF}?fake`, shortCircuit: true, format: "module" } : next(spec, ctx),
     });
+    // 大頭貼的 CDN
+    const { appendFileSync } = await import("node:fs");
+    globalThis.fetch = async () => { appendFileSync(`${WORLD}.log`, "cdn\n"); return new Response("圖"); };
     // 一分鐘一次的對帳、十秒一次的社群、兩頁之間的一秒，都縮短
     const { setInterval: every, setTimeout: after } = globalThis;
     globalThis.setInterval = ((f: () => void, ms: number) => every(f, ms === 60_000 ? 250 : ms === 10_000 ? 1_000 : ms)) as typeof setInterval;
@@ -199,7 +204,7 @@ async function test() {
       ids: () => a.archive().map((m) => m.id),
       log: () => existsSync(at("world.json.log")) ? readFileSync(at("world.json.log"), "utf8").split("\n").filter(Boolean) : [],
       /** 照 socket 的契約問一次。 */
-      ask: (req: object) => new Promise<any>((resolve, reject) => {
+      ask: (req: object, whole = false) => new Promise<any>((resolve, reject) => {
         let buf = "";
         const s = connect(/👂 (.+)/.exec(out)![1].trim(), () => s.write(JSON.stringify(req) + "\n"));
         s.on("error", reject).on("data", (d) => {
@@ -207,7 +212,7 @@ async function test() {
           if (!buf.includes("\n")) return;
           s.destroy();
           const r = JSON.parse(buf);
-          if (r.ok) resolve(r.data); else reject(new Error(r.error));
+          if (r.ok) resolve(whole ? r : r.data); else reject(new Error(r.error));
         });
       }),
       /** 開一條訂閱，收到的事件都放進回傳的陣列。 */
@@ -591,6 +596,23 @@ async function test() {
 
 
   // ── 匯入 ──
+  {
+    const server = Array.from({ length: 60 }, (_, i) => msg(i + 1, now - HOUR - i * 60_000));
+    const a = account({ messages: server, pictures: true }, server);
+    writeFileSync(a.at("chat.txt"), "[LINE] 群55的聊天記錄\r\n\r\n2026/05/01（五）\r\n09:00\tAmy\t哈囉\r\n");
+    await check("匯入：預覽不抓大頭貼、不寫檔", a, async () => {
+      a.start();
+      await a.until("登入", () => a.state().login?.status === "ok");
+      const cdn = () => a.log().filter((l) => l === "cdn").length;
+      await a.until("前 50 個的大頭貼", () => cdn() === 50);
+      await a.rounds(1);
+      const media = readdirSync(a.at("media")).sort();
+      const p = await a.ask({ cmd: "importPreview", path: a.at("chat.txt") });
+      assert.deepEqual(p.candidates.map((x: any) => x.name), ["群55", "群5"]);
+      assert.equal(cdn(), 50);
+      assert.deepEqual(readdirSync(a.at("media")).sort(), media);
+    });
+  }
   const people = (n: number) => "u" + String(n).padStart(32, "0");
   /** 官方 LINE 匯出的樣子。時間照這台電腦的時區。 */
   const exported = (rows: { time: number; name: string; text: string }[]) => {
@@ -677,6 +699,23 @@ async function test() {
       assert.equal((await pages()).length, whole.length);
       await a.ask({ cmd: "importRemove", import: done.id });
       assert.deepEqual((await pages()).map((m) => m.text), ["伺服器0", "伺服器1", "伺服器2"]);
+      await assert.rejects(a.ask({ cmd: "history", chat: u, before: got[0].id }), /起點已失效/);
+
+      // 重開後發現這一批有一則壞了：其他的照給，回應講少了哪一批；無關的聊天室不受影響
+      await a.ask({ cmd: "importRestore", import: done.id });
+      await a.stop();
+      const f = join(a.at("imports"), `${done.id}.jsonl`);
+      writeFileSync(f, readFileSync(f, "utf8").replace('"text":"舊7"', '"text":舊7'));
+      await up(a);
+      const missing = [{ import: done.id, error: "第 8 則壞了" }];
+      const page = await a.ask({ cmd: "history", chat: u, count: 50 }, true);
+      assert.deepEqual([page.data.map((m: any) => m.text), page.missingImports], [["伺服器0", "伺服器1", "伺服器2"], missing]);
+      const hit = await a.ask({ cmd: "search", query: "伺服器1" }, true);
+      assert.deepEqual([hit.data.total, hit.missingImports], [1, missing]);
+      assert.equal((await a.ask({ cmd: "search", query: "伺服器1", chat: c(9) }, true)).missingImports, undefined);
+      assert.equal((await a.ask({ cmd: "squareRead", chat: "m1" }, true)).missingImports, undefined);
+      writeFileSync(f, readFileSync(f, "utf8").replace('"text":舊7', '"text":"舊7"'));
+      await a.ask({ cmd: "importRemove", import: done.id });
       await a.ask({ cmd: "importRestore", import: done.id });
       assert.equal((await pages()).length, whole.length);
       assert.deepEqual(readFileSync(a.at("archive.jsonl")), saved);

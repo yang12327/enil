@@ -203,7 +203,7 @@ assert.equal(packOf({ "1": "1", "21": 1, "93": { "1": { "1": [{ "1": 1, "2": 999
   assert.equal(ids(historyPage(all, [], 10, "4")), "1,3,4");           // 去重、跳過別的聊天室與壞行，含 before 那則
   assert.equal(ids(historyPage(all, [], 2, "4")), "3,4");              // 取最接近的那幾則
   assert.equal(ids(historyPage(all, [], 10, "不在存檔", 300)), "1,3,4"); // 存檔沒有那則，用它的時間
-  assert.equal(ids(historyPage(all, [], 10, "哪裡都沒有")), "");
+  assert.throws(() => historyPage(all, [], 10, "哪裡都沒有"), /起點已失效/);
   assert.equal(ids(historyPage(all, [], 10)), "1,3,4,5");
   assert.equal(ids(historyPage(all, given, 10, "4")), "1,3,4");        // 伺服器已經給過的不重複
   assert.deepEqual(historyPage(all, given, 2, "4").map((x) => [x.text, (x as { archived?: boolean }).archived]), [["3", true], ["LINE 給的", undefined]]);

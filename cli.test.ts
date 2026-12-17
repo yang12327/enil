@@ -58,16 +58,20 @@ try {
   const ask = (...args: string[]) => withDaemon((s, req) => { asked.push(JSON.parse(req)); s.end('{"ok":true,"data":{}}\n'); }, () => cli(args));
   assert.equal((await ask("import", "a.txt", "--person", "A=B=u1", "--name", "甲", "--name", "乙", "--shift-hours=-1")).code, 2);
   assert.equal((await ask("import", "a.txt", "--me", "", "--yes")).code, 0);
-  assert.equal((await ask("import-edit", "x1", "--separate")).code, 0);
+  assert.equal((await ask("import-edit", "x1", "--separate")).code, 2);
+  assert.equal((await ask("import-edit", "x1", "--separate", "--yes")).code, 0);
   assert.deepEqual(asked, [
     { cmd: "importPreview", path: resolve("a.txt"), people: { "A=B": "u1" }, names: ["甲", "乙"], shiftHours: -1 },
     { cmd: "importRun", path: resolve("a.txt"), me: "" },
-    { cmd: "importEdit", import: "x1", separate: true },
+    { cmd: "importEdit", import: "x1", separate: true, preview: true },
+    { cmd: "importEdit", import: "x1", separate: true, preview: false },
   ]);
   for (const bad of [["import"], ["import", "a", "--shift-hours", "x"], ["import", "a", "--person", "甲"], ["import", "a", "--yse"], ["archive", "--follow", "--imported"], ["import-remove"]]) {
     assert.equal((await ask(...bad)).code, 2, bad.join(" "));
   }
-  assert.equal(asked.length, 3);
+  assert.equal(asked.length, 4);
+  const short = await withDaemon((s) => s.end('{"ok":true,"data":[],"missingImports":[{"import":"x1","error":"說明壞了"}]}\n'), () => cli(["read", "c1"]));
+  assert.match(short.err, /少了匯入的 x1：說明壞了/);
 
   // 沒有存檔是空的；有卻讀不了（這裡用同名目錄）要報錯
   rmSync(ARCHIVE_FILE);

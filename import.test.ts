@@ -19,12 +19,17 @@ const chats = [
   { mid: U, name: "小明", type: "USER" }, { mid: G, name: "與神同行", type: "GROUP" },
   { mid: "c" + "4".repeat(32), name: "同名群", type: "GROUP" }, { mid: "c" + "5".repeat(32), name: "同名群", type: "GROUP" },
 ];
+const G2 = chats[2].mid, AMY2 = "u" + "9".repeat(32);
 const members = [{ mid: AMY, name: "Amy" }, { mid: "u" + "6".repeat(32), name: "雙胞胎" }, { mid: "u" + "7".repeat(32), name: "雙胞胎" }];
+const square = "m" + "8".repeat(32), P1 = "p" + "1".repeat(32), P2 = "p" + "2".repeat(32);
+/** 問了 LINE 什麼。 */
+const asked: string[] = [];
+const list = async () => { asked.push("list"); return chats.map((c) => ({ ...c, lastTime: 1, unread: 0 })); };
 const line = {
   me: { mid: ME, displayName: "我自己" },
-  chats: async () => chats.map((c) => ({ ...c, lastTime: 1, unread: 0 })),
+  chats: list, chatList: list,
   squareChats: () => [],
-  members: async () => members,
+  members: async (mid: string) => { asked.push("members"); return mid === G2 ? [{ mid: AMY2, name: "Amy" }] : members; },
   nameOf: async (mid: string) => chats.find((c) => c.mid === mid)?.name ?? mid.slice(0, 10),
 } as any;
 
@@ -142,7 +147,7 @@ try {
     writeFileSync(f, readFileSync(f, "utf8").split("\n").slice(0, 2).join("\n") + "\n");
     const cut = await import("./imports.js?cut" as string) as typeof I;
     assert.match(cut.listImports()[0].error!, /應該有 2 則，只有 1 則/);
-    assert.throws(() => [...cut.withImports([])], /讀不了/);
+    assert.deepEqual([[...cut.withImports([])], cut.missingImports(U).length], [[], 1]);
     assert.equal(cut.importedView(U), undefined);
     await cut.moveImport(a.id, true); // 壞掉的也撤得掉，搜尋就恢復
     assert.deepEqual([...cut.withImports([])], []);
@@ -181,7 +186,7 @@ try {
     assert.deepEqual([p.chat?.mid, p.me, p.suggestedMe, p.questions], [G, undefined, "我自己", { me: true }]);
     assert.deepEqual(p.warnings, [{ type: "same-name", name: "雙胞胎" }]);
     await assert.rejects(importFile(s), /還有問題.*me/);
-    await assert.rejects(importFile(s, { me: "沒這個人" }), /檔案裡沒有這個人/);
+    await assert.rejects(importFile(s, { me: "沒這個人" }), /me 給的名字不在檔案裡/);
     const r = await importFile(s, { me: "我自己", people: { 退出的人: AMY } });
     assert.deepEqual(all(G).map((m) => m.from), [AMY, ME, "imp-雙胞胎", AMY, "imp-constructor", ""]);
     // 改對應：不用重新匯入。存檔沒動
@@ -203,6 +208,111 @@ try {
     await fresh();
   }
 
+  // 收回通知：不同人的、不同結果的通話各算各的；同一人的、不同寫法的算同一則
+  {
+    const g = (...rows: string[]) => importFile(txt("與神同行的聊天記錄", ...rows), { chat: G, me: "" });
+    await g("09:00\t\tAmy已收回訊息", "09:01\tAmy\t未接來電", "09:02\tAmy\t您已取消通話");
+    await g("09:00\t\tBob unsent a message.", "09:01\tAmy\t無人接聽", "09:02\tAmy\t☎ Canceled call");
+    await g("09:00\t\tAmy unsent a message", "09:01\tAmy\t☎ Missed call", "09:03\t\tAmy加入群組", "09:03\tBob\tAmy加入群組");
+    await g("09:00\tAmy\t您已收回訊息");
+    assert.deepEqual(texts(G).sort(), ["Amy已收回訊息", "Bob unsent a message.", "未接來電", "無人接聽", "您已取消通話", "Amy加入群組", "Amy加入群組"].sort());
+    await fresh();
+  }
+
+  // 取消對應之後一直有效；換聊天室時，手動指定的人在新聊天室才留著，其他重新對
+  {
+    const s = txt("與神同行的聊天記錄", "09:00\tAmy\t哈囉", "09:00\t我自己\t嗨", "09:01\t小華\t在", "09:02\t老王\t掰");
+    const r = await importFile(s, { chat: G, me: "我自己", people: { 小華: AMY2, 老王: AMY } });
+    const who = () => Object.fromEntries(all().concat(all(G), all(G2), all(`imported-${r.id}`)).map((m) => [m.fromName, m.from]));
+    assert.deepEqual(who(), { Amy: AMY, 我自己: ME, 小華: AMY2, 老王: AMY });
+    const move = { import: r.id, chat: G2 };
+    const before = disk();
+    const p: any = await I.editImport(line, { ...move, preview: true } as any);
+    assert.deepEqual(disk(), before, "預覽不寫檔");
+    assert.deepEqual(p.confirm, [{ name: "老王", was: AMY }]);
+    await I.editImport(line, move);
+    assert.deepEqual(who(), { Amy: AMY2, 我自己: ME, 小華: AMY2, 老王: "imp-老王" });
+    await I.editImport(line, { import: r.id, people: { Amy: "" } });
+    await I.editImport(line, { import: r.id, me: "小華" });
+    assert.deepEqual(who(), { Amy: "imp-Amy", 我自己: "imp-我自己", 小華: AMY2, 老王: "imp-老王" }, "明確指定的優先於自己");
+    await I.editImport(line, { import: r.id, separate: true });
+    await I.editImport(line, { import: r.id, chat: G });
+    assert.equal(who().Amy, "imp-Amy", "取消過的不會自己接回去");
+    await fresh();
+
+    // 社群：同名的不能當成自己，有指定就照指定
+    for (const from of [P1, P2]) real(square, from, at(8, 0), "舊的", { fromName: "我自己" });
+    const q = await importFile(txt("社群的聊天記錄", "09:00\t我自己\t嗨"), { chat: square, me: "我自己" });
+    assert.ok(q.warnings.some((x) => x.type === "same-name"));
+    assert.equal(all(square).at(-1)!.from, "imp-我自己");
+    await I.editImport(line, { import: q.id, people: { 我自己: P2 } });
+    assert.equal(all(square).at(-1)!.from, P2);
+    await fresh();
+  }
+
+  // 壞掉的一批只影響它自己的聊天室；原因不帶內容、人名、路徑
+  {
+    real(U, U, at(8, 0), "存檔的");
+    const bad = await importFile(one("09:00\t小明\t秘密一", "09:01\t小明\t秘密二"));
+    const good = await importFile(txt("與神同行的聊天記錄", "09:00\tAmy\t好的"), { me: "" });
+    const f = join(dir, "imports", `${bad.id}.jsonl`);
+    const raw = readFileSync(f, "utf8");
+    for (const [name, text] of [["row", raw.replace('"text":"秘密一"', '"text":秘密一')], ["head", raw.replace('"file":', "小明")], ["null", raw.replace(/\n.*秘密一.*\n/, "\nnull\n")]]) {
+      writeFileSync(f, text);
+      const J = await import(`./imports.js?bad${name}` as string) as typeof I;
+      assert.deepEqual([...J.withImports(readArchive())].map((m) => m.text).sort(), ["存檔的", "好的"].sort());
+      assert.deepEqual([...J.withImports(readArchive(), U)].map((m) => m.text), ["存檔的"]);
+      const missing = J.missingImports(U);
+      assert.deepEqual(missing.map((m) => m.import), [bad.id]);
+      assert.equal(J.missingImports(G).length, name === "head" ? 1 : 0, "說明壞了就不知道是哪個聊天室的，都要講");
+      assert.doesNotMatch(JSON.stringify(missing), /秘密|小明|imports|enil-import/);
+      await J.moveImport(bad.id, true);
+      assert.deepEqual(J.missingImports(), []);
+      await J.moveImport(bad.id, false);
+    }
+    writeFileSync(f, raw);
+    void good;
+    await fresh();
+    for (const run of [
+      () => I.previewImport(line, { path: join(dir, "沒有這個檔") }), () => importFile(one("09:00\t小明\t早"), { me: "陌生人" }), () => importFile(one("09:00\t小明\t早"), { chat: "秘密" }),
+    ]) await assert.rejects(run, (e: Error) => !/沒有這個檔|陌生人|秘密|enil-import/.test(e.message));
+  }
+
+  // LINE 給的那一頁中間缺的，存檔或匯入有就補；起點不見了要講，不能當成到底
+  {
+    const ms = [1, 2, 3].map((i) => real(U, U, at(9, i), `第${i}則`));
+    const r = await importFile(one("09:02\t小明\t匯入的", "10:00\t小明\t更晚"));
+    const v = () => I.importedView(U)!.sync(archiveLines());
+    const page = historyPage(v().list(), [ms[0], ms[2]], 5);
+    assert.deepEqual(page.map((m) => [m.text, Boolean((m as any).archived)]), [["第1則", false], ["第2則", true], ["匯入的", true], ["第3則", false], ["更晚", true]]);
+    const gone = v().list().find((m) => m.text === "更晚")!.id;
+    assert.equal(historyPage(v().list(), [], 5, gone).length, 5);
+    const late = real(U, U, at(10, 0, 5), "更晚");
+    assert.ok(!v().list().some((m) => m.id === gone));
+    assert.throws(() => historyPage(v().list(), [], 5, gone), /起點已失效/);
+
+    // 翻頁時 LINE 給過、沒存檔的：只用來比對，搜尋到的仍是匯入的那份
+    const given = { ...late, id: "424242", text: "匯入的", time: at(9, 2, 30) };
+    v().serve([given]);
+    assert.equal(v().list().filter((m) => m.text === "匯入的").length, 1);
+    assert.deepEqual([...I.withImports(readArchive())].filter((m) => m.text === "匯入的").map((m) => m.imported), [r.id]);
+    appendArchive(given);
+    assert.deepEqual([...I.withImports(readArchive())].filter((m) => m.text === "匯入的").map((m) => m.id), [given.id]);
+    await fresh();
+  }
+
+  // 問 LINE 的次數：預覽再匯入，清單和成員都只問一次
+  {
+    asked.length = 0;
+    const path = file(txt("與神同行的聊天記錄", "09:00\tAmy\t獨一無二的一句"));
+    const M = await import("./imports.js?asked" as string) as typeof I;
+    await M.previewImport(line, { path });
+    const r = await M.runImport(line, { path, me: "" });
+    assert.deepEqual(asked, ["list", "members"]);
+    await M.moveImport(r.id, true);
+    await M.deleteImport(r.id);
+  }
+
   // 空格分隔版要先知道有誰；月日順序、時差要問；不像匯出檔的、讀不懂太多的不收
   {
     const s = "2026.05.01 Friday\r\n09:00 小明 早\r\n09:01 我自己 早\r\n09:02 新朋友 嗨\r\n";
@@ -217,6 +327,9 @@ try {
 
     for (let i = 0; i < 4; i++) real(U, U, at(9, i, 7), `第${i}句話`);
     const off = one(...[0, 1, 2, 3].map((i) => `10:0${i}\t小明\t第${i}句話`));
+    // 一則真的對到三則一樣的，不算三次
+    const same = one(...Array.from({ length: 3 }, () => "10:00\t小明\t第0句話"));
+    assert.deepEqual((await I.previewImport(line, { path: file(same) })).warnings, []);
     const p = await I.previewImport(line, { path: file(off) });
     assert.deepEqual([p.warnings, p.duplicates], [[{ type: "hours-off", hours: -1 }], 0]);
     assert.equal((await I.previewImport(line, { path: file(off), shiftHours: -1 })).duplicates, 4);

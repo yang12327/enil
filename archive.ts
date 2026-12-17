@@ -17,6 +17,22 @@ export function addVersion(byId: Map<string, Msg>, m: Msg): void {
   else if (!m.decryptFailed || first.decryptFailed) byId.set(m.id, { ...m, time: first.time });
 }
 
+/** 固定的先後：同一毫秒的也要排得出來，翻頁才不會漏或重複。 */
+export const byPlace = (a: Msg, b: Msg) => a.time - b.time || a.id.length - b.id.length || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+
+/** 某聊天室存過的每一則，舊到新。 */
+export function roomOf(lines: readonly string[], chat: string): Msg[] {
+  const byId = new Map<string, Msg>();
+  for (const l of lines) {
+    if (!l.includes(chat)) continue; // 先粗篩，省掉大部分 JSON.parse
+    try {
+      const m = JSON.parse(l) as Msg;
+      if (m.chat === chat) addVersion(byId, m);
+    } catch { /* 壞掉的一行 */ }
+  }
+  return [...byId.values()].sort(byPlace);
+}
+
 /** 記憶體裡的存檔，與它對應的檔案大小（位元組）。 */
 let cache: { lines: string[]; size: number } | undefined;
 
@@ -90,6 +106,23 @@ export function batchFiles(): { id: string; removed: boolean }[] {
 
 export const readBatch = (id: string, removed: boolean): string[] => linesOf(readFileSync(batchFile(id, removed)));
 
+/** 只讀第一行的說明。 */
+export function readBatchHead(id: string, removed: boolean): string {
+  const fd = openSync(batchFile(id, removed), "r");
+  try {
+    const parts: Buffer[] = [];
+    for (let end = -1; end < 0;) {
+      const part = Buffer.alloc(1 << 16);
+      const n = readSync(fd, part);
+      end = n ? part.subarray(0, n).indexOf(0x0a) : 0;
+      parts.push(part.subarray(0, end < 0 ? n : end));
+    }
+    return Buffer.concat(parts).toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /**
  * 寫一批。先寫暫存檔、強制寫進硬碟、讀回來核對，最後一次換名 —— 中間斷掉等於沒寫過。
  * 分段寫，幾十萬則的時候 daemon 還收得到新訊息。
@@ -136,5 +169,7 @@ export const deleteBatch = (id: string): void => rmSync(batchFile(id, true));
 
 /** 清掉上次寫到一半的暫存檔。只有 daemon 啟動時能叫。 */
 export function cleanBatches(): void {
-  try { for (const n of readdirSync(IMPORTS_DIR)) if (n.endsWith(".jsonl.tmp")) rmSync(join(IMPORTS_DIR, n), { force: true }); } catch { /* 還沒匯入過 */ }
+  let names: string[] = [];
+  try { names = readdirSync(IMPORTS_DIR); } catch { /* 還沒匯入過 */ }
+  for (const n of names) if (n.endsWith(".jsonl.tmp")) try { rmSync(join(IMPORTS_DIR, n), { force: true }); } catch { /* 正被占用，下次再清 */ }
 }
