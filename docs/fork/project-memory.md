@@ -54,7 +54,12 @@
 - Windows 不支援鑰匙檔：查不出誰讀得到。
 - 金鑰備份檔在 `vault-backup.ts`，指令在 `vault-cli.ts`。scrypt 只收這一版會寫出來的參數，以後調高時要連舊的值一起收，
   不然舊備份打不開。`vault.json` 走同一個 `checkWrapped()`。
-- 匯入用新的 id 存鑰匙，不蓋掉保管處原有的；這台已經拿得到同一把就不匯入。備份的 `vault` 只用來辨認，不拿來比對。
+- 匯入用新的 id 存鑰匙，不蓋掉也不刪保管處原有的。不用輸入密碼就拿得到鑰匙時不匯入。備份的 `vault` 只用來辨認，不拿來比對。
+- 用開機密碼保管的那台可以匯入（忘記密碼時要靠它救回），但會換掉舊的開機密碼。畫面先說明，按 Enter 才繼續。
+- 資料和 `vault.json` 只要出現不同的鑰匙編號就不匯入。D4 的 `rotate` 做到一半會同時有兩把，那時要另外處理。
+- 改 `vault.json` 一律用 `withVaultLock()`，在鎖裡重讀再改。借 `node:sqlite` 的檔案鎖，程式中斷會自動放開。
+  daemon 的 socket 不能當寫入鎖：匯出時 daemon 可以開著，而且 Unix 上清掉舊 socket 的那一刻有空檔。
+- 產生的密碼只在輸出是終端機時才有，顯示前先確認。PowerShell 的 `Start-Transcript` 這類錄下畫面的工具偵測不到。
 - 匯入期間占住 daemon 的 socket（`withoutDaemon()`），D4 會改檔案的指令用同一個。
 - `backupState()` 已經分得出沒備份、有備份、過期，D4 的 `status` 直接用。
 - 已決定、還沒做：
