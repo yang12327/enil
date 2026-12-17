@@ -2,7 +2,7 @@
 
 import assert from "node:assert";
 import { inspect } from "node:util";
-import { checkPassphrase, keyId, newKey, unwrapKey, vaultOf, wrapKey, type Purpose } from "./vault-format.js";
+import { checkPassphrase, checkWrapped, suggestPassphrase, keyId, newKey, unwrapKey, vaultOf, wrapKey, type Purpose } from "./vault-format.js";
 
 const key = newKey();
 const vault = vaultOf(key);
@@ -56,14 +56,32 @@ assert.deepEqual(await unwrapKey("correct 馬電池訂書針", wrapped, "bind"),
 for (const secret of [pass, "correct", key.toString("base64url")]) assert(!JSON.stringify(wrapped).includes(secret));
 await assert.rejects(unwrapKey(pass + "x", wrapped, "bind"), /密碼不對/);
 await assert.rejects(unwrapKey(pass, wrapped, "別的"), /密碼不對/);
-await assert.rejects(unwrapKey(pass, { ...wrapped, box: wrapped.box.slice(0, -4) }, "bind"), /密碼不對/);
-await assert.rejects(unwrapKey(pass, { ...wrapped, kdf: { ...wrapped.kdf, N: 65536 } }, "bind"), /密碼不對/);
-await assert.rejects(unwrapKey(pass, { ...wrapped, kdf: { ...wrapped.kdf, N: 2 ** 24 } }, "bind")); // 記憶體有上限
+// 格式與參數在計算之前就擋下，不會說成密碼錯，也不會真的去要那麼多記憶體
+const bad = (kdf: object) => ({ ...wrapped, kdf: { ...wrapped.kdf, ...kdf } });
+for (const [w, why] of [
+  [null, /格式不對/], [{ ...wrapped, kdf: undefined }, /格式不對/], [{ ...wrapped, box: wrapped.box.slice(0, -4) }, /格式不對/],
+  [bad({ name: "md5" }), /格式不對/], [bad({ salt: "短" }), /格式不對/],
+  [bad({ N: 2 ** 16 }), /參數/], [bad({ N: 2 ** 24 }), /參數/], [bad({ N: "131072" }), /格式不對/], [bad({ p: undefined }), /格式不對/], [bad({ salt: [wrapped.kdf.salt] }), /格式不對/], [bad({ r: 1024 }), /參數/], [bad({ p: 1000 }), /參數/],
+] as [any, RegExp][]) assert.throws(() => checkWrapped(w), why);
+await assert.rejects(unwrapKey(pass, bad({ p: 1000 }), "bind"), /參數/);
 for (const short of ["", "一二三四五六七八九十一", "1234567890123456789"]) {
   assert.throws(() => checkPassphrase(short), /太短/);
   await assert.rejects(wrapKey(short, key, "bind"), /太短/);
 }
 checkPassphrase("一二三四五六七八九十一二");
-checkPassphrase("12345678901234567890");
+checkPassphrase("31415926535897932384");
+checkPassphrase("abcdefghijab"); // 只有數字才把 9 接 0 算連號
+for (const [easy, why] of [
+  ["aaaaaaaaaaaaaaa", /同一個字/], ["12345678901234567890", /連號/], ["09876543210987654321", /連號/], ["abcdefghijklmn", /連號/], ["ｎｍｌｋｊｉｈｇｆｅｄｃｂａ", /連號/],
+  ["Password-1234", /很多人/], ["correct horse battery staple", /很多人/],
+] as const) {
+  assert.throws(() => checkPassphrase(easy), why);
+  await assert.rejects(wrapKey(easy, key, "bind"), why);
+}
+assert.throws(() => checkPassphrase(pass, pass + "x"), /不一樣/);
+checkPassphrase(pass, "correct 馬電池訂書針"); // 第二次換了輸入法
+const suggested = suggestPassphrase();
+checkPassphrase(suggested);
+assert.notEqual(suggestPassphrase(), suggested);
 
 console.log("ok");

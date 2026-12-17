@@ -22,6 +22,8 @@ import assert from "node:assert";
 const ring = { store: new Map<string, string>(), broken: "", lossy: false, options: undefined as unknown };
 (globalThis as any).ring = ring;
 let fake = true;
+let sqliteLoads = 0;
+let oldNode = false; // 裝成沒有 node:sqlite 的舊版
 let loads = 0; // 有沒有人去載入 keyring 套件
 const FAKE = "data:text/javascript," + encodeURIComponent(`export class AsyncEntry {
   constructor(service, id, options) { this.id = id; globalThis.ring.options = options; }
@@ -31,6 +33,10 @@ const FAKE = "data:text/javascript," + encodeURIComponent(`export class AsyncEnt
 }`);
 registerHooks({
   resolve(specifier, context, next) {
+    if (specifier === "node:sqlite") {
+      sqliteLoads++;
+      if (oldNode) throw Object.assign(new Error("No such built-in module: node:sqlite"), { code: "ERR_UNKNOWN_BUILTIN_MODULE" });
+    }
     if (specifier !== "@napi-rs/keyring") return next(specifier, context);
     loads++;
     return fake ? { url: FAKE, shortCircuit: true } : next(specifier, context);
@@ -48,7 +54,7 @@ fs.writeFileSync = ((f: any, data: string, ...rest: any[]) => {
 syncBuiltinESMExports();
 
 const { keyId, newKey } = await import("./vault-format.js");
-const { diskRelation, loadKey, readKeyFile, recommend, saveKey, storeFrom, tooOpen, VaultError } = await import("./vault-store.js");
+const { diskRelation, loadKey, readKeyFile, recommend, saveKey, storeFrom, withVaultLock, tooOpen, VaultError } = await import("./vault-store.js");
 type Config = Awaited<ReturnType<typeof saveKey>>;
 
 const posix = process.platform !== "win32";
@@ -72,6 +78,13 @@ const cfg = (store: string, more = {}) => ({ v: 1, id: "t", kid: keyId(key), sto
 try {
   // ---- keyring
   assert.equal(loads, 0); // 只是載入 vault-store 不會載入套件
+  // sqlite 也是上鎖才載入；node 太舊時說要哪一版，而且什麼都還沒做
+  assert.equal(sqliteLoads, 0);
+  oldNode = true;
+  await assert.rejects(withVaultLock(async () => assert.fail("沒拿到鎖就做事了")), /^Error: 這個指令要 Node 22\.13 以上$/);
+  oldNode = false;
+  assert.equal(await withVaultLock(async () => "做了"), "做了");
+  assert.equal(sqliteLoads, 2);
   const saved = await saveKey("keyring", "t", key);
   assert.deepEqual(saved, { v: 1, id: "t", kid: keyId(key), store: "keyring", on: false });
   assert.deepEqual(await loadKey(saved), key);
@@ -82,7 +95,7 @@ try {
   await fails(() => loadKey(saved), "missing", /另一把鑰匙/);
   ring.store.set("t", "亂寫的");
   await fails(() => loadKey(saved), "locked", /不是 enil 的鑰匙/);
-  await fails(() => loadKey({ ...saved, v: 2 } as any), "locked", /版本（2）/);
+  await fails(() => loadKey({ ...saved, v: 2 } as any), "locked", /請更新 enil/);
   // 存進去但讀回來不對：要講已經寫入、是哪一個
   ring.lossy = true;
   await fails(() => saveKey("keyring", "寫壞的", key), "locked", /已經寫入 keyring（id 寫壞的），但還沒驗證成功/);
@@ -100,6 +113,8 @@ try {
   assert.deepEqual(await loadKey(withPass, { passphrase: pass }), key);
   await fails(() => loadKey(withPass, { passphrase: pass + "錯" }), "need-passphrase", /密碼不對/);
   await fails(() => loadKey({ ...withPass, id: "別的" }, { passphrase: pass }), "need-passphrase");
+  // 格式壞掉不是密碼錯：不要讓人一直重打密碼
+  await fails(() => loadKey({ ...withPass, wrapped: { ...withPass.wrapped!, box: "壞的" } }, { passphrase: pass }), "locked", /格式不對/);
   await assert.rejects(saveKey("passphrase", "t", key, { passphrase: "太短" }), /太短/);
 
   // ---- file

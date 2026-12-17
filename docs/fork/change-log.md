@@ -2,6 +2,13 @@
 
 新的放上面。
 
+## 2026-12-18　金鑰備份檔
+
+- 程式 commit：`a61780b`，審查後修正 `edda0bf`（可送回主倉庫）。新增 `vault-backup.ts`、`vault-cli.ts`（`export-key`、`import-key`）與測試，還沒接上 daemon。
+- 密碼多擋常見、同一個字、連號的；用密碼包住的鑰匙，計算前先檢查格式與參數。
+- `export-key`、`import-key` 要 Node 22.13 以上：上鎖時才載入 `node:sqlite`（只借檔案鎖），其他功能不受影響。
+- 驗證：自動測試在三個平台跑；Windows 的終端機實際操作過匯出、匯入、取消、產生密碼，並匯入到真的認證管理員。
+
 ## 2026-12-18　長時間離線後的補抓
 
 - 新增 `catchup.ts` 與測試，`daemon.ts`、`line.ts` 接上（可送回主倉庫）。`state.json` 多一個 `missing`，其他格式沒有改。
