@@ -7,7 +7,7 @@ import type { Anchor, Msg } from "./line.js";
 import { replaceFile } from "./paths.js";
 
 /** 伺服器記的時間比訊息本身的時間晚一點點。交界處多看這麼多，已經有的由 id 擋掉。 */
-export const SLACK_MS = 5_000;
+const SLACK_MS = 5_000;
 /** LINE 對次要裝置大約只留這麼久。 */
 const RETENTION_MS = 14 * 24 * 3600_000;
 /** 一次啟動最多翻幾頁。翻完還沒補齊就停到隔天，daemon 一直開著才不會永遠補不完。 */
@@ -18,8 +18,8 @@ const RING_WINDOW_MS = 24 * 3600_000;
 /** 讀不到要連續這麼多次以後才可能放棄。照退避算，大約一個小時。 */
 export const GIVE_UP_AFTER = 5;
 
-/** 收到過的最後一則。 */
-export interface Last { time: number; id: string }
+/** 收到過的最後一則。start：沒真的收過，只是第一次看到這個聊天室時的起點；它和更早的都不補。 */
+export interface Last { time: number; id: string; start?: boolean }
 
 export interface Gap {
   chat: string;
@@ -27,6 +27,8 @@ export interface Gap {
   after: number;
   /** after 是不是這個聊天室自己的紀錄。不是的話，只是「那時候 daemon 還活著」。 */
   known: boolean;
+  /** 起點那則的編號（見 Last.start）。 */
+  start?: string;
   /** 缺口這一頭的時間。 */
   to: number;
   /** 下一頁從哪裡往前翻。 */
@@ -43,6 +45,18 @@ export interface Gap {
 
 /** 伺服器已經沒有、補不回來的一段。 */
 export interface Missing { chat: string; name: string; from: number; to: number }
+
+/** 一頁（舊到新）裡屬於缺口的，與接上了沒。 */
+export function within(gap: Gap, msgs: Msg[]): { fresh: Msg[]; reached: boolean } {
+  const i = gap.start ? msgs.findIndex((m) => m.id === gap.start) : -1;
+  if (i >= 0) return { fresh: msgs.slice(i + 1), reached: true };
+  // 沒有自己的紀錄就沒有交界要多看，多看會撈到更早的
+  const edge = gap.known ? gap.after - SLACK_MS : gap.after + 1;
+  const fresh = msgs.filter((m) => m.time >= edge);
+  return { fresh, reached: fresh.length < msgs.length };
+}
+
+const isTime = (t: unknown) => typeof t === "number" && t >= 0;
 
 export interface Latest { mid: string; time: number; anchor: Anchor }
 
@@ -74,8 +88,11 @@ export class Backlog {
     try {
       const saved = JSON.parse(readFileSync(file, "utf8"));
       const { gaps, missing, checked, offline } = saved;
-      if (!Array.isArray(gaps) || !gaps.every((g) => typeof g?.chat === "string" && g.after >= 0 && g.to >= 0 && g.cursor?.messageId)
-        || !Array.isArray(missing) || !checked || typeof checked !== "object") throw new Error("格式不對");
+      if (!Array.isArray(gaps) || !gaps.every((g) => typeof g?.chat === "string" && isTime(g.after) && isTime(g.to) && g.cursor?.messageId)
+        || !Array.isArray(missing)
+        || !checked || typeof checked !== "object" || Array.isArray(checked) || !Object.values(checked).every(isTime)
+        || offline !== undefined && !(Array.isArray(offline)
+          && offline.every((o) => Array.isArray(o) && typeof o[0] === "string" && isTime(o[1]?.time) && typeof o[1].id === "string"))) throw new Error("格式不對");
       this.#offline = offline && new Map(offline);
       this.gaps = gaps;
       this.missing = missing;
@@ -132,7 +149,10 @@ export class Backlog {
       if (time <= checked || last?.id === anchor.messageId || seen?.has(anchor.messageId)) continue;
       const own = Math.max(last?.time ?? 0, checked);
       if (own ? time < own : !alive || time <= alive) continue;
-      this.gaps.push({ chat: mid, after: own || alive!, known: own > 0, to: time, cursor: anchor, offline: alive !== undefined });
+      this.gaps.push({
+        chat: mid, after: own || alive!, known: own > 0, start: last?.start && last.time === own ? last.id : undefined,
+        to: time, cursor: anchor, offline: alive !== undefined,
+      });
       this.#checked[mid] = time;
       n++;
     }
@@ -190,10 +210,10 @@ export class Backlog {
         return this.fail(gap, false, io.nameOf);
       }
       if (!page.msgs.length) return this.fail(gap, true, io.nameOf);
-      const fresh = page.msgs.filter((m) => m.time >= gap.after - SLACK_MS);
+      const { fresh, reached } = within(gap, page.msgs);
       if (!io.store(fresh)) return;
       for (const m of fresh) gap.oldest = Math.min(gap.oldest ?? m.time, m.time);
-      if (fresh.length < page.msgs.length) this.#done(gap); // 接上了
+      if (reached) this.#done(gap); // 接上了
       else if (!page.next) {
         // 翻到底了。上次收到的那則就在這頁，或本來就沒有自己的紀錄（多半就是全部了），都不算缺；
         // 沒有紀錄又離線超過保留期的，才可能真的有缺。

@@ -347,6 +347,8 @@ export class Line {
   /** mid → 大頭貼在 CDN 上的路徑（picturePath）。跟名字同一趟 getContacts 拿到的。 */
   #pictures = new Map<string, string>();
   #anchors = new Map<string, any>();
+  /** 上次拿清單時的未讀數與類型，全部的聊天室都有。 */
+  #boxes = new Map<string, { unread: number; type: ChatType }>();
   // 下載要用 raw 的 chunks / contentMetadata，轉成 Msg 之後就沒了，所以留一份。
   #raw = new Map<string, any>();
   me!: { mid: string; displayName: string };
@@ -400,7 +402,10 @@ export class Line {
     const live = boxes.filter((b) =>
       b.lastDeliveredMessageId?.messageId || Number(b.unreadCount ?? 0) > 0
     );
-    for (const b of live) this.#anchors.set(b.id, b.lastDeliveredMessageId);
+    for (const b of live) {
+      this.#anchors.set(b.id, b.lastDeliveredMessageId);
+      this.#boxes.set(b.id, { unread: Number(b.unreadCount ?? 0), type: String(b.midType) as ChatType });
+    }
 
     // 伺服器照 chat id 排，不是照時間。
     live.sort((a, b) =>
@@ -426,10 +431,13 @@ export class Line {
   }
 
   /** 每個聊天室最後一則的位置，新的在前。是 chats() 拿過的全部，不受它的 limit 影響；這裡不發請求。 */
-  latest(): { mid: string; time: number; anchor: Anchor }[] {
+  latest(): { mid: string; time: number; anchor: Anchor; unread: number; type: ChatType }[] {
     return [...this.#anchors].flatMap(([mid, a]) => {
       const time = Number(a?.deliveredTime ?? 0);
-      return a?.messageId && time ? [{ mid, time, anchor: { messageId: String(a.messageId), deliveredTime: time } }] : [];
+      return a?.messageId && time ? [{
+        mid, time, anchor: { messageId: String(a.messageId), deliveredTime: time },
+        ...(this.#boxes.get(mid) ?? { unread: 0, type: "GROUP" as const }),
+      }] : [];
     }).sort((a, b) => b.time - a.time);
   }
 

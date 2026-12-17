@@ -19,7 +19,7 @@ import { type ChildProcess, execFile } from "node:child_process";
 import { basename, join, sep } from "node:path";
 import { callerOf, type Chat, type ChatEvent, Line, type Msg } from "./line.js";
 import { NeedsQrLogin } from "./login.js";
-import { Backlog, type Last, type Missing, SLACK_MS } from "./catchup.js";
+import { Backlog, type Last, type Latest, type Missing, within } from "./catchup.js";
 import { APNS_FILE, CATCHUP_FILE, expandHome, IS_WINDOWS, MEDIA_DIR, PUSH_DEVICES_FILE, REMOTE_TOKEN_FILE, replaceFile, sockPaths, STATE_DIR, STATE_FILE } from "./paths.js";
 import { appendArchive, archiveLines, olderFrom, readArchive, timeIn } from "./archive.js";
 import { archiveFrom, searchArchive } from "./search.js";
@@ -472,9 +472,9 @@ const keep = (m: Msg) => edited.has(m.id) || archive(m);
 /**
  * 收到一則訊息（推送來的，或對帳時補抓的）。
  * caughtUp：對帳補抓的。那時聊天室的未讀已經跟伺服器對齊過了，不能再加一次。存不進去就回 false，
- * 當成沒收到，下次再補。name：聊天室不在清單裡時用的名字。
+ * 當成沒收到，下次再補。
  */
-function onIncoming(m: Msg, caughtUp = false, name?: string): boolean {
+function onIncoming(m: Msg, caughtUp = false): boolean {
   if (seen.has(m.id)) return true; // 推送與對帳可能交出同一則
   if (caughtUp && !keep(m)) return false;
   seen.add(m.id);
@@ -494,7 +494,7 @@ function onIncoming(m: Msg, caughtUp = false, name?: string): boolean {
   } else {
     // 沒在清單裡的聊天室（例如剛被加進新群）—— 下次 resync 會補上完整資訊。
     state.chats.unshift({
-      mid: m.chat, type: "GROUP", name: name ?? m.chat.slice(0, 10),
+      mid: m.chat, type: "GROUP", name: m.chat.slice(0, 10),
       unread: m.from === state.me?.mid ? 0 : 1, lastTime: m.time,
       lastText: text, lastFrom: m.fromName,
     });
@@ -511,7 +511,7 @@ function onIncoming(m: Msg, caughtUp = false, name?: string): boolean {
     if (!watching) {
       // 手機：同一個聊天室剛響過就先不響，連發十則不該來十通電話；隔一陣子的新訊息要再響。
       const ring = Date.now() - (lastRing.get(m.chat) ?? 0) > RING_COOLDOWN_MS;
-      raiseVip({ id: m.id, chat: m.chat, name: chat?.name ?? name ?? m.fromName, from: m.fromName, text, time: m.time }, m.from, ring);
+      raiseVip({ id: m.id, chat: m.chat, name: chat?.name ?? m.fromName, from: m.fromName, text, time: m.time }, m.from, ring);
     }
   }
 
@@ -744,8 +744,8 @@ function seedKnownFromArchive() {
 }
 
 /** 登入後第一次拿到聊天室清單時叫。 */
-function noteOffline() {
-  const n = backlog.noteOffline(line!.latest());
+function noteOffline(latest: Latest[]) {
+  const n = backlog.noteOffline(latest);
   if (n) console.log(`離線期間有 ${n} 個聊天室漏了訊息，開始補抓`);
 }
 
@@ -767,20 +767,13 @@ async function backfill(max: number, session: Line) {
   });
 }
 
-let catchingUp = false;
-async function catchUp() {
-  if (catchingUp || !line) return; // 上一輪還沒跑完（請求很慢時會超過一分鐘）
-  catchingUp = true;
-  try { await reconcile(line); } finally { catchingUp = false; }
-}
-
-async function reconcile(session: Line) {
+async function catchUp(session: Line) {
   const now = Date.now();
-  noteOffline();
   const latest = session.latest(); // 全部的聊天室：電腦睡了幾天醒來，落後的可能排在很後面
+  noteOffline(latest);
   backlog.note(latest.filter((l) => now - l.time > PUSH_GRACE_MS), known, seen);
   // 沒見過的聊天室（存檔裡沒有）：當作起點，不補 —— 不然第一次跑會把每個聊天室都抓一遍。
-  for (const l of latest) if (!known.has(l.mid)) known.set(l.mid, { time: l.time, id: l.anchor.messageId });
+  for (const l of latest) if (!known.has(l.mid)) known.set(l.mid, { time: l.time, id: l.anchor.messageId, start: true });
 
   let missed = 0;
   let used = 0;
@@ -797,12 +790,22 @@ async function reconcile(session: Line) {
       continue;
     }
     if (!msgs.length) { await backlog.fail(gap, true, nameOf); continue; }
-    const edge = gap.after - SLACK_MS;
-    const lost = msgs.filter((m) => m.time >= edge && !seen.has(m.id));
-    const name = state.chats.some((c) => c.mid === gap.chat) ? undefined : await nameOf(gap.chat);
-    if (!lost.every((m) => onIncoming(m, true, name))) return; // 存不進去：缺口留著，下一輪再來
+    const { fresh, reached } = within(gap, msgs);
+    const lost = fresh.filter((m) => !seen.has(m.id));
+    const inList = () => state.chats.some((c) => c.mid === gap.chat);
+    if (lost.length && !inList()) {
+      // 排在前 50 名以後的：照伺服器給的放進清單。onIncoming 的預設值是給剛被加進的新群用的
+      const name = await nameOf(gap.chat);
+      const box = latest.find((l) => l.mid === gap.chat);
+      if (!inList()) {
+        state.chats.push({
+          mid: gap.chat, type: box?.type ?? "GROUP", name, unread: box?.unread ?? 0, lastTime: gap.to, lastText: "", lastFrom: "",
+        });
+      }
+    }
+    if (!lost.every((m) => onIncoming(m, true))) return; // 存不進去：缺口留著，下一輪再來
     if (!gap.offline) missed += lost.length;
-    backlog.rung(gap, msgs.some((m) => m.time < edge)); // 十則不夠接上的，剩下的交給 backfill
+    backlog.rung(gap, reached); // 十則不夠接上的，剩下的交給 backfill
   }
   if (missed) console.warn(`推送漏了 ${missed} 則，已補抓`);
 
@@ -984,6 +987,8 @@ if (REMOTE_TOKEN) {
  * 混在一起的後果實測過：憑證失效後 daemon 整夜每五分鐘產一張沒人掃的 QR。
  */
 let loggingIn = false;
+/** 正在拿聊天室清單或對帳的連線。同一個連線一次只跑一輪；登入那次也算。 */
+let resyncing: Line | undefined;
 
 /**
  * 開機時網路常常比 daemon 晚到：refresh 只試一次的話，就停在 idle 等人手動重啟。
@@ -1051,11 +1056,14 @@ async function startLogin(force: boolean): Promise<void> {
       if (kind === "push-dead") restart(detail);
       else void onKickSignal(detail, session);
     });
+    resyncing = session;
     try {
       mergeChats(await line.chats(50));
-      noteOffline();
+      noteOffline(session.latest());
     } catch (err) {
       console.warn("登入了，但聊天室清單還拿不到（下次 resync 再補）：", (err as Error)?.message ?? err);
+    } finally {
+      if (resyncing === session) resyncing = undefined;
     }
     writeState();
     console.log(`✅ ${line.me.displayName}｜${state.chats.length} 個聊天室`);
@@ -1100,14 +1108,19 @@ setInterval(async () => {
   }
 }, SQUARE_MS);
 setInterval(async () => {
-  if (!line) return;
+  // 上一輪還沒跑完就跳過：清單很慢時，晚回來的舊清單會蓋掉新的未讀
+  if (!line || resyncing === line) return;
+  const session = resyncing = line;
   try {
-    const chats = await line.chats(50);
+    const chats = await session.chats(50);
+    if (line !== session) return; // 等的時候被登出或換了連線
     mergeChats(chats);
     writeState();
-    await catchUp();
+    await catchUp(session);
   } catch (err) {
     console.warn("resync 失敗：", (err as Error)?.message ?? err);
+  } finally {
+    if (resyncing === session) resyncing = undefined;
   }
 }, RESYNC_MS);
 

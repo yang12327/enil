@@ -15,6 +15,10 @@ interface World {
   bad?: string[];
   /** 聊天室清單拿不到。 */
   noList?: boolean;
+  /** 各聊天室的未讀數，沒寫的是 1。 */
+  unread?: Record<string, number>;
+  /** 拿清單要多久。 */
+  listLatency?: number;
   /** 每次讀歷史要多久。 */
   latency?: number;
 }
@@ -54,13 +58,15 @@ export async function login() {
       async getMessageBoxes() {
         const w = world();
         log("list");
+        await new Promise((r) => setTimeout(r, w.listLatency ?? 0));
+        log("listed");
         if (w.noList) throw new Error("清單拿不到");
         const by = new Map<string, M>();
         for (const m of w.messages) if (!((by.get(m.chat)?.time ?? 0) > m.time)) by.set(m.chat, m);
         return {
           hasNext: false,
           messageBoxes: [...by].map(([id, m]) => ({
-            id, midType: "GROUP", unreadCount: 1, lastDeliveredMessageId: { messageId: BigInt(m.id), deliveredTime: m.time + 300 },
+            id, midType: "GROUP", unreadCount: w.unread?.[id] ?? 1, lastDeliveredMessageId: { messageId: BigInt(m.id), deliveredTime: m.time + 300 },
           })),
         };
       },
@@ -261,6 +267,46 @@ async function test() {
       await a.rounds(3);
       assert.deepEqual(a.log().filter((l) => l.startsWith("start") && !l.endsWith(" 1")), []);
       assert.equal(a.ids().length, all.length);
+    });
+  }
+
+  {
+    const others = Array.from({ length: 55 }, (_, i) => msg(i + 1, now - 10 * 60_000 + i));
+    const had = [msg(98, last), msg(99, last)];
+    const gone = [msg(98, now - HOUR), msg(99, now - HOUR)];
+    // 清單慢一點，補進來的聊天室才不會馬上被下一份清單換掉
+    const a = account({ messages: [...had, ...gone, ...others], unread: { [c(98)]: 0, [c(99)]: 10 }, listLatency: 1_500 }, [...had, ...others], [98, 99]);
+    await check("補第 51 名以後的聊天室：未讀數用伺服器給的", a, async () => {
+      a.start();
+      const chat = (n: number) => a.state().chats?.find((x: any) => x.mid === c(n));
+      await a.until("兩個都補進來", () => !!chat(98)?.lastText && !!chat(99)?.lastText);
+      const s = a.state();
+      assert.deepEqual([98, 99].map((n) => s.chats.find((x: any) => x.mid === c(n)).unread), [0, 10]);
+      assert.deepEqual(s.vip.map((v: M) => v.id), [gone[1].id], "手機上讀過的不留提醒");
+    });
+  }
+  {
+    const old = [msg(1, now - 62_000), msg(1, now - 61_000)];
+    const a = account({ messages: old }, []);
+    await check("第一次使用：之前就有的不補，之後漏的才補", a, async () => {
+      a.start();
+      await a.until("登入", () => a.state().login?.status === "ok");
+      await a.rounds(2);
+      const gone = msg(1, now - 60_000, { lost: true });
+      a.put({ messages: [...old, gone] });
+      await a.until("補到漏的", () => a.ids().includes(gone.id));
+      await a.rounds(2);
+      assert.deepEqual(a.ids(), [gone.id]);
+    });
+  }
+  {
+    const all = [msg(1, now - HOUR)];
+    const a = account({ messages: all, listLatency: 900 }, all);
+    await check("拿清單比對帳的間隔還久：不重疊", a, async () => {
+      a.start();
+      await a.until("幾份清單", () => a.log().filter((l) => l === "listed").length >= 4);
+      let open = 0;
+      for (const l of a.log().filter((x) => x.startsWith("list"))) { open += l === "list" ? 1 : -1; assert.ok(open <= 1, "同時拿了兩份清單"); }
     });
   }
 

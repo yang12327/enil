@@ -59,7 +59,7 @@ const ids = (ms: Msg[]) => ms.map((m) => m.id);
 /** 一頁一頁從新的往舊寫，頁裡是舊到新；每一頁的第一則會在下一頁再出現一次，不重寫。 */
 const pagewise = (all: string[]) => {
   const out: string[] = [];
-  for (let end = all.length; end > 0; end = out.length === all.length ? 0 : all.length - out.length) out.push(...all.slice(Math.max(0, end - (out.length ? PAGE - 1 : PAGE)), end));
+  for (let end = all.length, n = PAGE; end > 0; end -= n, n = PAGE - 1) out.push(...all.slice(Math.max(0, end - n), end));
   return out;
 };
 /** 一登入就拿到清單，記下離線期間的缺口。 */
@@ -209,6 +209,23 @@ try {
     assert.deepEqual([b.gaps, b.missing], [[], []]);
   }
 
+  // 第一次看到的聊天室只當起點：起點和更早的不補，之後的要補，同一毫秒的也算。起點在後面的頁也一樣。
+  for (const n of [1, 120]) {
+    const w = world({ c1: [last - 2000, last - 1000, last, ...(n > 1 ? spread(last, DAY_AGO, n) : [last + 1000])] });
+    const b = new Backlog(newFile());
+    b.note(w.latest(), new Map([["c1", { time: last, id: "c1-2", start: true }]]), w.seen);
+    await b.run(10, w.io);
+    assert.deepEqual(w.saved(), pagewise(ids(w.server.get("c1")!.slice(3))));
+    assert.deepEqual([b.gaps, b.missing], [[], []]);
+  }
+
+  // 沒紀錄過的聊天室，從最後還活著的時候算起：前幾秒就有的不補。
+  {
+    const w = world({ c1: [last - 1000, last + 1000, DAY_AGO] });
+    await open(newFile(), w.latest(), new Map([["c2", { time: last, id: "x" }]])).run(10, w.io);
+    assert.deepEqual(w.saved(), ["c1-1", "c1-2"]);
+  }
+
   // 記下缺口之前斷電：新訊息已經存檔了，重開還是要用當時的起點。
   {
     const w = world({ c1: [last, ...spread(last + HOUR, DAY_AGO, 30)] });
@@ -263,11 +280,15 @@ try {
   const error = console.error;
   console.error = (...a: unknown[]) => void errors.push(a.join(" "));
   try {
-    for (const bad of ['{"gaps":[', '{"gaps":{},"missing":[],"checked":{}}', '{"gaps":[{}],"missing":[],"checked":{}}', "null"]) {
+    const offline = (x: string) => `{"gaps":[],"missing":[],"checked":{},"offline":${x}}`;
+    for (const bad of [offline('[["c",null]]'), offline('[["c",{"time":"1","id":"x"}]]'), offline("[null]"), offline("{}"),
+      '{"gaps":[],"missing":[],"checked":[]}', '{"gaps":[],"missing":[],"checked":{"c":null}}', '{"gaps":[', '{"gaps":{},"missing":[],"checked":{}}', '{"gaps":[{}],"missing":[],"checked":{}}', "null"]) {
       const f = newFile();
       writeFileSync(f, bad);
       errors.length = 0;
-      assert.deepEqual(new Backlog(f).gaps, []);
+      const w = world({ c1: [last, DAY_AGO] });
+      const b = open(f, w.latest(), new Map([w.known("c1", 0)]), w.seen);
+      assert.equal(b.found, 1, `其他聊天室要照常：${bad}`);
       assert.equal(errors.length, 1, bad);
     }
     new Backlog(newFile());
