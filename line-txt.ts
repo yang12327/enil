@@ -247,15 +247,16 @@ export function parseLineTxt(input: string | Uint8Array | Uint8Array[], opts: Li
   if (lossy) lines.forEach((l, i) => l.includes("\ufffd") && result.warnings.push({ type: "undecodable", line: i + 1 }));
 
   // 泰文版是日在前、佛曆年份（2569 = 2026）。硬讀會差 543 年，所以整份不讀。
-  // 只看檔案裡第一個日期：後面的可能是內文。
-  const thai = (l: string) => l.length < 60 && /(^|[ ,])\d{1,2}\/\d{1,2}\/25\d{2}($|[ (])/.test(norm(l));
-  const firstDate = lines.find((l, i) => !starts[i] && (thai(l) || dateOf(l, format, "mdy") !== undefined));
-  if (firstDate !== undefined && thai(firstDate)) {
+  // 只看檔案裡第一個日期行：後面的可能是內文。
+  const thai = (l: string) => l.length <= 40 && /^([^\s\d:：]+ )?\d{1,2}\/\d{1,2}\/25\d{2}( ?[^\s\d:：]+)?$/.test(norm(l));
+  const firstDate = lines.findIndex((l) => thai(l) || dateOf(l, format, "mdy") || dateOf(l, format, "dmy"));
+  if (firstDate >= 0 && thai(lines[firstDate])) {
     result.unsupported = "th";
     return result;
   }
 
-  const order = opts.dateOrder ?? guessOrder(lines.filter((l, i) => blank(i - 1) && l.length < 40));
+  // 跟下面的主迴圈一樣：第一個日期行前面不必空行，之後的要。
+  const order = opts.dateOrder ?? guessOrder(lines.filter((_, i) => i === firstDate || blank(i - 1)));
   if (!order) {
     result.needs = { type: "date-order" };
     return result;
@@ -273,7 +274,6 @@ export function parseLineTxt(input: string | Uint8Array | Uint8Array[], opts: Li
     return SYSTEM.test(rest) || UNSENT.test(rest) || CALL.test(rest) ? { name: null, text: rest } : null;
   };
 
-  const lastStart = starts.findLastIndex(Boolean);
   let date = "";
   let cur: { msg: LineTxtMessage; parts: string[] } | null = null;
   let pending: string[] = []; // 還不知道是內文的空行，還是訊息之間的空行
@@ -342,8 +342,6 @@ export function parseLineTxt(input: string | Uint8Array | Uint8Array[], opts: Li
         cur.parts = unquote([parts.text, ...lines.slice(i + 1, end + 1)].join("\n")).split("\n");
         cur.msg.endLine = end + 1;
         i = end;
-      } else if (openQuote(parts.text) && i < lastStart) {
-        result.warnings.push({ type: "open-quote", line: i + 1 });
       }
       continue;
     }
@@ -375,12 +373,15 @@ export function parseLineTxt(input: string | Uint8Array | Uint8Array[], opts: Li
 
   /**
    * 用雙引號包起來的多行訊息到哪一行為止；不是這種就回 i。
-   * 只找到下一則訊息之前：有人只打了半個引號時，不能把後面的訊息都吞進來。
+   * 只找到下一則訊息之前：有人只打了半個引號時，不能把後面的訊息都吞進來，但要標出來。
+   * 行末的引號要是單數才算關閉，成雙的是內文的引號。
    */
   function quotedEnd(i: number, text: string): number {
     let end = i;
     if (!openQuote(text)) return end;
-    for (let j = i + 1; j < lines.length && !starts[j]; j++) if (lines[j].trimEnd().endsWith('"')) end = j;
+    let j = i + 1;
+    for (; j < lines.length && !starts[j]; j++) if (lines[j].trimEnd().match(/"*$/)![0].length % 2 === 1) end = j;
+    if (end === i && j < lines.length) result.warnings.push({ type: "open-quote", line: i + 1 });
     return end;
   }
 }
@@ -407,6 +408,7 @@ function guessOrder(lines: string[]): "mdy" | "dmy" | null {
   if (onlyMdy || onlyDmy) return onlyMdy && onlyDmy ? null : onlyMdy ? "mdy" : "dmy";
   if (read.every((d) => d.mdy === d.dmy)) return "mdy"; // 沒有這種日期，或月日相同，怎麼讀都一樣
   const back = (o: "mdy" | "dmy") => read.filter((d, i) => i > 0 && d[o]! < read[i - 1][o]!).length;
-  if (back("mdy") === back("dmy")) return null;
-  return back("mdy") < back("dmy") ? "mdy" : "dmy";
+  const mdy = back("mdy");
+  const dmy = back("dmy");
+  return mdy === dmy ? null : mdy < dmy ? "mdy" : "dmy";
 }

@@ -77,6 +77,14 @@ for (const [line, want] of [
   }
 }
 
+// 第一個日期行前面沒有空行，一樣要拿來判斷月日順序。
+{
+  const top = ["Chat history with A", "Saved on: 2026"];
+  for (const rest of [["Wed, 07/01/2026"], ["Sun, 01/25/2026", "09:00\tA\thi", "", "Sun, 25/01/2026"]]) {
+    assert.deepEqual(parseLineTxt(file(...top, ...rest, "09:00\tA\thi")).needs, { type: "date-order" }, rest[0]);
+  }
+}
+
 // ---- 時間：12／24 小時 ----
 for (const [t, want] of [
   ["22:41", "22:41"], ["5:06", "05:06"], ["下午10:41", "22:41"], ["上午 09:30", "09:30"], ["午後7:42", "19:42"],
@@ -148,6 +156,12 @@ assert.deepEqual(brief(file(D, '09:00\t甲\t"好"', '09:01\t乙\t"半個引號',
   assert.deepEqual(brief(src), ['2026-05-01 09:00|A|"hi|text', '2026-05-01 09:01|B|fake\nend"|text']);
   assert.deepEqual(parseLineTxt(src).warnings, [{ type: "open-quote", line: 2 }]);
   assert.deepEqual(parseLineTxt(file(D, '09:00\tA\t"hi', 'end"', '09:01\tB\t"好"')).warnings, []);
+}
+// 行末是成雙的引號，那是內文的引號，不算關閉。
+{
+  const r = parseLineTxt(file(D, '09:00\tA\t"hi', 'say ""yes""', "09:01\tB\tfake", "end"));
+  assert.equal(r.messages[0].text, '"hi\nsay ""yes""');
+  assert.deepEqual(r.warnings, [{ type: "open-quote", line: 2 }]);
 }
 // 訊息之間的空行不算內文；內文中間的空行要留。
 assert.deepEqual(brief(file(D, "09:00\t甲\t一", "", "", "二", "", "2026/05/02（六）", "09:00\t甲\t三", "")), [
@@ -226,6 +240,13 @@ assert.deepEqual(brief(file(D, "09:00\t\t甲加入群組", "09:01\t乙離開群�
   assert.equal(r.unsupported, "th");
   assert.equal(r.messages.length, 0);
 }
+// 檔頭與儲存時間裡的佛曆日期不算日期行。
+for (const top of [["Chat history with A", "Saved on: 01/05/2569 10:00"], ["[LINE] Chat history with Team 01/05/2569"]]) {
+  const r = parseLineTxt(file(...top, "", D, "09:00\tA\thi"));
+  assert.equal(r.unsupported, undefined);
+  assert.equal(r.messages.length, 1);
+}
+for (const line of ["ศ. 01/05/2569", "01/05/2569(ศ.)", "01/05/2569"]) assert.equal(parseLineTxt(file(line, "09:00\tA\thi")).unsupported, "th", line);
 // 內文裡的一行佛曆日期，不能害整份不讀 —— 引號裡、沒引號都一樣。
 for (const body of [['"hi', "", "01/05/2569", 'end"'], ["hi", "", "01/05/2569", "end"]]) {
   const r = parseLineTxt(file(D, `09:00\tA\t${body[0]}`, ...body.slice(1), "09:01\tB\tyo"));
