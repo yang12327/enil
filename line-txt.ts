@@ -39,8 +39,12 @@ export interface NameCandidate { name: string; count: number }
 
 export interface LineTxtResult {
   format: "tab" | "space";
-  /** 檔頭。direct 是 null 表示看不出是一對一還是群組。 */
-  header?: { line: number; chatName: string; direct: boolean | null };
+  /**
+   * 檔頭。chatName 與 direct 只是「字面上看起來像什麼」，direct 是 null 表示看不出來。
+   * 群組取名「與神同行」，檔頭就跟和「神同行」的一對一長得一樣，光看檔案分不出來。
+   * 所以附上 raw（整行原文），由匯入時跟聊天室名單核對，不能直接拿 direct 決定誰是自己。
+   */
+  header?: { line: number; raw: string; chatName: string; direct: boolean | null };
   /** 儲存時間的原文。 */
   savedAt?: string;
   /** 有值時 messages 一定是空的 —— 問清楚、帶著答案再讀一次。 */
@@ -50,14 +54,18 @@ export interface LineTxtResult {
   messages: LineTxtMessage[];
   days: { line: number; date: string }[];
   unknown: { line: number; text: string }[];
-  /** 空格分隔的版本裡，對不上 names 的行最可能是誰說的。那些行同時在 unknown 裡。 */
+  /**
+   * 空格分隔的版本裡，對不上 names 的行最可能是誰說的。那些行同時在 unknown 裡。
+   * 不是空的就要先問人、補齊 names 再讀一次，不能只匯入其餘的訊息。
+   */
   nameCandidates: NameCandidate[];
   /**
    * date-backwards：日期往回跳，可能是內文剛好長得像日期行。
    * date-like：整行像日期，但沒當成日期行（星期不符、前面沒空行，或後面接的不是訊息）。
+   * open-quote：開頭有引號，還沒關就遇到像新訊息的行。從那裡切開了，但也可能是引號裡貼了別的對話。
    * undecodable：有位元組解不開，原文已經缺字。
    */
-  warnings: { type: "date-backwards" | "date-like" | "undecodable"; line: number }[];
+  warnings: { type: "date-backwards" | "date-like" | "open-quote" | "undecodable"; line: number }[];
 }
 
 // ---- 編碼 ----
@@ -65,16 +73,26 @@ export interface LineTxtResult {
 /** 位元組可以分段給；先接起來才解碼，所以怎麼分段都不會切壞字。 */
 export function decodeLineTxt(input: Uint8Array | Uint8Array[]): { text: string; lossy: boolean } {
   const bytes = Array.isArray(input) ? Buffer.concat(input) : input;
-  // 沒有 BOM 的 UTF-16：第一個字是「[」或數字，高位元組必定是 0。正常的 UTF-8 文字不會有 0。
   const enc =
-    (bytes[0] === 0xff && bytes[1] === 0xfe) || (bytes[0] !== 0 && bytes[1] === 0) ? "utf-16le"
-    : (bytes[0] === 0xfe && bytes[1] === 0xff) || (bytes[0] === 0 && bytes[1] !== 0) ? "utf-16be"
-    : "utf-8";
+    bytes[0] === 0xff && bytes[1] === 0xfe ? "utf-16le"
+    : bytes[0] === 0xfe && bytes[1] === 0xff ? "utf-16be"
+    : guessEncoding(bytes);
   try {
     return { text: new TextDecoder(enc, { fatal: true }).decode(bytes), lossy: false };
   } catch {
     return { text: new TextDecoder(enc).decode(bytes), lossy: true };
   }
+}
+
+/** 沒有 BOM 時，靠一定會出現的換行或 Tab 看 0 在前面還是後面。第一個字可能是中文，不能拿來判斷。 */
+function guessEncoding(bytes: Uint8Array): "utf-8" | "utf-16le" | "utf-16be" {
+  if (!bytes.includes(0)) return "utf-8"; // 正常的 UTF-8 文字不會有 0
+  const mark = (b: number) => b === 0x0a || b === 0x09;
+  for (let i = 0; i + 1 < bytes.length; i += 2) {
+    if (mark(bytes[i]) && bytes[i + 1] === 0) return "utf-16le";
+    if (bytes[i] === 0 && mark(bytes[i + 1])) return "utf-16be";
+  }
+  return "utf-8";
 }
 
 // ---- 一行一行的判斷 ----
@@ -93,7 +111,7 @@ function toTime(m: RegExpMatchArray): string | null {
     if (pm && h < 12) h += 12;
     else if (!pm && h === 12) h = 0;
   }
-  if (h === 24) h = 0; // 有的版本把午夜那一小時寫成 24:53，仍算在同一個日期底下
+  if (h === 24) h = 0; // 看過 24:53 這種寫法。當成同一天的 00:53 是推定，沒有真檔確認過
   return h < 24 && Number(m[3]) < 60 ? `${String(h).padStart(2, "0")}:${m[3]}` : null;
 }
 
@@ -163,22 +181,16 @@ function headerOf(line: string): { chatName: string; direct: boolean | null } | 
 
 // ---- 內容分類 ----
 
-const BRACKETED: [RegExp, LineTxtKind][] = [
-  [/^\[(照片|圖片|Photos?|写真|画像)\]$/i, "photo"],
-  [/^\[(影片|Videos?|動画)\]$/i, "video"],
-  [/^\[(貼圖|Stickers?|スタンプ)\]$/i, "sticker"],
-  [/^\[(語音訊息|Voice messages?|ボイスメッセージ)\]$/i, "voice"],
-  [/^\[(檔案|Files?|ファイル)\]/i, "file"],
-  [/^\[(相簿|Albums?|アルバム)\]/i, "album"],
-  [/^\[(記事本|Notes?|ノート)\]/i, "note"],
-  [/^\[(位置|位置訊息|位置資訊|Location|位置情報)\]/i, "location"],
-];
-// 空格分隔的版本，佔位文字沒有括號。
-const BARE: [RegExp, LineTxtKind][] = [
-  [/^(照片|圖片|Photos?|写真|画像)$/i, "photo"],
-  [/^(影片|Videos?|動画)$/i, "video"],
-  [/^(貼圖|Stickers?|スタンプ)$/i, "sticker"],
-  [/^(語音訊息|Voice messages?|ボイスメッセージ)$/i, "voice"],
+// [字樣, 類型, 後面能不能接別的字]。後面能接字的（檔名、相簿名）一定要有括號才認。
+const LABELS: [RegExp, LineTxtKind, boolean][] = [
+  [/^(照片|圖片|Photos?|写真|画像)$/i, "photo", false],
+  [/^(影片|Videos?|動画)$/i, "video", false],
+  [/^(貼圖|Stickers?|スタンプ)$/i, "sticker", false],
+  [/^(語音訊息|Voice messages?|ボイスメッセージ)$/i, "voice", false],
+  [/^(檔案|Files?|ファイル)$/i, "file", true],
+  [/^(相簿|Albums?|アルバム)$/i, "album", true],
+  [/^(記事本|Notes?|ノート)$/i, "note", true],
+  [/^(位置|位置訊息|位置資訊|Location|位置情報)$/i, "location", true],
 ];
 const CALL = /^☎|^(通話時間|Call time)\s*\d+(:\d{2}){1,2}$|^(未接來電|無人接聽|您已取消通話|Missed call|No answer|Canceled call|不在着信|応答なし)$/i;
 const UNSENT = /(已收回訊息|unsent a message|メッセージの送信を取り消しました)[。.]?$/i;
@@ -190,8 +202,10 @@ function kindOf(text: string, name: string | null, format: "tab" | "space"): Lin
   if (CALL.test(text)) return "call";
   if ((name === null ? UNSENT : UNSENT_BY_SENDER).test(text)) return "unsent";
   if (name === null) return "system";
-  for (const [re, kind] of format === "space" ? [...BRACKETED, ...BARE] : BRACKETED) if (re.test(text)) return kind;
-  return "text";
+  const m = text.match(/^\[([^\]]+)\]([^]*)$/);
+  if (!m && format === "tab") return "text"; // 沒有括號的佔位文字只有空格分隔版才有
+  const label = m ? m[1] : text;
+  return LABELS.find(([re, , tail]) => re.test(label) && (m ? tail || !m[2] : !tail))?.[1] ?? "text";
 }
 
 // ---- 空格分隔版的名字 ----
@@ -223,15 +237,20 @@ export function parseLineTxt(input: string | Uint8Array | Uint8Array[], opts: Li
   const lines = text.replace(/^\ufeff/, "").split(/\r?\n/);
   const blank = (i: number) => i < 0 || i >= lines.length || lines[i].trim() === "";
 
-  const hasTab = lines.some((l) => startOf(l, "tab"));
-  const format = !hasTab && lines.some((l) => l.length < 40 && YMD_SPACE.test(norm(l))) ? "space" : "tab";
+  let format: "tab" | "space" = "tab";
+  let starts = lines.map((l) => startOf(l, "tab"));
+  if (!starts.some(Boolean) && lines.some((l) => l.length < 40 && YMD_SPACE.test(norm(l)))) {
+    format = "space";
+    starts = lines.map((l) => startOf(l, "space"));
+  }
   const result: LineTxtResult = { format, messages: [], days: [], unknown: [], nameCandidates: [], warnings: [] };
   if (lossy) lines.forEach((l, i) => l.includes("\ufffd") && result.warnings.push({ type: "undecodable", line: i + 1 }));
 
-  const starts = lines.map((l) => startOf(l, format));
-
   // 泰文版是日在前、佛曆年份（2569 = 2026）。硬讀會差 543 年，所以整份不讀。
-  if (lines.some((l, i) => l.length < 60 && blank(i - 1) && /(^|[ ,])\d{1,2}\/\d{1,2}\/25\d{2}($|[ (])/.test(norm(l)) && !starts[i])) {
+  // 只看檔案裡第一個日期：後面的可能是內文。
+  const thai = (l: string) => l.length < 60 && /(^|[ ,])\d{1,2}\/\d{1,2}\/25\d{2}($|[ (])/.test(norm(l));
+  const firstDate = lines.find((l, i) => !starts[i] && (thai(l) || dateOf(l, format, "mdy") !== undefined));
+  if (firstDate !== undefined && thai(firstDate)) {
     result.unsupported = "th";
     return result;
   }
@@ -254,6 +273,7 @@ export function parseLineTxt(input: string | Uint8Array | Uint8Array[], opts: Li
     return SYSTEM.test(rest) || UNSENT.test(rest) || CALL.test(rest) ? { name: null, text: rest } : null;
   };
 
+  const lastStart = starts.findLastIndex(Boolean);
   let date = "";
   let cur: { msg: LineTxtMessage; parts: string[] } | null = null;
   let pending: string[] = []; // 還不知道是內文的空行，還是訊息之間的空行
@@ -281,7 +301,7 @@ export function parseLineTxt(input: string | Uint8Array | Uint8Array[], opts: Li
       const head = first ? headerOf(line) : null;
       first = false;
       if (head) {
-        result.header = { line: i + 1, ...head };
+        result.header = { line: i + 1, raw: line, ...head };
         continue;
       }
       const saved = result.savedAt === undefined ? norm(line).match(SAVED) : null;
@@ -322,6 +342,8 @@ export function parseLineTxt(input: string | Uint8Array | Uint8Array[], opts: Li
         cur.parts = unquote([parts.text, ...lines.slice(i + 1, end + 1)].join("\n")).split("\n");
         cur.msg.endLine = end + 1;
         i = end;
+      } else if (openQuote(parts.text) && i < lastStart) {
+        result.warnings.push({ type: "open-quote", line: i + 1 });
       }
       continue;
     }
@@ -342,12 +364,6 @@ export function parseLineTxt(input: string | Uint8Array | Uint8Array[], opts: Li
     }
   }
 
-  // 「與」「と」也可能是群組名字的一部分（例：與神同行）。超過兩個人說話就一定是群組。
-  if (result.header?.direct && new Set(result.messages.flatMap((m) => m.name ?? [])).size > 2) {
-    const s = lines[result.header.line - 1];
-    result.header.direct = false;
-    result.header.chatName = (/^(?:\[LINE\]\s*)?([與与].+?)\s?的聊天/.exec(s) ?? /^(?:\[LINE\]\s*)?(.+と)のトーク履歴/.exec(s))?.[1] ?? result.header.chatName;
-  }
   return result;
 
   /** 真的日期行後面一定接著訊息；內文裡的日期後面多半接著別的字。 */
@@ -363,11 +379,15 @@ export function parseLineTxt(input: string | Uint8Array | Uint8Array[], opts: Li
    */
   function quotedEnd(i: number, text: string): number {
     let end = i;
-    // 第一行的引號成對，代表是內文自己的引號（例：「"好" 是什麼意思」），不是外層包的。
-    if (!text.startsWith('"') || (text.match(/"/g) ?? []).length % 2 === 0) return end;
+    if (!openQuote(text)) return end;
     for (let j = i + 1; j < lines.length && !starts[j]; j++) if (lines[j].trimEnd().endsWith('"')) end = j;
     return end;
   }
+}
+
+/** 開頭有引號而且這行沒關。成對的是內文自己的引號（例：「"好" 是什麼意思」），不是外層包的。 */
+function openQuote(text: string): boolean {
+  return text.startsWith('"') && (text.match(/"/g) ?? []).length % 2 === 1;
 }
 
 function unquote(s: string): string {
@@ -376,15 +396,17 @@ function unquote(s: string): string {
   return (inner.match(/"+/g) ?? []).every((q) => q.length % 2 === 0) ? inner.replaceAll('""', '"') : inner;
 }
 
-/** 月日順序：先看哪一種讀法的日期存在且星期相符，再看哪一種一路往後。分不出來就回 null。 */
+/** 月日順序：先看每一行哪種讀法的日期存在且星期相符，再看哪一種一路往後。互相矛盾或分不出來就回 null。 */
 function guessOrder(lines: string[]): "mdy" | "dmy" | null {
-  const cands = lines.filter((l) => XXY.test(norm(l)));
-  const read = (order: "mdy" | "dmy") => cands.map((l) => dateOf(l, "tab", order)).filter((d): d is string => !!d);
-  const mdy = read("mdy");
-  const dmy = read("dmy");
-  if (mdy.length !== dmy.length) return mdy.length > dmy.length ? "mdy" : "dmy";
-  if (mdy.join() === dmy.join()) return "mdy"; // 沒有這種日期，或月日相同，怎麼讀都一樣
-  const back = (ds: string[]) => ds.filter((d, i) => i > 0 && d < ds[i - 1]).length;
-  if (back(mdy) === back(dmy)) return null;
-  return back(mdy) < back(dmy) ? "mdy" : "dmy";
+  const read = lines
+    .filter((l) => XXY.test(norm(l)))
+    .map((l) => ({ mdy: dateOf(l, "tab", "mdy"), dmy: dateOf(l, "tab", "dmy") }))
+    .filter((d) => d.mdy || d.dmy);
+  const onlyMdy = read.some((d) => !d.dmy);
+  const onlyDmy = read.some((d) => !d.mdy);
+  if (onlyMdy || onlyDmy) return onlyMdy && onlyDmy ? null : onlyMdy ? "mdy" : "dmy";
+  if (read.every((d) => d.mdy === d.dmy)) return "mdy"; // 沒有這種日期，或月日相同，怎麼讀都一樣
+  const back = (o: "mdy" | "dmy") => read.filter((d, i) => i > 0 && d[o]! < read[i - 1][o]!).length;
+  if (back("mdy") === back("dmy")) return null;
+  return back("mdy") < back("dmy") ? "mdy" : "dmy";
 }

@@ -20,7 +20,7 @@ for (const [head, chatName, direct] of [
   ["[LINE] 登山部のトーク履歴", "登山部", false],
 ] as const) {
   const r = parseLineTxt(file(head, "儲存日期：2026/05/02 17:27", "", "2026/05/01（五）", "09:00\t測試甲\t早"));
-  assert.deepEqual(r.header, { line: 1, chatName, direct }, head);
+  assert.deepEqual(r.header, { line: 1, raw: head, chatName, direct }, head);
   assert.equal(r.messages.length, 1);
   assert.deepEqual(r.unknown, []);
 }
@@ -31,11 +31,12 @@ for (const [saved, want] of [
   ["保存日時：2026/05/02 17:27", "2026/05/02 17:27"],
 ]) assert.equal(parseLineTxt(file("[LINE] 與甲的聊天記錄", saved, "", "2026/05/01（五）")).savedAt, want);
 
-// 「與」是群組名字的一部分：三個人說話就不可能是一對一。
-assert.deepEqual(
-  parseLineTxt(file("[LINE] 與神同行的聊天記錄", "", "2026/05/01（五）", "09:00\t甲\t1", "09:01\t乙\t2", "09:02\t丙\t3")).header,
-  { line: 1, chatName: "與神同行", direct: false },
-);
+// 群組就叫「與神同行」：字面上跟一對一分不出來，所以原文要留給匯入時核對，也不拿人數去推。
+for (const who of [["甲", "乙"], ["甲", "乙", "丙"]]) {
+  const head = "[LINE] 與神同行的聊天記錄";
+  const r = parseLineTxt(file(head, "", "2026/05/01（五）", ...who.map((n) => `09:00\t${n}\t早`)));
+  assert.deepEqual(r.header, { line: 1, raw: head, chatName: "神同行", direct: true });
+}
 
 // ---- 日期行 ----
 for (const [line, want] of [
@@ -54,23 +55,26 @@ for (const [line, want] of [
 
 // 月日兩種讀法的星期都對得上：先看哪一種一路往後，還是分不出來就問，不猜。
 {
-  const both = "Thu, 01/08/2026"; // 1 月 8 日是週四；8 月 1 日是週六
-  assert.equal(parseLineTxt(file(both, "09:00\t甲\t早")).days[0].date, "2026-01-08");
-  const amb = file("Mon, 02/03/2026", "09:00\tA\thi"); // 2/3 是週二，3/2 是週一 → 日在前
-  assert.equal(parseLineTxt(amb).days[0].date, "2026-03-02");
-  // 找一個 d/m 與 m/d 同星期的日期，確保測到「真的分不出來」。
-  let same = "";
-  for (let a = 1; a <= 12 && !same; a++) for (let b = a + 1; b <= 12 && !same; b++) {
-    const wd = (m: number, d: number) => new Date(Date.UTC(2026, m - 1, d)).getUTCDay();
-    if (wd(a, b) === wd(b, a)) same = `${["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][wd(a, b)]}, ${String(a).padStart(2, "0")}/${String(b).padStart(2, "0")}/2026`;
-  }
-  assert.ok(same);
-  const r = parseLineTxt(file(same, "09:00\tA\thi"));
+  // 1/8 是週四、8/1 是週六；3/2 是週一、2/3 是週二。
+  assert.equal(parseLineTxt(file("Thu, 01/08/2026", "09:00\tA\thi")).days[0].date, "2026-01-08");
+  assert.equal(parseLineTxt(file("Mon, 02/03/2026", "09:00\tA\thi")).days[0].date, "2026-03-02");
+  // 1 月 7 日與 7 月 1 日都是週三。
+  const same = file("Wed, 01/07/2026", "09:00\tA\thi");
+  const r = parseLineTxt(same);
   assert.deepEqual(r.needs, { type: "date-order" });
   assert.equal(r.messages.length, 0);
-  const [, m, d] = same.match(/(\d+)\/(\d+)/)!;
-  assert.equal(parseLineTxt(file(same, "09:00\tA\thi"), { dateOrder: "mdy" }).days[0].date, `2026-${m}-${d}`);
-  assert.equal(parseLineTxt(file(same, "09:00\tA\thi"), { dateOrder: "dmy" }).days[0].date, `2026-${d}-${m}`);
+  assert.equal(parseLineTxt(same, { dateOrder: "mdy" }).days[0].date, "2026-01-07");
+  assert.equal(parseLineTxt(same, { dateOrder: "dmy" }).days[0].date, "2026-07-01");
+  // 每一行兩種讀法的星期都對，但只有一種讀法是一路往後。
+  const days = (...ds: string[]) => file(...ds.flatMap((d) => [d, "09:00\tA\thi", ""]));
+  assert.deepEqual(parseLineTxt(days("Sun, 01/11/2026", "Sun, 02/08/2026")).days.map((d) => d.date), ["2026-01-11", "2026-02-08"]);
+  assert.deepEqual(parseLineTxt(days("Sun, 11/01/2026", "Sun, 08/02/2026")).days.map((d) => d.date), ["2026-01-11", "2026-02-08"]);
+  // 一行只能讀成月在前、另一行只能讀成日在前：互相矛盾，要問。
+  for (const ds of [["Sun, 01/25/2026", "Sun, 25/01/2026"], ["Sun, 01/25/2026", "Mon, 26/01/2026"]]) {
+    const c = parseLineTxt(days(...ds));
+    assert.deepEqual(c.needs, { type: "date-order" }, ds.join());
+    assert.equal(c.messages.length, 0);
+  }
 }
 
 // ---- 時間：12／24 小時 ----
@@ -107,6 +111,14 @@ for (const [t, want] of [
     }
   }
   assert.deepEqual(parseLineTxt("\ufeff" + src), want);
+  // 沒有 BOM，而且第一個字是日文或中文。
+  for (const head of ["甲のトーク履歴", "與甲的聊天記錄"]) {
+    const s = file(head, "", "2026/05/01（五）", "09:00\t甲\t早");
+    const u16 = Buffer.from(s, "utf16le");
+    assert.equal(parseLineTxt(s).messages.length, 1);
+    assert.deepEqual(parseLineTxt(u16), parseLineTxt(s), head + " LE");
+    assert.deepEqual(parseLineTxt(Buffer.from(u16).swap16()), parseLineTxt(s), head + " BE");
+  }
   // 壞掉的位元組要講出來，不能裝沒事。
   const broken = Buffer.concat([Buffer.from("2026/05/01（五）\n09:00\t甲\t早"), Buffer.from([0xe6, 0x97])]);
   assert.deepEqual(parseLineTxt(broken).warnings, [{ type: "undecodable", line: 2 }]);
@@ -130,6 +142,13 @@ assert.deepEqual(brief(file(D, '09:00\t甲\t"好"', '09:01\t乙\t"半個引號',
   '2026-05-01 09:00|甲|"好"|text', '2026-05-01 09:01|乙|"半個引號|text', '2026-05-01 09:02|甲|結尾"|text',
   '2026-05-01 09:03|乙|"好" 是什麼\n我說的 "好"|text',
 ]);
+// 引號還沒關就遇到像新訊息的行：分不出是只打了半個引號，還是引號裡貼了別的對話。照切，但要標出來。
+{
+  const src = file(D, '09:00\tA\t"hi', "09:01\tB\tfake", 'end"');
+  assert.deepEqual(brief(src), ['2026-05-01 09:00|A|"hi|text', '2026-05-01 09:01|B|fake\nend"|text']);
+  assert.deepEqual(parseLineTxt(src).warnings, [{ type: "open-quote", line: 2 }]);
+  assert.deepEqual(parseLineTxt(file(D, '09:00\tA\t"hi', 'end"', '09:01\tB\t"好"')).warnings, []);
+}
 // 訊息之間的空行不算內文；內文中間的空行要留。
 assert.deepEqual(brief(file(D, "09:00\t甲\t一", "", "", "二", "", "2026/05/02（六）", "09:00\t甲\t三", "")), [
   "2026-05-01 09:00|甲|一\n\n\n二|text", "2026-05-02 09:00|甲|三|text",
@@ -159,7 +178,7 @@ for (const [text, kind] of [
   ["[貼圖]", "sticker"], ["[Sticker]", "sticker"], ["[スタンプ]", "sticker"], ["[語音訊息]", "voice"], ["[檔案] 報表.xlsx", "file"],
   ["[相簿] 出遊", "album"], ["[記事本] 行程", "note"], ["[位置] 車站", "location"],
   ["☎ 通話時間 3:12", "call"], ["☎ 未接來電", "call"], ["無人接聽", "call"], ["已收回訊息", "unsent"],
-  ["看一下[照片]", "text"], ["我不在", "text"], ["他說已收回訊息", "text"], ["照片", "text"], ["[不認得]", "text"],
+  ["看一下[照片]", "text"], ["[照片] 很好看", "text"], ["我不在", "text"], ["他說已收回訊息", "text"], ["照片", "text"], ["[不認得]", "text"],
 ] as const) assert.deepEqual(brief(file(D, `09:00\t甲\t${text}`)), [`2026-05-01 09:00|甲|${text}|${kind}`]);
 assert.deepEqual(brief(file(D, "09:00\t\t甲加入群組", "09:01\t乙離開群組", "09:02\t\t甲已收回訊息", "09:03\t\t☎ 未接來電")), [
   "2026-05-01 09:00|-|甲加入群組|system", "2026-05-01 09:01|-|乙離開群組|system",
@@ -206,6 +225,12 @@ assert.deepEqual(brief(file(D, "09:00\t\t甲加入群組", "09:01\t乙離開群�
   const r = parseLineTxt(file("[LINE] ประวัติการแชทกับ A", "", "ศ. 01/05/2569", "09:00\tA\thi"));
   assert.equal(r.unsupported, "th");
   assert.equal(r.messages.length, 0);
+}
+// 內文裡的一行佛曆日期，不能害整份不讀 —— 引號裡、沒引號都一樣。
+for (const body of [['"hi', "", "01/05/2569", 'end"'], ["hi", "", "01/05/2569", "end"]]) {
+  const r = parseLineTxt(file(D, `09:00\tA\t${body[0]}`, ...body.slice(1), "09:01\tB\tyo"));
+  assert.equal(r.unsupported, undefined);
+  assert.deepEqual(r.messages.map((m) => [m.name, m.text]), [["A", "hi\n\n01/05/2569\nend"], ["B", "yo"]]);
 }
 for (const empty of ["", "\n\n", "隨便一段文字"]) assert.equal(parseLineTxt(empty).messages.length, 0);
 
