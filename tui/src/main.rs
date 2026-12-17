@@ -2677,7 +2677,7 @@ fn draw_overlays(f: &mut Frame, app: &mut App) {
         let searching = ms.shown != ms.query;
         let mut count = if searching { "搜尋中…".to_string() } else { format!("{} 筆", ms.found.total) };
         if !searching && ms.found.unreadable > 0 {
-            count += &format!(" · 另有 {} 行解不開，沒搜到", ms.found.unreadable);
+            count += &format!(" · {} 行解不開沒搜到", ms.found.unreadable);
         }
         let area = centered(f.area(), 100, 26);
         f.render_widget(Clear, area);
@@ -2718,6 +2718,10 @@ fn draw_overlays(f: &mut Frame, app: &mut App) {
                 _ if searching => "  搜尋中…".to_string(),
                 Some(e) => format!("  搜尋不了：{e}"),
                 None if ms.query.trim().is_empty() => "  打字開始搜尋（空白分開的詞都要出現）".to_string(),
+                // 解不開的那幾行可能有，不能說成完全沒有
+                None if ms.found.unreadable > 0 => {
+                    format!("  沒有符合的訊息，但存檔有 {} 行加密過解不開，沒搜到", ms.found.unreadable)
+                }
                 None => "  沒有符合的訊息".to_string(),
             };
             if lines.is_empty() {

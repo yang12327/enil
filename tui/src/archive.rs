@@ -47,11 +47,13 @@ pub fn search(query: &str, limit: usize) -> Found {
 fn reply(v: &Value) -> Found {
     let count = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0) as usize;
     let rows = v.get("messages").and_then(Value::as_array);
-    let hits: Vec<Hit> = rows.into_iter().flatten().filter_map(hit).collect();
-    let unreadable = count("unreadable");
-    // 一筆都沒有時，不能說成沒有符合的；有找到就照常列出，行數另外顯示
-    let error = (unreadable > 0 && hits.is_empty()).then(|| format!("存檔有 {unreadable} 行加密過但解不開，其他的沒有符合"));
-    Found { hits, total: count("total"), searched: count("searched"), unreadable, error }
+    Found {
+        hits: rows.into_iter().flatten().filter_map(hit).collect(),
+        total: count("total"),
+        searched: count("searched"),
+        unreadable: count("unreadable"),
+        error: None,
+    }
 }
 
 fn search_file(path: &Path, query: &str) -> Result<Found, String> {
@@ -181,12 +183,10 @@ mod tests {
     fn unreadable_lines() {
         let hit = serde_json::json!({ "id": "1", "chat": "c", "fromName": "a", "text": "x", "time": 1 });
         let some = reply(&serde_json::json!({ "total": 1, "searched": 5, "unreadable": 2, "messages": [hit] }));
-        assert_eq!((some.hits.len(), some.unreadable, some.error), (1, 2, None));
-        let none = reply(&serde_json::json!({ "total": 0, "searched": 5, "unreadable": 2, "messages": [] }));
-        assert!(none.error.is_some_and(|e| e.contains("2 行")));
+        assert_eq!((some.hits.len(), some.unreadable), (1, 2));
         // 舊 daemon 沒有這個欄位
         let old = reply(&serde_json::json!({ "total": 0, "searched": 5, "messages": [] }));
-        assert_eq!((old.unreadable, old.error), (0, None));
+        assert_eq!(old.unreadable, 0);
     }
 
     #[test]
