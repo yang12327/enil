@@ -2,6 +2,18 @@
 
 新的放上面。
 
+## 2026-12-18　長時間離線後的補抓
+
+- 新增 `catchup.ts` 與測試，`daemon.ts`、`line.ts` 接上（可送回主倉庫）。`state.json` 多一個 `missing`，其他格式沒有改。
+- 原本只看最近 24 小時有動靜的聊天室，每個只補 10 則；現在停幾天都補到上次收到的那則為止。
+- 驗證：Windows 11、Node 24，用假的 LINE 連線，新舊 daemon 各跑一次比對。沒有登入 LINE。
+
+## 2026-12-18　自動檢查
+
+- 新增 `.github/workflows/test.yml`（fork 專用，不送回主倉庫）：每次推送在 Windows、macOS、Ubuntu 跑全部 `*.test.ts`，
+  另在 macOS、Ubuntu 跑 TUI 的 `cargo test`。不登入 LINE，不需要 secret。
+- `paths.test.ts` 占住檔案的等待改用 .NET 的 `Thread.Sleep`：`Start-Sleep` 第一次載入太慢，Windows 會偶爾不過。
+
 ## 2026-12-18　search、archive 指令，TUI 搜尋改問 daemon
 
 - 程式 commit：`218888d`（daemon 與 CLI）、`f023d6e`、`874dfb2`（TUI），審查後修正

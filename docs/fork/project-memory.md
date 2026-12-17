@@ -19,6 +19,19 @@
 - 已知限制：推送失效時 daemon 會結束自己，Windows 沒有東西幫忙重開（README 有迴圈寫法）；
   pipe 名稱整台電腦共用，兩個 Windows 使用者都用預設目錄會撞名。
 
+## 自動檢查（2026-12-18）
+
+- `.github/` 跟 `docs/fork/` 一樣只屬於 fork。新增的 `*.test.ts` 會自動被跑到，不用改設定。
+- 只放不碰 LINE 的測試。TUI 用 unix socket，Windows 不能編，所以只跑 macOS、Ubuntu。
+- macOS 用 Intel 機器（`macos-26-intel`）：ARM 的排不到，兩次都被 GitHub 取消。所以 ARM 的 Mac 沒有檢查到。
+
+## 離線補抓（2026-12-18）
+
+- 上限取保守值：每分鐘 10 次請求（原本就是）、一次啟動 300 次。連續翻頁會不會被 LINE 限速沒有實測過。
+- 補回來的舊訊息只進存檔，不提醒。`archive --follow` 會收到，順序是補到的先後，不是時間先後。
+- 缺口只寫在 log 與 `state` 的 `missing`，TUI 還沒有顯示。
+- 進度檔 `catchup.json` 有聊天室識別碼與名稱，做加密（D4）時要一起算進去。
+
 ## 讀官方 LINE txt（2026-12-18）
 
 - 真的匯出檔只留在本機，不進 git，也不寫進測試、PR 或 log。測試一律用編的。
