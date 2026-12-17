@@ -262,6 +262,7 @@ async function test() {
       assert.equal(off.code, 1);
       assert.match(off.text, /archive\.jsonl：有 3 行解不開（第 3、4、7 行）/);
       assert.match(off.text, /移到別的資料夾/);
+      assert.match(off.text, /放進另一個[\s\S]*import-key/, "要先放進要救的資料，import-key 才核對得了");
       assert.doesNotMatch(off.text, /舊版也讀得到/);
       assert.deepEqual(snapshot(b), on);
       // 照說明把那幾行移走就關得掉
@@ -462,6 +463,41 @@ async function test() {
       writeFileSync(b.at("vault.json"), JSON.stringify({ ...cfg(b), plainBoot: "上一次開機" }));
       await ok(b, "finish");
       assert.deepEqual(left(), []);
+    });
+
+    await check("關閉做到一半硬碟滿：照實說哪些解回了，請人重跑", async () => {
+      const b = await opened();
+      const r = await cli(b, ["disable"], [[/輸入 disable 繼續/, "disable"]], { ENIL_TEST_FAIL: "writeFileSync catchup.json.tmp" });
+      assert.equal(r.code, 1, r.text);
+      assert.equal(cfg(b).on, true);
+      assert.equal(sealedRows(b, "archive.jsonl"), 0, "archive 先轉，已經解回了");
+      assert.match(r.text, /已解回[^\n]*archive\.jsonl/);
+      assert.match(r.text, /沒完成[^\n]*catchup\.json/);
+      assert.match(r.text, /再執行一次 disable/);
+      assert.doesNotMatch(r.text, /什麼都沒有改|移到別的資料夾/);
+      await ok(b, "off");
+      assert.equal(cfg(b).on, false);
+    });
+
+    await check("匯入批次的第一行解不開：備份留著；只改對應的照刪", async () => {
+      const b = await opened();
+      const [head, ...rest] = readFileSync(b.at(join("imports", "a.jsonl")), "utf8").split("\n");
+      writeFileSync(b.at(join("imports", "a.jsonl")), [other.seal("import", HEAD), ...rest].join("\n"));
+      writeFileSync(b.at("vault.json"), JSON.stringify({ ...cfg(b), plainBoot: "上一次開機" }));
+      await ok(b, "finish");
+      assert(existsSync(b.at(join("imports", "a.jsonl.plain-backup"))), "第一行壞了，整批讀不了，明文是唯一能救的");
+      assert(!existsSync(b.at(join("imports", "removed", "b.jsonl.plain-backup"))));
+      void head;
+    });
+
+    await check("真的刪掉一批時備份刪不掉：正式檔留著，重試就刪乾淨", async () => {
+      const b = await opened();
+      const r = await run(b, "delete", { ENIL_TEST_FAIL: "rmSync b.jsonl.plain-backup" }, ["b"]);
+      assert.notEqual(r.code, 0);
+      assert(existsSync(b.at(join("imports", "removed", "b.jsonl"))), "備份沒刪掉之前不能先刪正式檔");
+      assert.equal((await run(b, "delete", {}, ["b"])).code, 0);
+      assert(!existsSync(b.at(join("imports", "removed", "b.jsonl"))));
+      assert(!existsSync(b.at(join("imports", "removed", "b.jsonl.plain-backup"))));
     });
 
     await check("真的刪掉一批：它的明文備份也刪，別批的不碰", async () => {

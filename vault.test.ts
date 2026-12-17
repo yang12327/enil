@@ -323,6 +323,9 @@ if (!scenario) {
     assert.equal(f.vaultState().status, "locked", "還在等鑰匙時不能當成沒開加密");
     assert.equal(await opening, undefined);
     assert.equal(await storage.get("refreshToken"), "新的");
+    const gone = new f.SafeFileStorage(at("storage.json"));
+    rmSync(at("storage.json")); // 用之前被移走：不能留著舊的
+    assert.equal(await gone.get("refreshToken"), undefined);
   } else if (scenario === "cli") {
     // daemon 沒開、又沒有鑰匙：不能印出空的
     writeFileSync(at("archive.jsonl"), mine.seal("archive", JSON.stringify(msg("1"))) + "\n");

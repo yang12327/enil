@@ -961,6 +961,20 @@ async function test() {
   {
     const all = span(1, last, now - HOUR, 3);
     const a = account({ messages: all }, all, [], "keyring");
+    await check("補加密還沒做完就刪匯入的批次：做完才刪", a, async () => {
+      writeFileSync(a.at("archive.jsonl"), readFileSync(a.at("archive.jsonl"), "utf8") + JSON.stringify({ id: "8", chat: c(1), text: "又一則舊版明文", time: 8 }) + "\n");
+      mkdirSync(a.at("imports/removed"), { recursive: true });
+      writeFileSync(a.at("imports/removed/zz.jsonl"), '{"id":"zz"}\n');
+      a.start({ ENIL_TEST_RING_MS: "700" });
+      await a.until("開始聽", () => a.out().includes("👂"));
+      await a.until("拿到鑰匙", () => a.state().vault?.status === "ok");
+      await a.ask({ cmd: "importDelete", import: "zz" }).catch(() => undefined);
+      assert(!readFileSync(a.at("archive.jsonl"), "utf8").includes("又一則舊版明文"), "還沒補完就動了批次");
+    });
+  }
+  {
+    const all = span(1, last, now - HOUR, 3);
+    const a = account({ messages: all }, all, [], "keyring");
     const backup = a.dir + ".enilkey";
     await check("加密開著：啟動時補完明文；金鑰由 daemon 匯出；舊版 TUI 連進來會提醒一次", a, async () => {
       try {
