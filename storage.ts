@@ -27,11 +27,12 @@ export class SafeFileStorage extends BaseStorage {
   }
 
   #read() {
+    [this.#loaded, this.#sealed] = [{}, undefined]; // 檔案不見了就是沒有，不能留著上次讀到的
     if (!existsSync(this.path)) return;
     // 壞檔不能當成空的：那等於默默丟掉憑證，下一次寫入還會把殘骸蓋掉。
     const text = readFileSync(this.path, "utf8");
     if (isSealed(text)) this.#sealed = text;
-    else [this.#loaded, this.#sealed] = [JSON.parse(text || "{}"), undefined];
+    else this.#loaded = JSON.parse(text || "{}");
     chmodSync(this.path, 0o600);
   }
 

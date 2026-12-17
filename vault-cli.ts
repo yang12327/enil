@@ -168,7 +168,7 @@ async function runStatus() {
 
 /** 加密後要改用法的工具。偵測不到別台電腦上的，所以一律列出。 */
 const AFFECTED = `開啟之後，直接讀檔案的工具會讀不到內容，要先改好：
-- enil 的 TUI：要先更新到這一版。舊版搜尋會顯示找不到。連進來時的提醒只寫在 daemon 的 log。
+- enil 的 TUI：要先更新到這一版。舊版搜尋會顯示找不到。${process.platform === "win32" ? "連進來時的提醒只寫在 daemon 的 log。" : ""}
 - 用 jq 讀 archive.jsonl 的指令或程式：改成 npx tsx cli.ts archive | jq …，條件不用改。
 - 用 tail -f 追 archive.jsonl 的：改成 npx tsx cli.ts archive --follow。
 - cc-mods-enil 的訊息搜尋：更新前會找不到，裝在別台電腦也一樣。
@@ -201,7 +201,7 @@ function report(results: Converted[], did: string) {
 async function runEnable(flag?: string, acceptSameDisk = false) {
   const old = readVault();
   if (old && flag && storeFrom(flag, true) !== old.store) throw new Error(`這台已經有一把鑰匙，放在 ${old.store}。直接執行 enable 會沿用它`);
-  if (old?.on && !countRows().some((r) => r.plain || r.error) && !leftovers().length && !plainState()) return void console.log("已經開著，也沒有剩下的明文。");
+  if (old?.on && !countRows().some((r) => r.plain || r.error) && !leftovers().length && !plainState()) return void console.log("已經開著，資料檔都轉完了。刻意留著的明文備份請看 status。");
   let store = old?.store ?? storeFrom(flag, true);
   const advice = old ? undefined : recommend(probeHost());
   const notReady = new Error("沒有桌面的 Linux 還沒有完整支援：現在開的話，重開機後可能拿不到鑰匙。沒有更動任何檔案。\n" +
@@ -264,9 +264,14 @@ async function runDisable() {
   if ((await ask("訊息和登入憑證會變回明文。輸入 disable 繼續，其他的會取消：")).trim().toLowerCase() !== "disable") throw new Error("已取消，沒有更動任何檔案");
   const results = await turnOff(await askBoot(cfg));
   report(results, "解回");
-  if (results.some((r) => r.error)) throw new Error("有檔案沒解回來，所以加密還開著，什麼都沒有改。\n" +
+  const errors = results.filter((r) => r.error);
+  const done = results.filter((r) => !r.error && r.changed).map((r) => basename(r.file));
+  if (done.length && errors.length) throw new Error(`關閉沒做完，加密還開著。已解回：${done.join("、")}；沒完成：${errors.map((r) => basename(r.file)).join("、")}。\n` +
+    "排除上面的原因（例如硬碟空間不夠、檔案被占用）後再執行一次 disable。不關了的話，重新啟動 daemon 會把已解回的再加密");
+  if (errors.some((r) => r.undecryptable)) throw new Error("有內容解不開，所以加密還開著，什麼都沒有改。\n" +
     "解不開的可能是別把鑰匙加密的，或是寫到一半斷掉的。不要了的話，把那個檔（或那幾行）移到別的資料夾，再執行一次 disable。\n" +
-    "手上有那把鑰匙的備份，可以在另一個 enil 資料夾（ENIL_STATE_DIR）用 import-key 匯入，把移出來的內容放進去讀");
+    "要救的話：先把移出來的內容放進另一個資料夾，用 ENIL_STATE_DIR 指到那裡，再用那把鑰匙的備份執行 import-key");
+  if (errors.length) throw new Error("有檔案沒解回來，所以加密還開著，什麼都沒有改。排除上面的原因後再執行一次 disable");
   console.log("加密已經關閉，舊版也讀得到。鑰匙還留著，之後再開會用同一把。");
 }
 

@@ -81,6 +81,14 @@ let opening: ReturnType<typeof openVault>;
 /** 啟動時的補加密做完了沒。之前有人按登入就先記著，做完才登入。 */
 let migrated = false;
 let wantLogin = false;
+let doneMigrating = () => {};
+/** 撤回、放回、刪掉批次要等補加密做完：不然補加密可能替剛刪掉的那批又留一份明文備份。 */
+const migration = new Promise<void>((resolve) => { doneMigrating = resolve; });
+const afterMigration = async <T>(run: () => T): Promise<T> => {
+  requireVault();
+  await migration;
+  return run();
+};
 
 let state: State = {
   me: null,
@@ -283,9 +291,9 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
   importRun: runImport,
   importEdit: editImport,
   async imports() { return listImports(); },
-  importRemove: (_line, req) => moveImport(req.import, true),
-  importRestore: (_line, req) => moveImport(req.import, false),
-  importDelete: (_line, req) => deleteImport(req.import),
+  importRemove: (_line, req) => afterMigration(() => moveImport(req.import, true)),
+  importRestore: (_line, req) => afterMigration(() => moveImport(req.import, false)),
+  importDelete: (_line, req) => afterMigration(() => deleteImport(req.import)),
   /** 「另外放」的聊天室。readOnly：不能對它傳訊息。 */
   async importedChats() { return importedChats(); },
   async download(line, req) {
@@ -1253,6 +1261,7 @@ async function begin() {
   await finishMigration();
   seedKnownFromArchive();
   migrated = true;
+  doneMigrating();
   await startLogin(wantLogin);
 }
 void begin();

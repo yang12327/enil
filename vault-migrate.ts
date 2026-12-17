@@ -7,6 +7,7 @@ import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import { batchLeftovers } from "./archive.js";
 import { ARCHIVE_FILE, IS_WINDOWS, replaceFile, STATE_DIR, STATE_FILE } from "./paths.js";
 import { movableVip, plainState, putFile, VIP_FILE } from "./state-file.js";
 import { DATA_FILES, IMPORT_DIRS, importFiles, scanSealed } from "./vault-backup.js";
@@ -18,7 +19,8 @@ const isMissing = (err: unknown) => (err as NodeJS.ErrnoException).code === "ENO
 const messageOf = (err: unknown) => (err as Error).message;
 
 /** 一個檔轉換的結果。kept：看不懂、原樣留著的行數。error：沒轉成，原檔沒動。 */
-export interface Converted { file: string; changed: number; kept: number; error?: string }
+/** undecryptable：有解不開的密文，不是讀寫出錯。 */
+export interface Converted { file: string; changed: number; kept: number; error?: string; undecryptable?: true }
 const failed = (file: string, error: string): Converted => ({ file, changed: 0, kept: 0, error });
 
 // ------------------------------------------------------------------ 轉一個檔
@@ -104,7 +106,7 @@ function unopenable(vault: Vault): Converted[] {
       const bad = rows.flatMap((row, i) => isSealed(row) && !opens(vault, purpose, row) ? [i + 1] : []);
       if (!bad.length) continue;
       const where = byLine(purpose) ? `有 ${bad.length} 行解不開（第 ${bad.slice(0, 10).join("、")}${bad.length > 10 ? " …" : ""} 行）` : "整個檔案解不開";
-      results.push(failed(file, where));
+      results.push({ ...failed(file, where), undecryptable: true });
     } catch (err) {
       if (!isMissing(err)) results.push(failed(file, `讀不了：${messageOf(err)}`));
     }
@@ -132,14 +134,13 @@ export function countRows(): { file: string; plain: number; sealed: number; erro
 // 只認得自己取的名字，名稱完全相符才算。vault.json 的暫存檔裡沒有明文，別的程式可能正在寫，不碰。
 const BACKUP = String.raw`\.plain-backup(?:-\d{13})?`;
 const OWN_TMP = new RegExp(String.raw`^(?:(?:storage|catchup|state)\.json|state\.enc|archive\.jsonl(?:${BACKUP})?)\.tmp$`);
-const IMPORT_TMP = new RegExp(String.raw`^[0-9a-z]+\.jsonl(?:${BACKUP})?\.tmp$`);
 
 const listOf = (dir: string) => { try { return readdirSync(dir); } catch { return []; } };
 
 /** 上次中斷留下的暫存檔，可能是明文。 */
 export const leftovers = (): string[] => [
   ...listOf(STATE_DIR).filter((f) => OWN_TMP.test(f)).map((f) => join(STATE_DIR, f)),
-  ...IMPORT_DIRS.flatMap((dir) => listOf(dir).filter((f) => IMPORT_TMP.test(f)).map((f) => join(dir, f))),
+  ...batchLeftovers(),
 ];
 
 function clearLeftovers(): Converted[] {
@@ -259,10 +260,15 @@ export function dropPlain(auto = false): { dropped: string[]; kept: string[] } {
     let safe = false;
     for (const file of purpose === "archive" ? [ARCHIVE_FILE] : IMPORT_DIRS.map((dir) => join(dir, name))) {
       let rows: string[];
-      try { rows = rowsOf(purpose, readFileSync(file)).slice(skip); } catch { continue; }
+      try { rows = rowsOf(purpose, readFileSync(file)); } catch { continue; }
       const now = new Set<string>();
       let bad = 0;
-      for (const row of rows) {
+      // 解不解得開看整份（第一行壞了整批都讀不了，明文是唯一能救的）；比內容時才略過第一行
+      for (const [i, row] of rows.entries()) {
+        if (i < skip) {
+          if (isSealed(row) && !opens(vault!, purpose, row)) bad++;
+          continue;
+        }
         now.add(row);
         if (!isSealed(row)) continue;
         try { now.add(rawOf(vault!.open(purpose, row))); } catch { bad++; }

@@ -124,10 +124,11 @@ export function prepareStorage(cwd = process.cwd()): void {
  */
 export const daemonAlive = (): Promise<boolean> => answers(sockPaths(STATE_DIR).at(-1)!); // 最後一個是資料夾自己的，誰開的都查得到
 
-const answers = (sock: string) => new Promise<boolean>((resolve) => {
+/** 有沒有人在聽。只有「確定沒人」的錯誤算沒有，其他的（例如沒有權限）照丟。 */
+const answers = (sock: string) => new Promise<boolean>((resolve, reject) => {
   const probe = netConnect(sock);
   probe.on("connect", () => { probe.destroy(); resolve(true); });
-  probe.on("error", () => resolve(false));
+  probe.on("error", (err: NodeJS.ErrnoException) => ["ECONNREFUSED", "ENOENT"].includes(err.code ?? "") ? resolve(false) : reject(err));
 });
 
 /**
@@ -169,9 +170,12 @@ export async function listenAlone(server: Server, path: string): Promise<void> {
   } catch (err) {
     if (IS_WINDOWS || (err as NodeJS.ErrnoException).code !== "EADDRINUSE") throw err;
   }
-  await withLock(`${path}.lock`, 10_000, "另一個程式正在接手這個資料夾，等一下再試", async () => {
+  const takeOver = async () => {
     if (await answers(path)) throw taken();
     rmSync(path, { force: true }); // 沒人在聽，是上次留下的
     await listen();
-  });
+  };
+  // 舊版 node 沒有 sqlite：照原本的做法，不上鎖。開加密的指令自己會要求新版，這裡不能讓沒開加密的人起不來
+  if (!await import("node:sqlite").then(() => true, () => false)) return takeOver();
+  await withLock(`${path}.lock`, 10_000, "另一個程式正在接手這個資料夾，等一下再試", takeOver);
 }
