@@ -7,7 +7,6 @@ import { closeSync, existsSync, fstatSync, linkSync, openSync, readFileSync, rea
 import { randomUUID } from "node:crypto";
 import { userInfo } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { IS_WINDOWS, replaceFile, STATE_DIR } from "./paths.js";
 import { checkWrapped, keyId, unwrapKey, wrapKey, type Wrapped } from "./vault-format.js";
 
@@ -213,8 +212,12 @@ export function writeVault(cfg: VaultConfig): void {
  * 改 vault.json 的程式都要拿這把鎖，而且在鎖裡面重讀設定再改。別的視窗正在改就直接丟錯，不等。
  * 借 sqlite 的檔案鎖：node 沒有自己的，而且程式中斷時作業系統會自動放開，不會留下過期的鎖。
  * vault.lock 永遠是空檔，不用刪。
+ * 上鎖時才載入 sqlite：daemon 也會載入這個檔，沒用到鎖的人不該因為 node 舊就開不起來。
  */
 export async function withVaultLock<T>(run: () => Promise<T>): Promise<T> {
+  const { DatabaseSync } = await import("node:sqlite").catch(() => {
+    throw new Error("這個指令要 Node 22.13 以上");
+  });
   const lock = new DatabaseSync(join(STATE_DIR, "vault.lock"));
   try {
     try {
