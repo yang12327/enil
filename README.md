@@ -181,6 +181,8 @@ npm run line read <mid> 20 --read      # 順便標成已讀
 npm run line download <msgId> --full   # 下載媒體原檔，回傳本機路徑
 npm run line send <mid> "訊息"
 npm run line sendfile <mid> ~/a.png
+npm run line search 開會 筆電           # 搜尋存檔（每個詞都要有，新到舊）
+npx tsx cli.ts archive --follow        # 存檔一行一則輸出；--follow 持續輸出新訊息
 npm run line squares                   # 加入的 OpenChat（不在 chats 裡）
 npm run line sread <squareChatMid> 20  # 讀某個 OpenChat
 ```
@@ -193,8 +195,9 @@ npm run line sread <squareChatMid> 20  # 讀某個 OpenChat
 設 `ENIL_READONLY=1` 時，CLI 會拒絕一切別人看得到的動作（送出、群發、標已讀、QR 登入），
 exit 3。交給 agent 做只需要讀的事時用。它只管 CLI，daemon 的 socket 不受限。
 
-LINE 伺服器對次要裝置只保留約兩週的歷史。daemon 會把收到的每則訊息存進
-`~/.local/state/enil/archive.jsonl`，那是唯一的長期紀錄，從開始跑的那天算起。
+LINE 伺服器對次要裝置只保留約兩週的歷史。daemon 會把收到的每則訊息
+存下來，那是唯一的長期紀錄，從開始跑的那天算起。用 `search` 找、用 `archive` 整份輸出，
+沒登入、daemon 沒開也能用。
 
 ## VIP
 

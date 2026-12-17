@@ -21,6 +21,7 @@ import { callerOf, type Chat, type ChatEvent, Line, type Msg } from "./line.js";
 import { NeedsQrLogin } from "./login.js";
 import { APNS_FILE, expandHome, IS_WINDOWS, MEDIA_DIR, PUSH_DEVICES_FILE, REMOTE_TOKEN_FILE, replaceFile, sockPaths, STATE_DIR, STATE_FILE } from "./paths.js";
 import { appendArchive, archiveLines, olderFrom, timeIn } from "./archive.js";
+import { archiveFrom, searchArchive } from "./search.js";
 import { activityPayload, apnsPush, voipPush, type ApnsConfig, type PushDevice } from "./apns.js";
 import { isVip, MAC_REPLY_BUTTON, macAlertArgs, setVip, vipAlertArgs, vipList } from "./vip.js";
 
@@ -196,6 +197,12 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
       : Number.MAX_SAFE_INTEGER;
     if (edge === undefined) return msgs; // 錨點哪裡都找不到，不知道從哪裡往前
     return [...olderFrom(lines, req.chat, edge, count - msgs.length, new Set(msgs.map((m) => m.id))), ...msgs];
+  },
+  async search(_line, req) {
+    return searchArchive(archiveLines(), String(req.query ?? ""), req.chat, req.limit);
+  },
+  async archive(_line, req) {
+    return { lines: archiveFrom(archiveLines(), req.chat, req.since) };
   },
   async download(line, req) {
     // 用 messageId 而不是 id：請求信封本身有一個對帳用的 id，
@@ -436,7 +443,10 @@ function previewOf(m: Msg): string {
  */
 function archive(m: Msg) {
   try {
-    appendArchive(m);
+    const data = appendArchive(m);
+    for (const [sock, chat] of followers) {
+      if (!chat || chat === m.chat) sock.write(JSON.stringify({ event: "archive", data }) + "\n");
+    }
   } catch (err) {
     console.warn("存檔失敗：", (err as Error)?.message ?? err);
   }
@@ -778,6 +788,9 @@ function restart(reason: string) {
 
 // 送過 subscribe 的連線。之後每則新訊息都會收到一行 { event: "message", data: Msg }。
 const subscribers = new Set<Socket>();
+// 送過 archive＋follow 的連線，與它要的聊天室（沒指定就全部）。存檔每多一行就收到一行
+// { event: "archive", data: 那一行 }。跟 subscribers 分開：這裡含 OpenChat，舊的訂閱者不該突然收到。
+const followers = new Map<Socket, string | undefined>();
 
 // 只有一個 daemon 能跑。先試著連現有的 socket：連得上代表已經有人在跑。
 async function claimSocket(sock: string): Promise<void> {
@@ -830,12 +843,12 @@ const sha = (s: string) => createHash("sha256").update(s).digest();
 // 先雜湊再比：timingSafeEqual 要兩邊等長，而且長度本身也不該漏出去。
 const tokenOk = (t: unknown) => typeof t === "string" && timingSafeEqual(sha(t), sha(REMOTE_TOKEN));
 
-/** 從手機連進來的可以用哪些指令。QR 登入要有人拿手機掃螢幕，手機自己掃不到自己。 */
+/** 從手機連進來的可以用哪些指令。QR 登入要有人拿手機掃螢幕，手機自己掃不到自己；存檔不整份給出去。 */
 function remoteAllows(cmd: string): boolean {
-  return cmd !== "login";
+  return cmd !== "login" && cmd !== "archive";
 }
 
-const NO_SESSION = new Set(["state", "login", "file", "push-register", "vip"]);
+const NO_SESSION = new Set(["state", "login", "file", "push-register", "vip", "search", "archive"]);
 
 const onConn = (remote: boolean) => (sock: Socket) => {
   let authed = !remote;
@@ -869,9 +882,16 @@ const onConn = (remote: boolean) => (sock: Socket) => {
           sock.write(JSON.stringify({ ok: true, id: reqId, data: { subscribed: true } }) + "\n");
           continue;
         }
+        // 同樣要的是連線本身。先給 since 之後已經有的（沒給就只要新的），同一輪就登記，中間不會漏。
+        if (req.cmd === "archive" && req.follow) {
+          const lines = req.since === undefined ? [] : archiveFrom(archiveLines(), req.chat, req.since);
+          followers.set(sock, req.chat);
+          sock.write(JSON.stringify({ ok: true, id: reqId, data: { lines } }) + "\n");
+          continue;
+        }
         const handler = handlers[req.cmd];
         if (!handler) throw new Error(`不認得的指令：${req.cmd}`);
-        // state 在登入前就能查（UI 靠它顯示 QR）；file、push-register、vip 不碰 LINE；其餘指令要有 session。
+        // state 在登入前就能查（UI 靠它顯示 QR）；file、push-register、vip、search、archive 不碰 LINE；其餘指令要有 session。
         if (!NO_SESSION.has(req.cmd) && !line) throw new Error("還沒登入");
         // id 原樣回傳：呼叫端同時發多筆時才不會把回應對錯請求。
         reply = JSON.stringify({ ok: true, id: reqId, data: await handler(line!, req) });
@@ -882,7 +902,7 @@ const onConn = (remote: boolean) => (sock: Socket) => {
     }
   });
   sock.on("error", () => { /* client 斷線不是 daemon 的問題 */ });
-  sock.on("close", () => subscribers.delete(sock));
+  sock.on("close", () => { subscribers.delete(sock); followers.delete(sock); });
 };
 const server = createServer(onConn(false));
 server.listen(SOCK, () => console.log(`👂 ${SOCK}`));

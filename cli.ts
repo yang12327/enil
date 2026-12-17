@@ -7,32 +7,62 @@
 //   npx tsx cli.ts send <chat> <text...>
 //   npx tsx cli.ts sendfile <chat> <path>
 //   npx tsx cli.ts broadcast <名單檔> <text...> [--tag N] [--delay 秒] [--dry-run] [--yes]
+//   npx tsx cli.ts search <詞...> [--chat <mid>] [--limit N]   搜尋存檔，新到舊
+//   npx tsx cli.ts archive [--chat <mid>] [--since 時間] [--follow]  存檔原樣輸出，一行一則
 //   npx tsx cli.ts login                          沒有快取憑證時觸發 QR 登入
 //   npx tsx cli.ts state
 //
 // 成功 exit 0 並印出 JSON；失敗 exit 1 並印出 {"ok":false,"error":...}
 // ENIL_READONLY=1 時，會送出或標已讀的指令 exit 3（見下面 readonlyBlocked）
 import { connect } from "node:net";
+import { parseArgs } from "node:util";
+import { archiveLines } from "./archive.js";
 import { SOCK } from "./paths.js";
 import { runBroadcast } from "./broadcast.js";
+import { archiveFrom, searchArchive } from "./search.js";
+
+class DaemonDown extends Error {
+  constructor() { super("daemon 沒在跑（npm run daemon）"); }
+}
+const connError = (e: NodeJS.ErrnoException) =>
+  e.code === "ENOENT" || e.code === "ECONNREFUSED" ? new DaemonDown() : e;
 
 function ask(req: unknown): Promise<any> {
   return new Promise((resolve, reject) => {
-    const sock = connect(SOCK);
+    const sock = connect(SOCK).setEncoding("utf8"); // 一個中文字可能被切在兩段裡
     let buf = "";
     sock.on("connect", () => sock.write(JSON.stringify(req) + "\n"));
     sock.on("data", (chunk) => {
       buf += chunk;
-      const nl = buf.indexOf("\n");
-      if (nl < 0) return;
+      if (!chunk.includes("\n")) return; // 只看新來的這段：整份存檔很大，每段都從頭找會很慢
       sock.destroy();
-      try { resolve(JSON.parse(buf.slice(0, nl))); } catch (e) { reject(e); }
+      try { resolve(JSON.parse(buf.slice(0, buf.indexOf("\n")))); } catch (e) { reject(e); }
     });
-    sock.on("error", (e: NodeJS.ErrnoException) => {
-      reject(e.code === "ENOENT" || e.code === "ECONNREFUSED"
-        ? new Error("daemon 沒在跑（npm run daemon）")
-        : e);
+    sock.on("error", (e) => reject(connError(e)));
+  });
+}
+
+const printLines = (lines: readonly string[]) => { if (lines.length) process.stdout.write(lines.join("\n") + "\n"); };
+
+/** archive --follow：一直印到連線斷掉（丟錯）。 */
+function follow(req: unknown): Promise<never> {
+  return new Promise((_, reject) => {
+    const sock = connect(SOCK).setEncoding("utf8");
+    let buf = "";
+    sock.on("connect", () => sock.write(JSON.stringify(req) + "\n"));
+    sock.on("data", (chunk) => {
+      const [head, ...more] = String(chunk).split("\n");
+      buf += head;
+      for (const next of more) {
+        const res = JSON.parse(buf);
+        buf = next;
+        if (res.event) printLines([res.data]);
+        else if (res.ok) printLines(res.data.lines);
+        else { sock.destroy(); reject(new Error(res.error)); return; }
+      }
     });
+    sock.on("error", (e) => reject(connError(e)));
+    sock.on("close", () => reject(new Error("跟 daemon 的連線斷了，重跑時用 --since 補中間的")));
   });
 }
 
@@ -48,6 +78,8 @@ const USAGE = "用法：\n" +
   "  send <chat> <text...>\n" +
   "  sendfile <chat> <path>\n" +
   "  broadcast <名單檔> <text...> [--tag 名稱] [--delay 秒] [--dry-run] [--yes]\n" +
+  "  search <詞...> [--chat mid] [--limit 筆數]\n" +
+  "  archive [--chat mid] [--since 毫秒或 ISO 時間] [--follow]\n" +
   "  squares              （加入的 OpenChat，不在 chats 裡）\n" +
   "  login                （沒有快取憑證時，觸發 QR 登入）\n" +
   "  settings             （帳號設定，唯讀；notificationDisabledWithSub 看手機通知）\n" +
@@ -103,7 +135,61 @@ if (cmd === "broadcast" && !readonlyBlocked) {
   }
 }
 
-const req = (cmd === "broadcast" || readonlyBlocked ? undefined : (() => {
+// 這兩個讀的是存檔，登不登入都能用；daemon 沒開就自己讀檔。archive 的 stdout 只放存檔的內容，錯誤走 stderr ——
+// 後面通常接 jq，錯誤混進去會被篩掉，看起來就像「沒有」。
+const onArchive = cmd === "search" || cmd === "archive";
+if (onArchive) {
+  let opts: { chat?: string; limit?: string; since?: string; follow?: boolean } = {};
+  let words: string[] = [];
+  let since: number | undefined;
+  let usageError = "";
+  try {
+    const text = { type: "string" } as const;
+    ({ values: opts, positionals: words } = parseArgs({
+      args: rest,
+      allowPositionals: cmd === "search",
+      options: cmd === "search" ? { chat: text, limit: text } : { chat: text, since: text, follow: { type: "boolean" } },
+    }));
+    if (opts.since !== undefined) since = /^\d+$/.test(opts.since) ? Number(opts.since) : Date.parse(opts.since);
+    if (Number.isNaN(since)) usageError = `看不懂的時間：${opts.since}`;
+    if (cmd === "search" && !words.length) usageError = "要給搜尋的詞";
+    if (opts.limit !== undefined && !/^\d+$/.test(opts.limit)) usageError = `--limit 要是數字：${opts.limit}`;
+  } catch (err) {
+    usageError = (err as Error).message;
+  }
+  const { chat } = opts;
+  const limit = opts.limit === undefined ? undefined : Number(opts.limit);
+  const query = words.join(" ");
+  /** daemon 在就問它，沒在跑才自己讀。 */
+  const askOr = async (req: unknown, local: () => unknown): Promise<any> => {
+    const res = await ask(req).catch((err) => {
+      if (err instanceof DaemonDown) return { ok: true, data: local() };
+      throw err;
+    });
+    if (!res.ok) throw new Error(res.error);
+    return res.data;
+  };
+  try {
+    if (usageError) {
+      console.error(`${usageError}\n${USAGE}`);
+      process.exitCode = 2;
+    } else if (cmd === "search") {
+      const found = await askOr({ cmd, query, chat, limit }, () => searchArchive(archiveLines(), query, chat, limit));
+      console.log(JSON.stringify(found, null, 2));
+    } else if (opts.follow) {
+      await follow({ cmd, chat, since, follow: true });
+    } else {
+      printLines((await askOr({ cmd, chat, since }, () => ({ lines: archiveFrom(archiveLines(), chat, since) }))).lines);
+    }
+  } catch (err) {
+    const message = (err as Error).message;
+    if (cmd === "search") console.log(JSON.stringify({ ok: false, error: message }));
+    else console.error(message);
+    process.exitCode = 1;
+  }
+}
+
+const req = (cmd === "broadcast" || onArchive || readonlyBlocked ? undefined : (() => {
   switch (cmd) {
     case "chats":
       return { cmd: "chats", limit: args[0] ? Number(args[0]) : undefined, query: args[1] };
@@ -139,7 +225,7 @@ const req = (cmd === "broadcast" || readonlyBlocked ? undefined : (() => {
   }
 })());
 
-if (!req && cmd !== "broadcast" && !readonlyBlocked) {
+if (!req && cmd !== "broadcast" && !onArchive && !readonlyBlocked) {
   console.error(USAGE);
   process.exitCode = 2;
 }

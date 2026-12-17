@@ -5,12 +5,18 @@ import { ARCHIVE_FILE } from "./paths.js";
 import type { Msg } from "./line.js";
 
 /**
+ * 把存檔的一行併進去。同一個 id 可能有好幾筆（重連重寫、編輯後的新版）：內容用最後一個解得開的版本，
+ * 全部都解不開才用最後一筆。時間用第一筆 —— 編輯不該讓訊息換位置，不然往前翻頁會漏掉或重複。
+ */
+export function addVersion(byId: Map<string, Msg>, m: Msg): void {
+  const first = byId.get(m.id);
+  if (!first) byId.set(m.id, m);
+  else if (!m.decryptFailed || first.decryptFailed) byId.set(m.id, { ...m, time: first.time });
+}
+
+/**
  * 某聊天室時間 ≤ edge 的最新 count 則，舊到新，不含 skip 裡的 id。補上 archived: true ——
  * 那是存檔當下的快照：沒有後來的已讀數、表情、收回，也不能 download（daemon 沒有它的原始資料）。
- *
- * 同一個 id 可能有好幾筆（重連重寫、編輯後的新版）：內容用最後一個解得開的版本，
- * 全部都解不開才用最後一筆。
- * 時間用第一筆 —— 編輯不該讓訊息換位置，不然往前翻頁會漏掉或重複。
  */
 export function olderFrom(lines: readonly string[], chat: string, edge: number, count: number, skip: Set<string>): (Msg & { archived: true })[] {
   const byId = new Map<string, Msg>();
@@ -18,10 +24,7 @@ export function olderFrom(lines: readonly string[], chat: string, edge: number, 
     if (!l.includes(chat)) continue; // 先粗篩，省掉大部分 JSON.parse
     try {
       const m = JSON.parse(l) as Msg;
-      if (m.chat !== chat || skip.has(m.id)) continue;
-      const first = byId.get(m.id);
-      if (!first) byId.set(m.id, m);
-      else if (!m.decryptFailed || first.decryptFailed) byId.set(m.id, { ...m, time: first.time });
+      if (m.chat === chat && !skip.has(m.id)) addVersion(byId, m);
     } catch { /* 壞掉的一行 */ }
   }
   return [...byId.values()].filter((m) => m.time <= edge)
@@ -62,8 +65,8 @@ export function archiveLines(): readonly string[] {
   }
 }
 
-/** 存一則，同時加進記憶體。寫不進去就丟錯，記憶體不會多出硬碟沒有的東西。 */
-export function appendArchive(m: Msg): void {
+/** 存一則，同時加進記憶體，回傳寫進去的那一行。寫不進去就丟錯，記憶體不會多出硬碟沒有的東西。 */
+export function appendArchive(m: Msg): string {
   const line = JSON.stringify(m);
   const fd = openSync(ARCHIVE_FILE, "a+", 0o600); // 訊息內文是隱私，建檔就 0600
   try {
@@ -79,6 +82,7 @@ export function appendArchive(m: Msg): void {
       cache.lines.push(line);
       cache.size = size + Buffer.byteLength(data);
     }
+    return line;
   } finally {
     closeSync(fd);
   }
