@@ -63,6 +63,11 @@ pub fn chats(limit: u32) -> Result<Value, String> {
     request(json!({ "cmd": "chats", "limit": limit }))
 }
 
+/// 搜尋存檔，回傳 { total, searched, messages }，新到舊。登不登入都能用。
+pub fn search(query: &str, limit: usize) -> Result<Value, String> {
+    request(json!({ "cmd": "search", "query": query, "limit": limit }))
+}
+
 pub fn history(chat: &str, count: u32, before: Option<&str>) -> Result<Value, String> {
     let mut req = json!({ "cmd": "history", "chat": chat, "count": count });
     match before {

@@ -72,6 +72,8 @@ enum Update {
     AllChats(Vec<Chat>),
     /// 好友清單：還沒聊過的人也在裡面（搜尋時用來開新對話）。
     Contacts(Vec<Chat>),
+    /// 訊息搜尋的結果（搜尋詞、結果）。
+    Found(String, archive::Found),
     Sent,
     Error(String),
     /// 只是要在狀態列顯示一句話（不是錯誤）。
@@ -79,11 +81,34 @@ enum Update {
 }
 
 /// Ctrl-S：搜尋訊息存檔。
+#[derive(Default)]
 struct MsgSearch {
     query: String,
     pick: usize,
-    all: Vec<archive::Hit>,
+    found: archive::Found,
+    /// found 是哪個搜尋詞的結果。跟 query 不同就是新的還沒回來。
+    shown: String,
+    /// 有一個搜尋在路上。
+    waiting: bool,
+    /// 結果還沒回來就按了 Enter：回來後直接開第一筆。
+    enter: bool,
 }
+
+impl MsgSearch {
+    /// 收下 query 的結果。同一個詞的下一批可能插進了新訊息，選取要跟著原本那一則，不是停在第幾筆。
+    fn accept(&mut self, query: String, found: archive::Found) {
+        let same = self.shown == query;
+        let picked = self.found.hits.get(self.pick).filter(|_| same);
+        let at = picked.and_then(|p| found.hits.iter().position(|h| h.id == p.id));
+        self.pick = at.unwrap_or(self.pick).min(found.hits.len().saturating_sub(1));
+        (self.found, self.shown) = (found, query);
+    }
+}
+
+/// 一次跟 daemon 要幾筆搜尋結果。
+const MSG_SEARCH_PAGE: usize = 200;
+/// 游標離已經拿到的最後一筆剩這麼多就先要下一批，捲到底時才不會頓一下。
+const MSG_SEARCH_AHEAD: usize = 50;
 
 #[derive(Default)]
 struct Search {
@@ -814,15 +839,58 @@ impl App {
         }
     }
 
-    /// Ctrl-S：開訊息搜尋。存檔整份讀進來；聊天室名稱要用完整清單才查得到，順便跟 daemon 要。
+    /// Ctrl-S：開訊息搜尋。聊天室名稱要用完整清單才查得到，順便跟 daemon 要。
     fn start_msg_search(&mut self) {
-        let all = archive::load(&client::state_dir().join("archive.jsonl"));
-        self.msg_search = Some(MsgSearch { query: String::new(), pick: 0, all });
+        self.msg_search = Some(MsgSearch::default());
+        self.search_msgs(); // 空的搜尋詞：只是先拿到存檔共幾則
         if self.all_chats.is_empty() {
             self.spawn(|| match client::chats(5000) {
                 Ok(v) => Update::AllChats(model::parse_chats(&v)),
                 Err(e) => Update::Error(e),
             });
+        }
+    }
+
+    /// 搜尋詞變了：重新搜，游標回到第一筆。在背景問，daemon 慢或卡住時畫面照樣能動。
+    fn search_msgs(&mut self) {
+        if let Some(ms) = self.msg_search.as_mut() {
+            (ms.pick, ms.enter) = (0, false);
+        }
+        self.request_found(MSG_SEARCH_PAGE);
+    }
+
+    fn request_found(&mut self, limit: usize) {
+        let Some(ms) = self.msg_search.as_mut() else { return };
+        ms.waiting = true;
+        let query = ms.query.clone();
+        self.spawn(move || {
+            let found = archive::search(&query, limit);
+            Update::Found(query, found)
+        });
+    }
+
+    fn msg_search_down(&mut self) {
+        let Some(ms) = self.msg_search.as_mut() else { return };
+        let have = ms.found.hits.len();
+        if ms.shown == ms.query && ms.pick + 1 < have {
+            ms.pick += 1;
+        }
+        if !ms.waiting && have < ms.found.total && ms.pick + MSG_SEARCH_AHEAD >= have {
+            self.request_found(have + MSG_SEARCH_PAGE);
+        }
+    }
+
+    fn msg_search_enter(&mut self) {
+        let Some(ms) = self.msg_search.as_mut() else { return };
+        if ms.shown != ms.query {
+            ms.enter = true;
+            return;
+        }
+        let hit = ms.found.hits.get(ms.pick).map(|h| (h.chat.clone(), h.from_name.clone()));
+        if let Some((mid, from)) = hit {
+            self.msg_search = None;
+            let name = self.chat_name(&mid).unwrap_or(from);
+            self.open_chat(mid, name);
         }
     }
 
@@ -1308,7 +1376,7 @@ impl App {
             prompt.set(joined);
         } else if let Some(ms) = self.msg_search.as_mut() {
             ms.query.push_str(&first_line);
-            ms.pick = 0;
+            self.search_msgs();
         } else if let Some(search) = self.search.as_mut() {
             search.query.push_str(&first_line);
             search.pick = 0;
@@ -1380,6 +1448,18 @@ impl App {
             Update::Session(logged_in) => self.needs_login = !logged_in,
             Update::AllChats(c) => self.all_chats = c,
             Update::Contacts(c) => self.contacts = c,
+            Update::Found(query, found) => {
+                // 搜尋詞又改了、或搜尋已經關掉：過期的，丟掉。
+                let Some(ms) = self.msg_search.as_mut().filter(|ms| ms.query == query) else { return };
+                ms.waiting = false;
+                // 只是要下一批卻失敗的話，留著已經拿到的。
+                if found.error.is_none() || ms.shown != query || ms.found.hits.is_empty() {
+                    ms.accept(query, found);
+                }
+                if std::mem::take(&mut ms.enter) {
+                    self.msg_search_enter();
+                }
+            }
             // 回來時游標可能已經移走、或已經開了聊天室 —— 那就是過期的，丟掉。
             Update::Preview(mid, m) => {
                 // 游標已經移走也照樣留著：等一下回來看就不用再抓。
@@ -2593,11 +2673,13 @@ fn draw_overlays(f: &mut Frame, app: &mut App) {
     }
 
     if let Some(ms) = &app.msg_search {
-        let hits = archive::find(&ms.all, &ms.query);
+        let hits = &ms.found.hits;
+        let searching = ms.shown != ms.query;
+        let count = if searching { "搜尋中…".to_string() } else { format!("{} 筆", ms.found.total) };
         let area = centered(f.area(), 100, 26);
         f.render_widget(Clear, area);
         let block = pane(Line::from(Span::styled(" 搜尋訊息 ", bold)), true, accent).title_bottom(
-            Line::from(format!(" {} 筆 · 存檔共 {} 則 · Enter 開聊天室 · Esc 關閉 ", hits.len(), ms.all.len()))
+            Line::from(format!(" {count} · 存檔共 {} 則 · Enter 開聊天室 · Esc 關閉 ", ms.found.searched))
                 .right_aligned(),
         );
         let inner = block.inner(area);
@@ -2629,7 +2711,12 @@ fn draw_overlays(f: &mut Frame, app: &mut App) {
                 lines.push(Line::from([vec![bar], snippet(&h.text, &first, w.saturating_sub(4), accent)].concat()));
             }
             let list = Rect { y: inner.y + 1, height: inner.height - 1, ..inner };
-            let note = if ms.query.trim().is_empty() { "  打字開始搜尋（空白分開的詞都要出現）" } else { "  沒有符合的訊息" };
+            let note = match &ms.found.error {
+                _ if searching => "  搜尋中…".to_string(),
+                Some(e) => format!("  搜尋不了：{e}"),
+                None if ms.query.trim().is_empty() => "  打字開始搜尋（空白分開的詞都要出現）".to_string(),
+                None => "  沒有符合的訊息".to_string(),
+            };
             if lines.is_empty() {
                 f.render_widget(Paragraph::new(note).style(dim()), list);
             } else {
@@ -3650,27 +3737,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // 訊息搜尋開著時，按鍵全部歸它。
         if app.msg_search.is_some() {
             let Some(ms) = app.msg_search.as_mut() else { continue };
-            let hits: Vec<(String, String)> =
-                archive::find(&ms.all, &ms.query).iter().map(|h| (h.chat.clone(), h.from_name.clone())).collect();
             match key.code {
                 KeyCode::Esc => app.msg_search = None,
                 KeyCode::Up => ms.pick = ms.pick.saturating_sub(1),
-                KeyCode::Down if ms.pick + 1 < hits.len() => ms.pick += 1,
+                KeyCode::Down => app.msg_search_down(),
                 KeyCode::Backspace => {
                     ms.query.pop();
-                    ms.pick = 0;
+                    app.search_msgs();
                 }
                 KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                     ms.query.push(c);
-                    ms.pick = 0;
+                    app.search_msgs();
                 }
-                KeyCode::Enter => {
-                    if let Some((mid, from)) = hits.get(ms.pick).cloned() {
-                        app.msg_search = None;
-                        let name = app.chat_name(&mid).unwrap_or(from);
-                        app.open_chat(mid, name);
-                    }
-                }
+                KeyCode::Enter => app.msg_search_enter(),
                 _ => {}
             }
             continue;
@@ -3983,6 +4062,31 @@ mod tests {
         assert_eq!(human_size(900), "900 B");
         assert_eq!(human_size(347_566), "340 KB");
         assert_eq!(human_size(3 * 1024 * 1024), "3.0 MB");
+    }
+
+    #[test]
+    fn search_pick_follows_message() {
+        let found = |ids: &[&str]| archive::Found {
+            hits: ids
+                .iter()
+                .map(|id| archive::Hit { id: id.to_string(), chat: "c".into(), from_name: "a".into(), text: "x".into(), time: 0 })
+                .collect(),
+            total: ids.len(),
+            ..Default::default()
+        };
+        let mut ms = MsgSearch::default();
+        ms.accept("x".into(), found(&["3", "2", "1"]));
+        ms.pick = 1;
+        // 下一批回來時前面多了兩則新的：還是選著同一則。
+        ms.accept("x".into(), found(&["5", "4", "3", "2", "1", "0"]));
+        assert_eq!((ms.pick, ms.found.hits[ms.pick].id.as_str()), (3, "2"));
+        // 那一則不見了：留在原位，不超出範圍。
+        ms.accept("x".into(), found(&["5", "4"]));
+        assert_eq!(ms.pick, 1);
+        // 換了搜尋詞：從第一筆開始，不找上一個詞選的那則。
+        ms.pick = 0;
+        ms.accept("y".into(), found(&["6", "5"]));
+        assert_eq!(ms.pick, 0);
     }
 
     #[test]
