@@ -22,6 +22,8 @@ const chats = [
 const G2 = chats[2].mid, AMY2 = "u" + "9".repeat(32);
 const members = [{ mid: AMY, name: "Amy" }, { mid: "u" + "6".repeat(32), name: "雙胞胎" }, { mid: "u" + "7".repeat(32), name: "雙胞胎" }];
 const square = "m" + "8".repeat(32), P1 = "p" + "1".repeat(32), P2 = "p" + "2".repeat(32);
+/** 查成員時先停在這裡，用來模擬 LINE 很慢。 */
+let hold: Promise<void> = Promise.resolve();
 /** 問了 LINE 什麼。 */
 const asked: string[] = [];
 const list = async () => { asked.push("list"); return chats.map((c) => ({ ...c, lastTime: 1, unread: 0 })); };
@@ -29,7 +31,7 @@ const line = {
   me: { mid: ME, displayName: "我自己" },
   chats: list, chatList: list,
   squareChats: () => [],
-  members: async (mid: string) => { asked.push("members"); return mid === G2 ? [{ mid: AMY2, name: "Amy" }] : members; },
+  members: async (mid: string) => { asked.push("members"); await hold; return mid === G2 ? [{ mid: AMY2, name: "Amy" }] : members; },
   nameOf: async (mid: string) => chats.find((c) => c.mid === mid)?.name ?? mid.slice(0, 10),
 } as any;
 
@@ -363,6 +365,60 @@ try {
     const call = { id: "9100", chat: U, from: U, fromName: "小明", text: "", time: at(9, 1, 20), contentType: "CALL" } as Msg;
     if (how === "存檔") appendArchive(call); else I.importedView(U)!.sync(archiveLines()).serve([call]);
     assert.deepEqual(I.importedView(U)!.sync(archiveLines()).list().map((m) => m.text).sort(), ["", "No answer"], how);
+    await fresh();
+  }
+
+  // 網頁傳來的檔：預覽或匯入正在用的時候，取消與逾時都不能把它清掉
+  {
+    const U2 = await import("./import-upload.js");
+    const { createHash } = await import("node:crypto");
+    const bytes = Buffer.from(txt("與神同行的聊天記錄", "09:00\tAmy\t上傳的一句", "09:01\tAmy\t上傳的兩句"));
+    const send = () => {
+      const s = U2.uploadStart({ name: "網頁.txt", size: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") });
+      U2.uploadChunk({ upload: s.upload, offset: 0, b64: bytes.toString("base64") });
+      return s.upload;
+    };
+    const slow = () => { let go!: () => void; hold = new Promise((r) => go = r); return go; };
+    const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+    // 預覽中取消：不取消，預覽照常完成，之後還能匯入
+    const id = send();
+    let go = slow();
+    const preview = I.previewImport(line, { upload: id, chat: G2 });
+    await wait(20);
+    assert.deepEqual(U2.uploadCancel({ upload: id }), { canceled: false, reason: "正在處理，沒有取消" });
+    go();
+    assert.equal((await preview).total, 2);
+
+    // 使用中逾時：不清掉，用完才重新計時
+    U2.setUploadKeep(50);
+    go = slow();
+    const again = I.previewImport(line, { upload: id, chat: G2 });
+    await wait(150);
+    go();
+    assert.equal((await again).total, 2);
+    U2.setUploadKeep(10 * 60_000);
+
+    // 失敗後可以重試
+    await assert.rejects(I.runImport(line, { upload: id, chat: G2 }), /還有問題/);
+    // 匯入中取消：不取消，照樣匯入；成功後就不留了
+    go = slow();
+    const run = I.runImport(line, { upload: id, chat: G, me: "" });
+    await wait(20);
+    assert.equal(U2.uploadCancel({ upload: id }).canceled, false);
+    assert.throws(() => U2.uploadStart({ size: 3, sha256: "1".repeat(64) }), /正在收另一個檔/, "取消沒成功，不能換檔");
+    go();
+    assert.equal((await run).added, 2);
+    assert.throws(() => U2.uploadChunk({ upload: id, offset: 0, b64: "" }), /過期/);
+    assert.equal(U2.uploadCancel({ upload: id }).canceled, false, "舊的再取消，照實說沒有取消");
+    // 新的檔不會被舊的操作清掉
+    const fresh2 = U2.uploadStart({ size: 3, sha256: "1".repeat(64) });
+    assert.equal(U2.uploadCancel({ upload: id }).canceled, false);
+    assert.equal(U2.uploadStart({ size: 3, sha256: "1".repeat(64) }).upload, fresh2.upload);
+    assert.equal(U2.uploadCancel({ upload: fresh2.upload }).canceled, true);
+    // 同時給 upload 和 path 不行
+    await assert.rejects(I.previewImport(line, { upload: send(), path: file("x") }), /upload 和 path 只能給一個/);
+    U2.uploadCancel({});
     await fresh();
   }
 

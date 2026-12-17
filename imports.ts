@@ -7,7 +7,7 @@ import { readFile, stat } from "node:fs/promises";
 import { basename } from "node:path";
 import { batchFiles, BrokenBatch, byPlace, deleteBatch, moveBatch, readArchive, readBatch, readBatchHead, writeBatch } from "./archive.js";
 import { ChatView, hoursOff, NO_MID } from "./import-merge.js";
-import { drop, uploaded } from "./import-upload.js";
+import { borrow } from "./import-upload.js";
 import type { Line, Msg } from "./line.js";
 import { type LineTxtResult, parseLineTxt } from "./line-txt.js";
 import { expandHome } from "./paths.js";
@@ -339,8 +339,7 @@ async function findChat(line: Account, r: LineTxtResult, speakers: Set<string>) 
 }
 
 /** 讀檔、對聊天室、算重複。什麼都不寫。 */
-async function plan(line: Account, req: ImportRequest) {
-  const sent = req.upload === undefined ? undefined : uploaded(req.upload);
+async function plan(line: Account, req: ImportRequest, sent?: { name: string; bytes: Buffer }) {
   const path = sent?.name ?? expandHome(String(req.path ?? ""));
   if (!sent && (await stat(path)).size > MAX_BYTES) throw new Error("檔案超過 200 MB");
   let bytes: Buffer | undefined = sent?.bytes ?? await readFile(path);
@@ -436,10 +435,21 @@ async function plan(line: Account, req: ImportRequest) {
   return { preview, head, rows, view };
 }
 
-export const previewImport = (line: Account, req: ImportRequest) => alone(async () => { forget(); return (await plan(line, req)).preview; });
+/** 網頁傳來的檔借來用；匯入成功（done）才丟掉，其他情況還回去。 */
+async function withUpload<T>(req: ImportRequest, work: (sent?: { name: string; bytes: Buffer }) => Promise<{ result: T; done: boolean }>): Promise<T> {
+  if (req.upload !== undefined && req.path !== undefined) throw new Error("upload 和 path 只能給一個");
+  const sent = req.upload === undefined ? undefined : borrow(req.upload);
+  let done = false;
+  try { const r = await work(sent); done = r.done; return r.result; } finally { sent?.release(done); }
+}
 
-export const runImport = (line: Account, req: ImportRequest) => alone(async () => {
-  const { preview, head, rows, view } = await plan(line, req);
+export const previewImport = (line: Account, req: ImportRequest) => alone(() => {
+  forget();
+  return withUpload(req, async (sent) => ({ result: (await plan(line, req, sent)).preview, done: false }));
+});
+
+export const runImport = (line: Account, req: ImportRequest) => alone(() => withUpload(req, async (sent) => {
+  const { preview, head, rows, view } = await plan(line, req, sent);
   if (preview.refused) throw new Error(preview.refused);
   if (preview.already && !req.again) {
     const { id, at, removed } = preview.already;
@@ -448,10 +458,9 @@ export const runImport = (line: Account, req: ImportRequest) => alone(async () =
   const open = Object.keys(preview.questions);
   if (open.length || !head || !view) throw new Error(`還有問題要先回答：${open.join("、")}`);
   await writeBatch(head.id, function* () { yield JSON.stringify(head); for (const r of rows) yield JSON.stringify(r); }());
-  if (req.upload !== undefined) drop(String(req.upload)); // 匯入完就不用留了
   known!.set(head.id, { id: head.id, removed: false, head });
   view.serve([...view.served.values()]); // 寫檔的這段期間，LINE 可能又給過
   views.set(head.chat, view);
   forget();
-  return { id: head.id, ...preview };
-});
+  return { result: { id: head.id, ...preview }, done: true };
+}));

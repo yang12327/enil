@@ -15,12 +15,17 @@ let keep = 10 * 60_000;
 /** 只給測試用：縮短等待。 */
 export const setUploadKeep = (ms: number) => { keep = ms; };
 
-interface Upload { id: string; name: string; size: number; sha256: string; bytes: Buffer; received: number; timer?: NodeJS.Timeout }
+interface Upload {
+  id: string; name: string; size: number; sha256: string; bytes: Buffer; received: number; timer?: NodeJS.Timeout;
+  /** 預覽或匯入正在用：不能取消、不會過期 */
+  busy?: boolean;
+}
 /** 一次只收一個。 */
 let current: Upload | undefined;
 
 function touch(u: Upload): void {
   clearTimeout(u.timer);
+  if (u.busy) return;
   u.timer = setTimeout(() => drop(u.id), keep);
   u.timer.unref();
 }
@@ -33,9 +38,9 @@ const status = (u: Upload) => ({ upload: u.id, received: u.received, size: u.siz
  */
 export function uploadStart(req: { name?: unknown; size?: unknown; sha256?: unknown }) {
   requireVault(); // 等鑰匙時不收，先說原因
-  const size = Number(req.size);
-  const sha256 = String(req.sha256 ?? "").toLowerCase();
-  if (!Number.isSafeInteger(size) || size <= 0) throw new Error("size 要是正整數（位元組）");
+  const { size } = req;
+  const sha256 = typeof req.sha256 === "string" ? req.sha256.toLowerCase() : "";
+  if (typeof size !== "number" || !Number.isSafeInteger(size) || size <= 0) throw new Error("size 要是正整數（位元組）");
   if (size > UPLOAD_MAX) throw new Error("檔案超過 32 MB，請在電腦上用 cli.ts import 匯入");
   if (!/^[0-9a-f]{64}$/.test(sha256)) throw new Error("sha256 要是 64 個十六進位字");
   if (current?.size === size && current.sha256 === sha256) { touch(current); return status(current); }
@@ -54,8 +59,10 @@ function get(id: unknown): Upload {
 /** 收一段。offset 要接在已經收到的後面；不對就說要從哪裡接。收齊時核對雜湊，對不上就整個丟掉。 */
 export function uploadChunk(req: { upload?: unknown; offset?: unknown; b64?: unknown }) {
   const u = get(req.upload);
-  if (Number(req.offset) !== u.received) throw new Error(`要從第 ${u.received} 個位元組接著傳`);
-  const part = Buffer.from(String(req.b64 ?? ""), "base64");
+  if (req.offset !== u.received) throw new Error(`要從第 ${u.received} 個位元組接著傳`);
+  // 先看長度再解：太長的不必先配一塊記憶體
+  if (typeof req.b64 !== "string" || req.b64.length > 4 * Math.ceil(UPLOAD_CHUNK / 3)) throw new Error("每段要有內容，最多 1 MB");
+  const part = Buffer.from(req.b64, "base64");
   if (!part.length || part.length > UPLOAD_CHUNK) throw new Error("每段要有內容，最多 1 MB");
   if (u.received + part.length > u.size) throw new Error("比一開始說的大小還多");
   part.copy(u.bytes, u.received);
@@ -68,18 +75,32 @@ export function uploadChunk(req: { upload?: unknown; offset?: unknown; b64?: unk
   return status(u);
 }
 
-/** 取消。不給 id 就取消正在收的那個。 */
+/** 取消。不給 id 就取消正在收的那個。預覽或匯入正在用的不取消，照實說。 */
 export function uploadCancel(req: { upload?: unknown }) {
-  if (req.upload === undefined ? current : current?.id === req.upload) drop(current!.id);
+  const u = req.upload === undefined || current?.id === req.upload ? current : undefined;
+  if (!u) return { canceled: false, reason: "沒有這次上傳" };
+  if (u.busy) return { canceled: false, reason: "正在處理，沒有取消" };
+  drop(u.id);
   return { canceled: true };
 }
 
-/** 收齊的檔，給預覽與匯入用。用到就再留 10 分鐘。 */
-export function uploaded(id: unknown): { name: string; bytes: Buffer } {
+/**
+ * 借收齊的檔給預覽或匯入用。借的期間不能取消、不會過期。
+ * 用完一定要 release：done 是匯入成功，清掉；否則還回去，重新計時 10 分鐘。
+ */
+export function borrow(id: unknown): { name: string; bytes: Buffer; release(done: boolean): void } {
   const u = get(id);
   if (u.received !== u.size) throw new Error(`還沒傳完：${u.received}／${u.size}`);
+  if (u.busy) throw new Error("這個檔正在處理");
+  u.busy = true;
   touch(u);
-  return u;
+  return {
+    name: u.name, bytes: u.bytes,
+    release(done) {
+      u.busy = false;
+      if (done) drop(u.id); else if (current === u) touch(u);
+    },
+  };
 }
 
 /** 丟掉，記憶體裡的內容先清成 0。 */

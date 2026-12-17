@@ -25,7 +25,7 @@ try {
     assert.deepEqual([s.received, s.done, s.chunk], [0, false, 1024 * 1024]);
     const [first, ...rest] = parts(file);
     U.uploadChunk({ upload: s.upload, offset: 0, b64: first.toString("base64") });
-    assert.throws(() => U.uploaded(s.upload), /還沒傳完/);
+    assert.throws(() => U.borrow(s.upload), /還沒傳完/);
     // 斷線，回來再問一次：同一個檔就接著傳
     const again = U.uploadStart(start);
     assert.deepEqual([again.upload, again.received], [s.upload, first.length]);
@@ -34,23 +34,31 @@ try {
     let at = first.length, last;
     for (const p of rest) { last = U.uploadChunk({ upload: s.upload, offset: at, b64: p.toString("base64") }); at += p.length; }
     assert.equal(last!.done, true);
-    const got = U.uploaded(s.upload);
+    const got = U.borrow(s.upload);
     assert.deepEqual([got.name, got.bytes.equals(file)], ["聊天.txt", true]);
     assert.deepEqual(readdirSync(dir), [], "不寫任何檔");
-    U.uploadCancel({ upload: s.upload });
-    assert.throws(() => U.uploaded(s.upload), /過期/);
+    assert.deepEqual(U.uploadCancel({ upload: s.upload }), { canceled: false, reason: "正在處理，沒有取消" });
+    got.release(false);
+    assert.equal(got.bytes.equals(file), true, "還回去的還在");
+    assert.deepEqual(U.uploadCancel({ upload: s.upload }), { canceled: true });
+    assert.equal(got.bytes.every((b) => b === 0), true, "取消後清成 0");
+    assert.throws(() => U.borrow(s.upload), /過期/);
+    assert.equal(U.uploadCancel({ upload: s.upload }).canceled, false);
   }
   // 擋下來的：太大、雜湊對不上、段太大、比說的多
   {
     assert.throws(() => U.uploadStart({ size: 32 * 1024 * 1024 + 1, sha256: "0".repeat(64) }), /32 MB.*cli\.ts import/);
     assert.throws(() => U.uploadStart({ size: 5, sha256: "壞" }), /sha256/);
+    assert.throws(() => U.uploadStart({ size: "5", sha256: "0".repeat(64) }), /size/, "不把字串當數字");
     const small = Buffer.from("短短的");
     const s = U.uploadStart({ size: small.length, sha256: sha(Buffer.from("別的")) });
     assert.throws(() => U.uploadChunk({ upload: s.upload, offset: 0, b64: Buffer.alloc(small.length + 1).toString("base64") }), /比一開始說的大小還多/);
     assert.throws(() => U.uploadChunk({ upload: s.upload, offset: 0, b64: small.toString("base64") }), /雜湊對不上/);
-    assert.throws(() => U.uploaded(s.upload), /過期/, "對不上就整個丟掉");
+    assert.throws(() => U.borrow(s.upload), /過期/, "對不上就整個丟掉");
     const big = U.uploadStart({ size: 3 * 1024 * 1024, sha256: "0".repeat(64) });
     assert.throws(() => U.uploadChunk({ upload: big.upload, offset: 0, b64: Buffer.alloc(1024 * 1024 + 1).toString("base64") }), /最多 1 MB/);
+    assert.throws(() => U.uploadChunk({ upload: big.upload, offset: null, b64: "AA==" }), /從第 0 個/, "null 不當成 0");
+    assert.throws(() => U.uploadChunk({ upload: big.upload, offset: 0, b64: 5 }), /最多 1 MB/);
     U.uploadCancel({});
   }
   // 太久沒動靜就丟掉；有動靜就重新算
