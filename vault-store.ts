@@ -4,6 +4,7 @@
 // 等於丟掉全部的存檔。錯誤訊息會進 log，不能帶鑰匙或密碼。
 import { execFile, execFileSync } from "node:child_process";
 import { closeSync, existsSync, fstatSync, linkSync, openSync, readFileSync, realpathSync, rmSync, statfsSync, statSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { userInfo } from "node:os";
 import { join } from "node:path";
 import { IS_WINDOWS, STATE_DIR } from "./paths.js";
@@ -108,9 +109,10 @@ function readCred(id: string): string {
 
 /** 先寫好暫存檔再放到正式位置：寫到一半失敗不留殘檔，已經有的也不會被蓋掉（link 遇到同名會失敗）。 */
 function writeCred(id: string, sealed: string): void {
-  const tmp = credFile(id) + ".tmp";
+  // 名稱要隨機：上次 link 完還沒刪就中斷的話，舊暫存檔跟正式檔是同一份，重用那個名稱會寫壞正式檔。
+  const tmp = `${credFile(id)}.${randomUUID()}.tmp`;
   try {
-    writeFileSync(tmp, sealed, { mode: 0o600, flush: true });
+    writeFileSync(tmp, sealed, { mode: 0o600, flag: "wx", flush: true });
     linkSync(tmp, credFile(id));
   } catch (err) {
     throw new VaultError("locked", codeOf(err) === "EEXIST" ? `已經有同名的鑰匙，不覆蓋：${credFile(id)}` : `systemd 保管的鑰匙寫不進去：${reason(err)}`);

@@ -4,7 +4,7 @@
 // Windows 與 macOS 會在真的系統保管處存一把 enil-test- 開頭的假鑰匙，結束時刪掉。
 // 沒裝 @napi-rs/keyring 就跳過那一段。
 
-import fs, { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { randomUUID } from "node:crypto";
@@ -151,6 +151,12 @@ try {
     assert.deepEqual(await loadKey(bySystemd), key);
     await fails(() => saveKey("systemd", "t", newKey()), "locked", /不覆蓋/);
     assert.deepEqual(await loadKey(bySystemd), key);
+    // 上次放好正式檔、還沒刪暫存檔就中斷：兩個名稱是同一份。再存一次不能動到原本的鑰匙
+    const left = join(dir, "key-t.cred.tmp");
+    linkSync(join(dir, "key-t.cred"), left);
+    await fails(() => saveKey("systemd", "t", newKey()), "locked", /不覆蓋/);
+    assert.deepEqual(await loadKey(bySystemd), key);
+    rmSync(left);
     failCred = true;
     await fails(() => saveKey("systemd", "滿了", key), "locked", /寫不進去/);
     failCred = false;
