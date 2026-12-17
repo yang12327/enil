@@ -213,7 +213,10 @@ async function test() {
       out: () => out,
       alerts: () => existsSync(at("world.json.alerts")) ? readFileSync(at("world.json.alerts"), "utf8") : "",
       /** 狀態目錄裡含有這段文字的檔案（不算假伺服器自己的）。 */
-      leaks: (text: string) => readdirSync(dir).filter((f) => !f.startsWith("world.json") && lstatSync(at(f)).isFile() && readFileSync(at(f)).includes(text)),
+      leaks: (text: string) => readdirSync(dir).filter((f) => {
+        try { return !f.startsWith("world.json") && lstatSync(at(f)).isFile() && readFileSync(at(f)).includes(text); }
+        catch (err) { if ((err as NodeJS.ErrnoException).code === "ENOENT") return false; throw err; } // daemon 剛換名的暫存檔
+      }),
       start() {
         p = spawn(process.execPath, ["--import", "tsx", "--import", SELF, "daemon.ts"], {
           cwd: import.meta.dirname, env: { ...process.env, ENIL_STATE_DIR: dir, ENIL_TEST_WORLD: at("world.json"), NODE_NO_WARNINGS: "1", PATH: tools, Path: undefined },
