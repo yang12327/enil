@@ -159,8 +159,9 @@ for t in *.test.ts; do npx tsx $t; done    # 純函式的檢查，不碰 LINE
   （`state.json` / `sock` / `media/` / `storage.json` / `archive.jsonl`）。
   `archive.jsonl` 是 `onIncoming` 落地的訊息存檔，一則一行、只增不刪、0600 ——
   伺服器只留兩週，這是唯一的長期歷史。重連可能重複寫同一則，編輯過的會再存一筆新版，
-  讀的時候用 `id` 去重、留最後一筆（時間用第一筆，訊息才不會換位置）。
-  daemon 讀寫它只走 `archive.ts`：整份留在記憶體，別處直接寫檔會讓它整份重讀。
+  讀的時候用 `id` 去重：取最後一個解得開的版本，全部都解不開才取最後一筆；時間用第一筆，
+  訊息才不會換位置。daemon 讀寫它只走 `archive.ts`，整份留在記憶體，用檔案大小判斷要不要重讀。
+  只有 daemon 該寫這個檔：別處改了而大小沒變，daemon 看不出來，要重開。
   它從加上這功能的那天開始累積，補不回過去。
   `history` 在伺服器給不滿時從這裡補更舊的（`archive.ts`，標 `archived: true`）。
   所以 `line.history` 遇到認不得的 `before`（archive 來的）要回空陣列，不能退回最新錨點 ——

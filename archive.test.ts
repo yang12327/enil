@@ -13,15 +13,18 @@ process.env.ENIL_STATE_DIR = dir;
 import assert from "node:assert";
 import type { Msg } from "./line.js";
 
-// 數存檔被整份讀了幾次；failWrite 開著時只寫進前半就丟錯，模擬硬碟滿。
+// 數存檔被整份讀了幾次；failWrite 開著時只寫進前半就丟錯，模擬硬碟滿；
+// intruder 是寫入途中別的程式搶先追加的內容。
 let reads = 0;
 let failWrite = false;
+let intruder = "";
 const { readFileSync, appendFileSync } = fs;
 fs.readFileSync = ((...a: any[]) => {
   if (String(a[0]).endsWith("archive.jsonl")) reads++;
   return (readFileSync as any)(...a);
 }) as any;
 fs.appendFileSync = ((f: any, data: string, ...rest: any[]) => {
+  if (intruder) appendFileSync(ARCHIVE_FILE, intruder);
   if (!failWrite) return (appendFileSync as any)(f, data, ...rest);
   appendFileSync(f, data.slice(0, data.length >> 1));
   throw new Error("ENOSPC");
@@ -35,12 +38,8 @@ const msg = (id: string, time: number, text: string, extra: Partial<Msg> = {}) =
   ({ id, chat: "c1", from: "u1", fromName: "小明", text, time, contentType: "NONE", ...extra }) as Msg;
 const older = (edge = Number.MAX_SAFE_INTEGER, count = 20) =>
   olderFrom(archiveLines(), "c1", edge, count, new Set()).map((m) => m.text);
-/** 記憶體裡的跟硬碟上的逐行相同。 */
-const sameAsDisk = () => {
-  const disk = readFileSync(ARCHIVE_FILE, "utf8").split("\n");
-  if (disk.at(-1) === "") disk.pop();
-  assert.deepEqual(archiveLines(), disk);
-};
+/** 記憶體裡的跟硬碟上的完全相同（剛追加過，檔尾一定有換行）。 */
+const sameAsDisk = () => assert.equal(archiveLines().join("\n") + "\n", readFileSync(ARCHIVE_FILE, "utf8"));
 
 try {
   assert.deepEqual(archiveLines(), []); // 還沒有存檔
@@ -87,7 +86,14 @@ try {
   assert.deepEqual(older().slice(-2), ["重開後", "空間回來了"]);
   sameAsDisk();
 
-  // 檔案被人在外面換掉或刪掉：跟著硬碟走
+  // 寫入途中別的程式也追加一行：下一次讀取兩行都看得到
+  intruder = JSON.stringify(msg("x", 1050, "別人寫的")) + "\n";
+  appendArchive(msg("y", 1060, "我寫的"));
+  intruder = "";
+  assert.deepEqual(older().slice(-2), ["別人寫的", "我寫的"]);
+  sameAsDisk();
+
+  // 檔案被人在外面換掉（大小有變）或刪掉：跟著硬碟走
   fs.writeFileSync(ARCHIVE_FILE, JSON.stringify(msg("11", 1100, "換過的檔")) + "\n");
   assert.deepEqual(older(), ["換過的檔"]);
   rmSync(ARCHIVE_FILE);

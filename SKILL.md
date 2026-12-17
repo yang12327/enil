@@ -168,7 +168,7 @@ npx tsx cli.ts chats 200 | jq -r 'sort_by(-.lastTime)[0:10][]|"\(.name)：\(.las
 | `readCount` | 自己發的有幾個人讀了（一對一時 1 就是已讀） |
 | `reactions` | 表情回應 `[{from, type}]`，`type` 是 `NICE` `LOVE` `FUN` `AMAZING` `SAD` `OMG`，認不得的是 `OTHER` |
 | `mentions` | 這則 @ 了誰（mid）；`"all"` 是 @所有人 |
-| `archived` | 從本機存檔補的（伺服器已經不留了）。是存檔當下的快照（編輯過的是新版）：沒有後來的已讀數、表情、收回，也不能 `download` |
+| `archived` | 從本機存檔補的（伺服器已經不留了）。是存檔當下的快照（編輯過的取最後一個解得開的版本）：沒有後來的已讀數、表情、收回，也不能 `download` |
 
 ## 長期歷史
 
