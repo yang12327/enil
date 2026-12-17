@@ -82,7 +82,31 @@ enum Update {
 struct MsgSearch {
     query: String,
     pick: usize,
-    all: Vec<archive::Hit>,
+    found: archive::Found,
+}
+
+/// 一次跟 daemon 要幾筆搜尋結果。往下捲到底還有的話再多要。
+const MSG_SEARCH_PAGE: usize = 200;
+
+impl MsgSearch {
+    /// 搜尋詞變了：重新搜，游標回到第一筆。
+    fn changed(&mut self) {
+        self.pick = 0;
+        self.found = archive::search(&self.query, MSG_SEARCH_PAGE);
+    }
+
+    fn down(&mut self) {
+        let have = self.found.hits.len();
+        if self.pick + 1 >= have && have < self.found.total {
+            let more = archive::search(&self.query, have + MSG_SEARCH_PAGE);
+            if more.error.is_none() {
+                self.found = more;
+            }
+        }
+        if self.pick + 1 < self.found.hits.len() {
+            self.pick += 1;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -814,10 +838,11 @@ impl App {
         }
     }
 
-    /// Ctrl-S：開訊息搜尋。存檔整份讀進來；聊天室名稱要用完整清單才查得到，順便跟 daemon 要。
+    /// Ctrl-S：開訊息搜尋。聊天室名稱要用完整清單才查得到，順便跟 daemon 要。
     fn start_msg_search(&mut self) {
-        let all = archive::load(&client::state_dir().join("archive.jsonl"));
-        self.msg_search = Some(MsgSearch { query: String::new(), pick: 0, all });
+        let mut ms = MsgSearch { query: String::new(), pick: 0, found: archive::Found::default() };
+        ms.changed(); // 空的搜尋詞：只是先拿到存檔共幾則
+        self.msg_search = Some(ms);
         if self.all_chats.is_empty() {
             self.spawn(|| match client::chats(5000) {
                 Ok(v) => Update::AllChats(model::parse_chats(&v)),
@@ -1308,7 +1333,7 @@ impl App {
             prompt.set(joined);
         } else if let Some(ms) = self.msg_search.as_mut() {
             ms.query.push_str(&first_line);
-            ms.pick = 0;
+            ms.changed();
         } else if let Some(search) = self.search.as_mut() {
             search.query.push_str(&first_line);
             search.pick = 0;
@@ -2593,11 +2618,11 @@ fn draw_overlays(f: &mut Frame, app: &mut App) {
     }
 
     if let Some(ms) = &app.msg_search {
-        let hits = archive::find(&ms.all, &ms.query);
+        let hits = &ms.found.hits;
         let area = centered(f.area(), 100, 26);
         f.render_widget(Clear, area);
         let block = pane(Line::from(Span::styled(" 搜尋訊息 ", bold)), true, accent).title_bottom(
-            Line::from(format!(" {} 筆 · 存檔共 {} 則 · Enter 開聊天室 · Esc 關閉 ", hits.len(), ms.all.len()))
+            Line::from(format!(" {} 筆 · 存檔共 {} 則 · Enter 開聊天室 · Esc 關閉 ", ms.found.total, ms.found.searched))
                 .right_aligned(),
         );
         let inner = block.inner(area);
@@ -2629,7 +2654,11 @@ fn draw_overlays(f: &mut Frame, app: &mut App) {
                 lines.push(Line::from([vec![bar], snippet(&h.text, &first, w.saturating_sub(4), accent)].concat()));
             }
             let list = Rect { y: inner.y + 1, height: inner.height - 1, ..inner };
-            let note = if ms.query.trim().is_empty() { "  打字開始搜尋（空白分開的詞都要出現）" } else { "  沒有符合的訊息" };
+            let note = match &ms.found.error {
+                Some(e) => format!("  搜尋不了：{e}"),
+                None if ms.query.trim().is_empty() => "  打字開始搜尋（空白分開的詞都要出現）".to_string(),
+                None => "  沒有符合的訊息".to_string(),
+            };
             if lines.is_empty() {
                 f.render_widget(Paragraph::new(note).style(dim()), list);
             } else {
@@ -3650,22 +3679,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // 訊息搜尋開著時，按鍵全部歸它。
         if app.msg_search.is_some() {
             let Some(ms) = app.msg_search.as_mut() else { continue };
-            let hits: Vec<(String, String)> =
-                archive::find(&ms.all, &ms.query).iter().map(|h| (h.chat.clone(), h.from_name.clone())).collect();
             match key.code {
                 KeyCode::Esc => app.msg_search = None,
                 KeyCode::Up => ms.pick = ms.pick.saturating_sub(1),
-                KeyCode::Down if ms.pick + 1 < hits.len() => ms.pick += 1,
+                KeyCode::Down => ms.down(),
                 KeyCode::Backspace => {
                     ms.query.pop();
-                    ms.pick = 0;
+                    ms.changed();
                 }
                 KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                     ms.query.push(c);
-                    ms.pick = 0;
+                    ms.changed();
                 }
                 KeyCode::Enter => {
-                    if let Some((mid, from)) = hits.get(ms.pick).cloned() {
+                    let hit = ms.found.hits.get(ms.pick).map(|h| (h.chat.clone(), h.from_name.clone()));
+                    if let Some((mid, from)) = hit {
                         app.msg_search = None;
                         let name = app.chat_name(&mid).unwrap_or(from);
                         app.open_chat(mid, name);

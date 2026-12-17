@@ -1,10 +1,12 @@
-//! 搜尋 daemon 的訊息存檔（state 目錄的 archive.jsonl）。
+//! 搜尋 daemon 的訊息存檔。
 //!
 //! LINE 伺服器對次要裝置只留約兩週的歷史，這份存檔是唯一的長期紀錄（從 daemon 開始
-//! 跑的那天算起）。TUI 跟 daemon 在同一台機器上，直接讀檔，不必多一個 socket 指令。
+//! 跑的那天算起）。平常問 daemon 的 `search`；daemon 是舊版（不認得 search）或沒在跑時，
+//! 才自己讀 state 目錄的存檔，結果一樣。
 
+use crate::client;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::Path;
 
 #[derive(Clone, Debug)]
@@ -15,32 +17,103 @@ pub struct Hit {
     pub time: i64,
 }
 
-/// 讀進整份存檔，新到舊。存檔只增不刪、重連時同一則可能寫兩次，所以依 id 去重。
-/// ponytail: 一次全讀進記憶體（目前約 0.5 MB）。大到開搜尋會卡再改成串流或建索引。
-pub fn load(path: &Path) -> Vec<Hit> {
-    let raw = std::fs::read_to_string(path).unwrap_or_default();
-    let mut seen = HashSet::new();
-    let mut hits: Vec<Hit> = raw
-        .lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .filter(|m| seen.insert(s(m, "id")))
-        .filter_map(|m| {
-            // 純文字訊息是 text；FLEX 的內容在 flexText，其次 altText。
-            let text = ["text", "flexText", "altText"].iter().map(|k| s(&m, k)).find(|t| !t.is_empty())?;
-            Some(Hit {
-                chat: s(&m, "chat"),
-                from_name: s(&m, "fromName"),
-                text: text.replace('\n', " "),
-                time: m.get("time").and_then(Value::as_i64).unwrap_or(0),
+#[derive(Default)]
+pub struct Found {
+    /// 新到舊，可能只有前面一段
+    pub hits: Vec<Hit>,
+    /// 符合的總數
+    pub total: usize,
+    /// 存檔裡有文字的共幾則
+    pub searched: usize,
+    /// 搜不了的原因。有這個就不能說「沒有符合的訊息」。
+    pub error: Option<String>,
+}
+
+pub fn search(query: &str, limit: usize) -> Found {
+    let result = match client::search(query, limit) {
+        Ok(v) => {
+            let count = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0) as usize;
+            let rows = v.get("messages").and_then(Value::as_array);
+            Ok(Found {
+                hits: rows.into_iter().flatten().filter_map(hit).collect(),
+                total: count("total"),
+                searched: count("searched"),
+                error: None,
             })
-        })
-        .collect();
+        }
+        Err(e) if e.starts_with("不認得的指令") || e.starts_with("daemon 沒在跑") => {
+            search_file(&client::state_dir().join("archive.jsonl"), query)
+        }
+        Err(e) => Err(e),
+    };
+    result.unwrap_or_else(|e| Found { error: Some(e), ..Found::default() })
+}
+
+fn search_file(path: &Path, query: &str) -> Result<Found, String> {
+    let all = load(path)?;
+    let hits: Vec<Hit> = find(&all, query).into_iter().cloned().collect();
+    Ok(Found { total: hits.len(), hits, searched: all.len(), error: None })
+}
+
+/// 純文字訊息是 text；FLEX 的內容在 flexText，其次 altText。都沒有（圖片之類）就不收。
+fn hit(m: &Value) -> Option<Hit> {
+    let text = ["text", "flexText", "altText"].iter().map(|k| s(m, k)).find(|t| !t.is_empty())?;
+    Some(Hit {
+        chat: s(m, "chat"),
+        from_name: s(m, "fromName"),
+        text: text.replace('\n', " "),
+        time: m.get("time").and_then(Value::as_i64).unwrap_or(0),
+    })
+}
+
+/// 讀進整份存檔，新到舊。同一個 id 可能有好幾筆（重連重寫、編輯後的新版）：內容用最後一個
+/// 解得開的版本，時間用第一筆 —— 跟 daemon 的 archive.ts 同一套。
+fn load(path: &Path) -> Result<Vec<Hit>, String> {
+    // 斷電留下的半行可能斷在一個中文字中間，不能因為那幾個位元組就整份讀不進來。
+    let raw = std::fs::read(path).unwrap_or_default();
+    let raw = String::from_utf8_lossy(&raw);
+    let mut at: HashMap<String, usize> = HashMap::new();
+    let mut rows: Vec<Value> = Vec::new();
+    for line in raw.lines() {
+        if encrypted(line) {
+            return Err("部分存檔已加密，請更新 daemon".into());
+        }
+        let Ok(mut m) = serde_json::from_str::<Value>(line) else { continue };
+        if !m.is_object() {
+            continue;
+        }
+        let id = s(&m, "id");
+        match at.get(&id).copied() {
+            None => {
+                at.insert(id, rows.len());
+                rows.push(m);
+            }
+            Some(i) => {
+                if !failed(&m) || failed(&rows[i]) {
+                    m["time"] = rows[i]["time"].clone();
+                    rows[i] = m;
+                }
+            }
+        }
+    }
+    let mut hits: Vec<Hit> = rows.iter().filter_map(hit).collect();
     hits.sort_by(|a, b| b.time.cmp(&a.time));
-    hits
+    Ok(hits)
+}
+
+fn failed(m: &Value) -> bool {
+    m.get("decryptFailed").and_then(Value::as_bool) == Some(true)
+}
+
+/// 加密過的行：enil<數字>.
+fn encrypted(line: &str) -> bool {
+    line.strip_prefix("enil")
+        .and_then(|rest| rest.split_once('.'))
+        .is_some_and(|(v, _)| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// 空白分開的每個詞都要出現（不分大小寫），發話者名字也算。
-pub fn find<'a>(all: &'a [Hit], query: &str) -> Vec<&'a Hit> {
+fn find<'a>(all: &'a [Hit], query: &str) -> Vec<&'a Hit> {
     let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
     if terms.is_empty() {
         return vec![];
@@ -77,7 +150,7 @@ mod tests {
             .join("\n"),
         )
         .unwrap();
-        let all = load(&path);
+        let all = load(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
 
         // 去重、沒有文字的（圖片）不收、壞掉的行跳過、新到舊、換行壓成空白。
@@ -92,5 +165,30 @@ mod tests {
         assert_eq!(find(&all, "開會 出貨").len(), 0);
         assert_eq!(find(&all, "alice").len(), 1); // 發話者名字也算
         assert!(find(&all, "   ").is_empty());
+    }
+
+    #[test]
+    fn edited_and_encrypted() {
+        let path = std::env::temp_dir().join(format!("enil-archive-test2-{}.jsonl", std::process::id()));
+        let rows = [
+            r#"{"id":"1","chat":"cA","fromName":"Alice","text":"七點見","time":100}"#,
+            r#"{"id":"2","chat":"cA","fromName":"Bob","text":"好","time":200}"#,
+            r#"{"id":"1","chat":"cA","fromName":"Alice","text":"八點見","time":999}"#,
+            r#"{"id":"2","chat":"cA","fromName":"Bob","text":"","decryptFailed":true,"time":200}"#,
+        ]
+        .join("\n");
+        std::fs::write(&path, &rows).unwrap();
+        // 編輯過的找得到新版、找不到舊版，位置不變；解不開的後來版本不蓋掉看得懂的。
+        assert_eq!(search_file(&path, "八點").unwrap().hits[0].time, 100);
+        assert_eq!(search_file(&path, "七點").unwrap().total, 0);
+        let bob = search_file(&path, "bob").unwrap();
+        assert_eq!((bob.total, bob.searched), (1, 2));
+
+        // 有加密的行：講清楚，不是 0 筆。
+        std::fs::write(&path, format!("{rows}\nenil1.abcd1234.xxxx")).unwrap();
+        let err = search_file(&path, "八點").err();
+        std::fs::remove_file(&path).unwrap();
+        assert!(err.is_some_and(|e| e.contains("已加密")));
+        assert!(encrypted("enil2.k.x") && !encrypted("enil.k") && !encrypted("enilx.k") && !encrypted("壞掉的一行"));
     }
 }
