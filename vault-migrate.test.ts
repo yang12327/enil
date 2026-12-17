@@ -35,7 +35,7 @@ if (process.env.ENIL_TEST_RING) {
         process.kill(process.pid, "SIGKILL");
       }
       // fail：「函式 檔名」，那個檔的那一步丟錯
-      if (fail && name === fail.split(" ")[0] && basename(String(args[0])) === fail.split(" ")[1]) throw Object.assign(new Error("假的硬碟滿"), { code: "ENOSPC" });
+      if (fail && name === fail.split(" ")[0] && [args[0], name === "renameSync" ? args[1] : undefined].some((a) => a !== undefined && basename(String(a)) === fail.split(" ")[1])) throw Object.assign(new Error("假的硬碟滿"), { code: "ENOSPC" });
       return real(...args);
     };
   }
@@ -479,15 +479,37 @@ async function test() {
       assert.equal(cfg(b).on, false);
     });
 
+    for (const [fail, what] of [["writeFileSync state.json.tmp", "state.json"], ["renameSync vault.json", "vault.json"]]) {
+      await check(`關閉的最後一步（${what}）失敗：說哪些已解回、哪步沒完成，維持開著`, async () => {
+        const b = await opened();
+        const r = await cli(b, ["disable"], [[/輸入 disable 繼續/, "disable"]], { ENIL_TEST_FAIL: fail });
+        assert.equal(r.code, 1, r.text);
+        assert.equal(cfg(b).on, true);
+        assert.match(r.text, /已解回[^\n]*archive\.jsonl/);
+        assert.match(r.text, new RegExp(`沒完成[^\\n]*${what.replace(".", "\\.")}`));
+        assert.match(r.text, /再執行一次 disable/);
+        await ok(b, "off");
+        assert.equal(cfg(b).on, false);
+      });
+    }
+
+    await check("關閉後清 state.enc 失敗：說已關閉、清理沒完成", async () => {
+      const b = await opened();
+      const r = await cli(b, ["disable"], [[/輸入 disable 繼續/, "disable"]], { ENIL_TEST_FAIL: "rmSync state.enc" });
+      assert.equal(cfg(b).on, false);
+      assert.match(r.text, /已經關閉/);
+      assert.match(r.text, /清理沒完成[^\n]*state\.enc/);
+      assert.doesNotMatch(r.text, /還開著/);
+    });
+
     await check("匯入批次的第一行解不開：備份留著；只改對應的照刪", async () => {
       const b = await opened();
-      const [head, ...rest] = readFileSync(b.at(join("imports", "a.jsonl")), "utf8").split("\n");
+      const [, ...rest] = readFileSync(b.at(join("imports", "a.jsonl")), "utf8").split("\n");
       writeFileSync(b.at(join("imports", "a.jsonl")), [other.seal("import", HEAD), ...rest].join("\n"));
       writeFileSync(b.at("vault.json"), JSON.stringify({ ...cfg(b), plainBoot: "上一次開機" }));
       await ok(b, "finish");
       assert(existsSync(b.at(join("imports", "a.jsonl.plain-backup"))), "第一行壞了，整批讀不了，明文是唯一能救的");
       assert(!existsSync(b.at(join("imports", "removed", "b.jsonl.plain-backup"))));
-      void head;
     });
 
     await check("真的刪掉一批時備份刪不掉：正式檔留著，重試就刪乾淨", async () => {

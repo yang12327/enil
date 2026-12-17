@@ -968,8 +968,27 @@ async function test() {
       a.start({ ENIL_TEST_RING_MS: "700" });
       await a.until("開始聽", () => a.out().includes("👂"));
       await a.until("拿到鑰匙", () => a.state().vault?.status === "ok");
-      await a.ask({ cmd: "importDelete", import: "zz" }).catch(() => undefined);
+      const r = await a.request({ cmd: "importDelete", import: "zz" });
+      assert(r.ok, r.error);
       assert(!readFileSync(a.at("archive.jsonl"), "utf8").includes("又一則舊版明文"), "還沒補完就動了批次");
+      for (const f of ["imports/removed/zz.jsonl", "imports/removed/zz.jsonl.plain-backup"]) assert(!existsSync(a.at(f)), f);
+    });
+  }
+  {
+    const all = span(1, last, now - HOUR, 3);
+    const a = account({ messages: all }, all, [], "keyring");
+    await check("補加密卡在保管處：批次指令有限等待、超時不執行；補加密停下後照常登入", a, async () => {
+      writeFileSync(a.at("archive.jsonl"), readFileSync(a.at("archive.jsonl"), "utf8") + JSON.stringify({ id: "8", chat: c(1), text: "又一則舊版明文", time: 8 }) + "\n");
+      mkdirSync(a.at("imports/removed"), { recursive: true });
+      writeFileSync(a.at("imports/removed/zz.jsonl"), '{"id":"zz"}\n');
+      a.start({ ENIL_TEST_RING_MS: "1500", ENIL_TEST_MIGRATION_WAIT_MS: "200", ENIL_TEST_KEY_WAIT_MS: "400" });
+      await a.until("拿到鑰匙", () => a.state().vault?.status === "ok");
+      const r = await a.request({ cmd: "importDelete", import: "zz" });
+      assert.match(r.error ?? "", /正在補轉/);
+      assert.equal((await a.ask({ cmd: "login" })).status, "starting");
+      await a.until("登入", () => a.log().includes("list"));
+      assert.match(a.out(), /保管處[^\n]*沒有回應/);
+      assert(existsSync(a.at("imports/removed/zz.jsonl")), "超時的指令不能事後再執行");
     });
   }
   {
