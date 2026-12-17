@@ -25,6 +25,9 @@ export interface Chat {
   avatar?: string;
 }
 
+/** 某則訊息在伺服器上的位置，往前翻頁用。 */
+export interface Anchor { messageId: string; deliveredTime: number }
+
 export interface Msg {
   id: string;
   chat: string;
@@ -344,6 +347,8 @@ export class Line {
   /** mid → 大頭貼在 CDN 上的路徑（picturePath）。跟名字同一趟 getContacts 拿到的。 */
   #pictures = new Map<string, string>();
   #anchors = new Map<string, any>();
+  /** 上次拿清單時的未讀數與類型，全部的聊天室都有。 */
+  #boxes = new Map<string, { unread: number; type: ChatType }>();
   // 下載要用 raw 的 chunks / contentMetadata，轉成 Msg 之後就沒了，所以留一份。
   #raw = new Map<string, any>();
   me!: { mid: string; displayName: string };
@@ -397,7 +402,10 @@ export class Line {
     const live = boxes.filter((b) =>
       b.lastDeliveredMessageId?.messageId || Number(b.unreadCount ?? 0) > 0
     );
-    for (const b of live) this.#anchors.set(b.id, b.lastDeliveredMessageId);
+    for (const b of live) {
+      this.#anchors.set(b.id, b.lastDeliveredMessageId);
+      this.#boxes.set(b.id, { unread: Number(b.unreadCount ?? 0), type: String(b.midType) as ChatType });
+    }
 
     // 伺服器照 chat id 排，不是照時間。
     live.sort((a, b) =>
@@ -420,6 +428,36 @@ export class Line {
       c.avatar = await this.#avatarOf(c.mid);
     }));
     return out;
+  }
+
+  /** 每個聊天室最後一則的位置，新的在前。是 chats() 拿過的全部，不受它的 limit 影響；這裡不發請求。 */
+  latest(): { mid: string; time: number; anchor: Anchor; unread: number; type: ChatType }[] {
+    return [...this.#anchors].flatMap(([mid, a]) => {
+      const time = Number(a?.deliveredTime ?? 0);
+      return a?.messageId && time ? [{
+        mid, time, anchor: { messageId: String(a.messageId), deliveredTime: time },
+        ...(this.#boxes.get(mid) ?? { unread: 0, type: "GROUP" as const }),
+      }] : [];
+    }).sort((a, b) => b.time - a.time);
+  }
+
+  /**
+   * 某個位置之前的一頁，舊到新。離線補抓用：位置可以存檔，重開後接著翻。
+   * 跟 history() 不同，不抓圖、不抓大頭貼，也不佔原始資料的快取（會把使用者正要下載的擠掉）。
+   */
+  async older(chatMid: string, from: Anchor, count: number): Promise<{ msgs: Msg[]; next?: Anchor }> {
+    const raw = await this.#previous(chatMid, { deliveredTime: from.deliveredTime, messageId: BigInt(from.messageId) }, count);
+    const msgs = await Promise.all(raw.map((m) => this.#toMsg(m, false)));
+    const last = raw[raw.length - 1]; // 新到舊，最後一個最舊
+    const next = last && String(last.id) !== from.messageId
+      ? { messageId: String(last.id), deliveredTime: Number(last.deliveredTime ?? last.createdTime ?? 0) }
+      : undefined;
+    return { msgs: msgs.reverse(), next };
+  }
+
+  async nameOf(mid: string): Promise<string> {
+    await this.#resolveNames([mid], [""]);
+    return this.#names.get(mid) ?? mid.slice(0, 10);
   }
 
   /** 伺服器給過的某則訊息的時間（Msg.time）。沒看過就是 undefined。 */
@@ -450,19 +488,7 @@ export class Line {
       anchor = this.#anchors.get(chatMid);
     }
     if (!anchor) return [];
-    // 錨點必須是真的 lastDeliveredMessageId，隨便給 0 或 MAX_SAFE 都回 0 則。
-    const raw: any[] = await this.#base.talk.getPreviousMessagesV2WithRequest({
-      request: {
-        messageBoxId: chatMid,
-        endMessageId: anchor,
-        messagesCount: count,
-        withReadCount: true,
-        receivedOnly: false,
-        lastOpRevision: 0,
-      },
-      syncReason: "INTERNAL",
-    });
-    await this.#resolveNames(raw.map((m) => m.from), raw.map(() => "USER"));
+    const raw = await this.#previous(chatMid, anchor, count);
     const out = await Promise.all(raw.map((m) => this.#toMsg(m)));
 
     // 圖片縮圖在這裡就抓好，直接把路徑放進 Msg。
@@ -497,6 +523,24 @@ export class Line {
     for (const m of out) m.fromAvatar = avatars.get(m.from);
 
     return out.reverse(); // 回傳是新到舊
+  }
+
+  /** 錨點之前（含錨點）的 count 則，新到舊。 */
+  async #previous(chatMid: string, anchor: any, count: number): Promise<any[]> {
+    // 錨點必須是真的 lastDeliveredMessageId，隨便給 0 或 MAX_SAFE 都回 0 則。
+    const raw: any[] = await this.#base.talk.getPreviousMessagesV2WithRequest({
+      request: {
+        messageBoxId: chatMid,
+        endMessageId: anchor,
+        messagesCount: count,
+        withReadCount: true,
+        receivedOnly: false,
+        lastOpRevision: 0,
+      },
+      syncReason: "INTERNAL",
+    });
+    await this.#resolveNames(raw.map((m) => m.from), raw.map(() => "USER"));
+    return raw;
   }
 
   /**
@@ -1144,7 +1188,7 @@ export class Line {
     }
   }
 
-  async #toMsg(raw: any): Promise<Msg> {
+  async #toMsg(raw: any, cache = true): Promise<Msg> {
     let text: string = raw.text ?? "";
     let decryptFailed = false;
     if (raw.chunks?.length) {
@@ -1155,7 +1199,7 @@ export class Line {
         decryptFailed = true;
       }
     }
-    this.#cacheRaw(raw);
+    if (cache) this.#cacheRaw(raw);
     const contentType = String(raw.contentType ?? "NONE");
     const size = Number(raw.contentMetadata?.FILE_SIZE ?? 0);
     const altText = raw.contentMetadata?.ALT_TEXT as string | undefined;

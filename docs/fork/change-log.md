@@ -9,6 +9,20 @@
 - `vault-store.ts` 用到 `node:sqlite`（只借檔案鎖），要 Node 22.13 以上。只有 `vault-cli.ts` 會載入。
 - 驗證：自動測試在三個平台跑；Windows 的終端機實際操作過匯出、匯入、取消、產生密碼，並匯入到真的認證管理員。
 
+## 2026-12-18　長時間離線後的補抓
+
+- 新增 `catchup.ts` 與測試，`daemon.ts`、`line.ts` 接上（可送回主倉庫）。`state.json` 多一個 `missing`，其他格式沒有改。
+- 原本只看最近 24 小時有動靜的聊天室，每個只補 10 則；現在停幾天都補到上次收到的那則為止。
+- 審查後修正：登入後馬上斷電、存檔寫失敗、同一時間的訊息、暫時讀不到、一直失敗的聊天室、補抓途中的編輯、
+  剛到的訊息不提醒、第 51 名以後的聊天室（含未讀數）、第一次使用前就有的訊息、清單很慢時對帳重疊。新增 `daemon.test.ts`：真的啟動 daemon，登入換成假的。
+- 驗證：Windows 11、Node 24，用假的 LINE 連線，新舊 daemon 各跑一次比對。沒有登入 LINE。
+
+## 2026-12-18　自動檢查
+
+- 新增 `.github/workflows/test.yml`（fork 專用，不送回主倉庫）：每次推送在 Windows、macOS、Ubuntu 跑全部 `*.test.ts`，
+  另在 macOS、Ubuntu 跑 TUI 的 `cargo test`。不登入 LINE，不需要 secret。
+- `paths.test.ts` 占住檔案的等待改用 .NET 的 `Thread.Sleep`：`Start-Sleep` 第一次載入太慢，Windows 會偶爾不過。
+
 ## 2026-12-18　加密核心與鑰匙來源
 
 - 程式 commit：`b468e89`、`08d324e`、`db40559`（可送回主倉庫）。新增 `vault-format.ts`、`vault-store.ts` 與測試，還沒接上 daemon，使用者看不到變化。
