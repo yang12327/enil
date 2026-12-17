@@ -1,0 +1,59 @@
+# 只屬於這個 fork：送回主倉庫時不帶這個檔。
+# 只跑不碰 LINE 的測試，不登入、不啟動 daemon，也不需要任何 secret。
+name: 測試
+
+# 每個分支推送就跑，結果會掛在該 commit 上，PR 也看得到。不另外聽 pull_request，避免同一個 commit 跑兩次。
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  node:
+    name: daemon 與 CLI（${{ matrix.os }}）
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false # 一個平台壞了，另外兩個的結果照樣要看得到
+      matrix:
+        # macOS 用 Intel 機器：GitHub 的 ARM 機器（macos-latest）容量不足，排隊 15 分鐘就被取消
+        os: [windows-latest, macos-26-intel, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: 跑全部 *.test.ts
+        shell: bash
+        run: |
+          failed=()
+          for t in *.test.ts; do
+            echo "== $t"
+            npx tsx "$t" || failed+=("$t")
+          done
+          if (( ${#failed[@]} )); then echo "::error::沒過：${failed[*]}"; exit 1; fi
+
+  tui:
+    name: TUI（${{ matrix.os }}）
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26-intel, ubuntu-latest] # TUI 走 unix socket，Windows 不能編
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: cargo test --locked
+        working-directory: tui
