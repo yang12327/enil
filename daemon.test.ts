@@ -685,16 +685,27 @@ async function test() {
     await a.until("登入", () => a.state().login?.status === "ok" && listed() > n);
   };
   const minute = (t: number) => Math.floor(t / 60_000) * 60_000;
-  /** 像網頁一樣分段傳上去，回傳 upload 的 id。傳的時候狀態目錄不能多出任何檔。 */
+  /**
+   * 像網頁一樣分段傳上去，回傳 upload 的 id。傳的內容不能寫進任何檔。
+   * 不比整個資料夾有哪些檔：登入後 daemon 自己還會在背景寫事件統計、補抓紀錄、狀態，什麼時候寫完看機器快慢。
+   */
   const upload = async (a: Account, path: string) => {
     const bytes = readFileSync(path);
-    const files = () => (readdirSync(a.dir, { recursive: true }) as string[]).filter((f) => !f.startsWith("world.json")).sort();
-    const before = files();
+    // 檔案裡的每一則（時間、名字、內容那幾行）
+    const rows = bytes.toString("utf8").split(/\r?\n/).filter((l) => l.includes("\t")).map((l) => Buffer.from(l));
+    // 暫存檔可能在列出來之後就換名了，讀不到的略過
+    const leaked = () => (readdirSync(a.dir, { recursive: true }) as string[]).filter((f) => {
+      if (f.startsWith("world.json")) return false;
+      try { const b = readFileSync(join(a.dir, f)); return rows.some((r) => b.includes(r)); } catch { return false; }
+    }).sort();
+    const before = leaked();
+    const hadImports = existsSync(a.at("imports"));
     const s = await a.ask({ cmd: "importUploadStart", name: "聊天.txt", size: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") });
     for (let at = 0; at < bytes.length; at += s.chunk) {
       await a.ask({ cmd: "importUploadChunk", upload: s.upload, offset: at, b64: bytes.subarray(at, at + s.chunk).toString("base64") });
     }
-    assert.deepEqual(files(), before, "傳的時候不寫檔");
+    assert.deepEqual(leaked(), before, "傳的時候不寫檔：傳的內容不在任何檔裡");
+    assert.equal(existsSync(a.at("imports")), hadImports, "傳的時候不寫檔：沒有建 imports");
     return s.upload as string;
   };
   {
