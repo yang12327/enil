@@ -119,7 +119,7 @@ linejs 3.4.2 會自己重連一般的斷線（記成 `LegyPusherError`，4 秒�
 
 ## 加密（vault.ts）
 
-- 讀寫 `archive.jsonl`、`storage.json`、`catchup.json`、`state.enc` 一律走 `seal()`／`openText()`，不要自己開檔。
+- 讀寫 `archive.jsonl`、`imports/`、`storage.json`、`catchup.json`、`state.enc` 一律走 `seal()`／`openText()`，不要自己開檔。
   沒開加密時原樣交回；該有鑰匙卻沒有就丟 `VaultError`。**不能接住它當成「沒有資料」** ——
   憑證讀不到會變成沒登入過而去產 QR，存檔讀不到會變成找不到。socket 的錯誤回應會帶 `code`（`vault-locked` 等）。
 - daemon 沒有鑰匙時 socket 與 `state` 照開，但不登入、不寫檔，一直重試；拿到才 `restore()`。
@@ -148,6 +148,24 @@ linejs 只把新訊息（`message`）和編輯（`message:edit`）包成事件�
 
 `history` 要帶 `withReadCount: true` 才有已讀數。表情在 `raw.reactions`，沒有
 `predefinedReactionType` 的是自訂／付費回應，記成 `OTHER`。
+
+## 匯入的訊息（2026-12-18）
+
+官方 LINE 匯出的 txt 沒有訊息編號，時間只到分鐘。所以**存的時候全部存，看的時候才去掉重複**：
+一批一個檔放 `imports/`，`import-merge.ts` 每次拿同一分鐘、同一個人、同樣內容的「次數」來比。
+匯入時就把重複的丟掉會簡單很多，但撤回那一批時，別批重疊的訊息會跟著不見。
+
+- 不寫進 `archive.jsonl`：別人在追蹤它，補抓也靠它判斷收到哪裡。匯入的不走 `onIncoming`，`known`／`seen` 都不能有它。
+- 檔案第一行是說明（聊天室、誰是誰），後面只有時間、名字、內容。`from`、`id` 是讀的時候算的，所以改對應只換第一行。
+- LINE 當下給、存檔沒有的訊息也要一起比（`ChatView.serve`），否則往前翻到交界處會出現兩則。但它重開就沒了，
+  所以搜尋只看存檔和匯入的（`saved()`），跟聊天室裡看到的（`list()`）分開算，翻不翻頁結果都一樣。
+  存檔是編輯前的、LINE 給的是編輯後的：編輯後的只在 `list()` 那份跟匯入的比，跟存檔那則共用一個名額。
+- LINE 給的通話沒有秒數時，看不出是未接、無人接聽還是取消。一通最多抵掉一種結果，不然兩批不同的會一起不見。
+- 手動指定的人換聊天室後要不要留，只看現在的成員。存檔裡以前的發話者只能拿來推薦，不能證明人還在。
+- 壞掉的一批要略過並講出來，不能整個丟錯：別的聊天室不該跟著不能用。錯誤不附原文，`JSON.parse` 的錯誤會帶一段內容。
+- 人手動指定的對應記在 `given`，空字串是「指定不要對」；沒有它的話，取消過的對應下次會自己接回去。
+- 社群裡自己的代號是另一個，同名不能證明是自己，所以不自動對。
+- 一個聊天室的合併結果留在記憶體，新訊息進來只重算那一分鐘。
 
 ## 自動化的邊界
 
@@ -202,7 +220,7 @@ for t in *.test.ts; do npx tsx $t; done    # 不碰 LINE；daemon.test.ts 會啟
   `--follow` 登記在 `followers`，不走 `subscribe`：它含 OpenChat，舊的訂閱者不該突然收到。
   它從加上這功能的那天開始累積，補不回過去。
   `history` 在伺服器給不滿時從這裡補更舊的（`archive.ts`，標 `archived: true`）。
-  所以 `line.history` 遇到認不得的 `before`（archive 來的）要回空陣列，不能退回最新錨點 ——
+  所以 `line.history` 遇到認不得的 `before`（archive 或匯入來的）要回空陣列，不能退回最新錨點 ——
   那會把最新一頁當成「更舊的」再給一次。
   憑證本來在 CWD 的
   `./storage.json`，換個目錄啟動就會重掃 QR 並 rotate 掉舊憑證，所以搬進來了；

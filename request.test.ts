@@ -8,8 +8,9 @@ for (const remote of [true, false]) {
     assert.throws(() => checkCommand(cmd, remote), /cmd 要是字串/);
   }
   checkCommand("search", remote);
+  checkCommand("importedChats", remote);
 }
-for (const cmd of ["login", "archive", "unlock", "export-key"]) {
+for (const cmd of ["login", "archive", "unlock", "export-key", "imports", "importPreview", "importRun", "importRemove"]) {
   assert.throws(() => checkCommand(cmd, true), /不能從遠端用/);
   checkCommand(cmd, false);
 }

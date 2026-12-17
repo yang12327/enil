@@ -8,6 +8,14 @@
 - 沒開加密的人沒有變化。`vault.json` 多兩個可省略的欄位：`acceptSameDisk`、`plainBoot`。socket 多 `export-key`，TUI 的心跳多 `sealed`。
 - 審查後修正：提醒讀不到不當成空的；還有解不開的內容就不關；重跑 enable 時在本機匯出鑰匙；中斷留下的暫存檔與明文 state.json 會列出並清掉；指令與 daemon 互斥，daemon 占到 socket 才讀檔，補加密完才登入；匯入的批次也留明文備份。
 - 驗證：三個平台的自動測試，開啟與關閉的每一步都強制結束過一次；五萬則在 Windows 約 2 秒；Windows 終端機用開機密碼走過整套；舊版實際讀過關閉後的資料。沒有登入 LINE，沒有測真的斷電與重開機。
+## 2026-12-18　匯入聊天記錄
+
+- feat commit 可送回主倉庫。新增 `imports.ts`、`import-merge.ts` 與測試；CLI 的 `import` 系列指令，daemon 的 `importPreview` 等八個指令。
+- 匯入的存在 `imports/`，`archive.jsonl` 的內容與格式沒有改。`search`、`history`、`squareRead` 會包含匯入的，標 `imported`。
+- 修正：往前翻頁時，同一時刻有多則訊息會漏或重複；起點找不到時改回錯誤，不再當成翻到底。
+- 審查後修正：翻頁不影響搜尋結果、收回與通話分開算、換聊天室只留現在成員的手動對應、預覽不抓大頭貼、壞掉的一批不影響其他聊天室。
+- 接上加密：開著時 `imports/` 逐行加密，拿不到鑰匙時匯入相關指令先說原因。沒開時格式不變。既有的檔案還不會跟著開關轉換。
+- 驗證：Windows 11、Node 24，用假的 LINE 連線和編造的對話，含 40 萬則與匯入途中強制結束。沒有登入 LINE。
 
 ## 2026-12-18　加密接上 daemon（第一步：能讀寫、能解鎖）
 

@@ -21,8 +21,10 @@ import { callerOf, type Chat, type ChatEvent, Line, type Msg } from "./line.js";
 import { NeedsQrLogin } from "./login.js";
 import { Backlog, type Last, type Latest, type Missing, within } from "./catchup.js";
 import { APNS_FILE, CATCHUP_FILE, expandHome, IS_WINDOWS, listenAlone, MEDIA_DIR, PUSH_DEVICES_FILE, REMOTE_TOKEN_FILE, sockPaths, STATE_DIR } from "./paths.js";
-import { appendArchive, archiveLines, olderFrom, readArchive, timeIn, unreadableLines } from "./archive.js";
-import { archiveFrom, searchArchive } from "./search.js";
+import { appendArchive, archiveLines, cleanBatches, readArchive, roomOf, unreadableLines } from "./archive.js";
+import { historyPage } from "./import-merge.js";
+import { deleteImport, editImport, importedChats, importedLines, importedView, isImportedChat, listImports, missingImports, moveImport, previewImport, runImport, withImports } from "./imports.js";
+import { archiveFrom, latest, searchArchive } from "./search.js";
 import { checkCommand } from "./request.js";
 import { loadVip, saveVip, stateHidden, writeStateFile } from "./state-file.js";
 import { exportHeld, openVault, remembered, requireVault, vaultState } from "./vault.js";
@@ -160,7 +162,7 @@ function clearQr() {
 // ------------------------------------------------------------------ 指令
 
 /** 這一版多了哪些功能，用戶端靠它決定要不要顯示，不必試了再猜錯誤文字。只在 state 的回應裡，不寫進 state.json。 */
-const FEATURES = ["search", "archive", "squareChats", "official"];
+const FEATURES = ["search", "archive", "squareChats", "official", "import"];
 
 /** 從存檔找不到東西、而存檔又有解不開的行：不能當成真的沒有。 */
 function sure<T>(found: T[]): T[] {
@@ -240,35 +242,52 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
     if (!chat.startsWith("m")) throw new Error("缺 chat（squareChatMid，m 開頭）");
     const recent = await line.squareRecent(chat);
     const before = req.before === undefined ? undefined : String(req.before);
-    return sure(squarePage(readArchive(), recent, chat, req.count ?? 20, before, (id) => line.timeOf(id) !== undefined));
+    const lines = readArchive();
+    const view = importedView(chat);
+    view?.serve(recent);
+    return sure(squarePage(view ? view.sync(lines).list() : latest(lines), recent, chat, req.count ?? 20, before, (id) => line.timeOf(id) !== undefined));
   },
   async history(line, req) {
     if (!req.chat) throw new Error("缺 chat");
+    const chat = String(req.chat);
     const count = req.count ?? 20;
-    const msgs = await line.history(req.chat, count, req.before);
+    const separate = isImportedChat(chat);
+    const msgs = separate ? [] : await line.history(chat, count, req.before);
     // 往前翻頁不該動已讀狀態。標已讀只看伺服器給的，下面 archive 補的不算。
-    if (req.markRead && !req.before) {
+    if (req.markRead && !req.before && !separate) {
       // 打開某聊天室就等於看過了。讀不到歷史的聊天室也要能清未讀，
       // 所以 lastMessageId 交給 line.markRead 用錨點決定。
-      await line.markRead(req.chat, msgs.length ? msgs[msgs.length - 1].id : undefined);
-      const chat = state.chats.find((c) => c.mid === req.chat);
-      if (chat) { chat.unread = 0; writeState(); }
+      await line.markRead(chat, msgs.length ? msgs[msgs.length - 1].id : undefined);
+      const row = state.chats.find((c) => c.mid === chat);
+      if (row) { row.unread = 0; writeState(); }
     }
     // 伺服器給不滿（只留約兩週、或翻到底了）：從自己存的 archive 補更舊的。
-    if (msgs.length >= count) return msgs;
+    // 有匯入的聊天室，落在這一頁期間的也要一起給。
+    const view = importedView(chat);
+    if (msgs.length >= count && !view) return msgs;
+    view?.serve(msgs);
+    const before = req.before === undefined ? undefined : String(req.before);
     const lines = archiveLines();
-    const edge = msgs.length ? msgs[0].time
-      : req.before ? line.timeOf(String(req.before)) ?? timeIn(lines, String(req.before))
-      : Number.MAX_SAFE_INTEGER;
-    if (edge === undefined) return sure(msgs); // 錨點哪裡都找不到，不知道從哪裡往前
-    return sure([...olderFrom(lines, req.chat, edge, count - msgs.length, new Set(msgs.map((m) => m.id))), ...msgs]);
+    return sure(historyPage(view ? view.sync(lines).list() : roomOf(lines, chat), msgs, count, before, line.timeOf(before ?? "")));
   },
   async search(_line, req) {
-    return { ...searchArchive(readArchive(), String(req.query ?? ""), req.chat, req.limit), unreadable: unreadableLines() || undefined };
+    return { ...searchArchive(withImports(readArchive(), req.chat), String(req.query ?? ""), req.chat, req.limit), unreadable: unreadableLines() || undefined };
   },
   async archive(_line, req) {
-    return { lines: archiveFrom(readArchive(), req.chat, req.since), unreadable: unreadableLines() || undefined };
+    const lines = readArchive();
+    const own = archiveFrom(lines, req.chat, req.since);
+    return { lines: req.imported ? [...own, ...importedLines(lines, req.chat, req.since)] : own, unreadable: unreadableLines() || undefined };
   },
+  // 匯入官方 LINE 的 txt，見 imports.ts。預覽不寫任何檔案。
+  importPreview: previewImport,
+  importRun: runImport,
+  importEdit: editImport,
+  async imports() { return listImports(); },
+  importRemove: (_line, req) => moveImport(req.import, true),
+  importRestore: (_line, req) => moveImport(req.import, false),
+  importDelete: (_line, req) => deleteImport(req.import),
+  /** 「另外放」的聊天室。readOnly：不能對它傳訊息。 */
+  async importedChats() { return importedChats(); },
   async download(line, req) {
     // 用 messageId 而不是 id：請求信封本身有一個對帳用的 id，
     // 兩個都叫 id 會互相覆蓋，回應就對不回原本的請求。
@@ -960,7 +979,10 @@ const sha = (s: string) => createHash("sha256").update(s).digest();
 // 先雜湊再比：timingSafeEqual 要兩邊等長，而且長度本身也不該漏出去。
 const tokenOk = (t: unknown) => typeof t === "string" && timingSafeEqual(sha(t), sha(REMOTE_TOKEN));
 
-const NO_SESSION = new Set(["state", "login", "unlock", "export-key", "file", "push-register", "vip", "search", "archive"]);
+const NO_SESSION = new Set(["state", "login", "unlock", "export-key", "file", "push-register", "vip", "search", "archive", "imports", "importRemove", "importRestore", "importDelete", "importedChats"]);
+
+/** 回應裡有匯入訊息的指令。 */
+const WITH_IMPORTS = new Set(["history", "squareRead", "search"]);
 
 const onConn = (remote: boolean) => (sock: Socket) => {
   let authed = !remote;
@@ -1005,13 +1027,17 @@ const onConn = (remote: boolean) => (sock: Socket) => {
         }
         const handler = handlers[req.cmd];
         if (!handler) throw new Error(`不認得的指令：${req.cmd}`);
-        // state 在登入前就能查（UI 靠它顯示 QR）；file、push-register、vip、search、archive 不碰 LINE；其餘指令要有 session。
+        if (req.cmd.startsWith("send") && isImportedChat(req.chat)) throw new Error("這是匯入的聊天室，不能傳訊息");
+        // state 在登入前就能查（UI 靠它顯示 QR）；file、push-register、vip、search、archive、大部分 import 不碰 LINE；其餘指令要有 session。
         if (!NO_SESSION.has(req.cmd) && !line) {
           requireVault();
           throw new Error("還沒登入");
         }
         // id 原樣回傳：呼叫端同時發多筆時才不會把回應對錯請求。
-        reply = JSON.stringify({ ok: true, id: reqId, data: await handler(line!, req) });
+        const data = await handler(line!, req);
+        // 有一批匯入的讀不了：照樣給其他的，但要講少了哪一批。
+        const missing = WITH_IMPORTS.has(req.cmd) || (req.cmd === "archive" && req.imported) ? missingImports(req.chat) : [];
+        reply = JSON.stringify({ ok: true, id: reqId, data, ...(missing.length && { missingImports: missing }) });
       } catch (err) {
         const code = err instanceof VaultError ? `vault-${err.code}` : undefined;
         reply = JSON.stringify({ ok: false, id: reqId, error: (err as Error)?.message ?? String(err), code });
@@ -1050,6 +1076,7 @@ const showLocked = () => { state.login = { status: "idle", error: vaultState().e
 if (vaultState().error) showLocked();
 else restore();
 clearQr();
+cleanBatches();
 writeState();
 
 // 心跳。state.json 的 updatedAt 是消費者判斷「daemon 還活著」的唯一依據

@@ -55,6 +55,7 @@ if (op) {
     if (!readVault()) await createVault((process.env.ENIL_TEST_STORE ?? "keyring") as any, { passphrase: pass, acceptSameDisk: true });
     out = await turnOn(pass);
   } else if (op === "off") out = await turnOff(pass);
+  else if (op === "delete") (await import("./archive.js")).deleteBatch(process.argv[3]);
   else {
     const failed = await openVault({ passphrase: pass, remember: false });
     if (failed) throw failed;
@@ -124,9 +125,9 @@ async function test() {
   const leaks = (b: Box, text: string) => all(b).filter((f) => !f.includes("plain-backup") && readFileSync(f).includes(text)).map((f) => basename(f));
 
   const env = (b: Box, extra: object = {}) => ({ ...process.env, ENIL_STATE_DIR: b.dir, ENIL_TEST_RING: `${b.dir}.ring`, NODE_NO_WARNINGS: "1", ...extra });
-  function run(b: Box, what: string, extra: object = {}) {
+  function run(b: Box, what: string, extra: object = {}, args: string[] = []) {
     return new Promise<{ killed: boolean; code: number | null; text: string; ms: number; out: any }>((done) => {
-      const p = spawn(process.execPath, ["--import", "tsx", import.meta.filename, what], { cwd: import.meta.dirname, env: env(b, extra) });
+      const p = spawn(process.execPath, ["--import", "tsx", import.meta.filename, what, ...args], { cwd: import.meta.dirname, env: env(b, extra) });
       let text = "";
       for (const s of [p.stdout, p.stderr]) s.setEncoding("utf8").on("data", (d) => { text += d; });
       p.on("close", (code, signal) => {
@@ -461,6 +462,16 @@ async function test() {
       writeFileSync(b.at("vault.json"), JSON.stringify({ ...cfg(b), plainBoot: "上一次開機" }));
       await ok(b, "finish");
       assert.deepEqual(left(), []);
+    });
+
+    await check("真的刪掉一批：它的明文備份也刪，別批的不碰", async () => {
+      const b = await opened();
+      writeFileSync(b.at(join("imports", "removed", "bb.jsonl.plain-backup")), "別批");
+      writeFileSync(b.at(join("imports", "b.jsonl.plain-backup-1234567890123")), "同一批，撤回前留的");
+      assert.equal((await run(b, "delete", {}, ["b"])).code, 0);
+      assert(!existsSync(b.at(join("imports", "removed", "b.jsonl"))));
+      assert.deepEqual(readdirSync(b.at("imports"), { recursive: true }).map(String).filter((f) => f.includes("plain-backup")).map((f) => basename(f)).sort(),
+        ["a.jsonl.plain-backup", "bb.jsonl.plain-backup"]);
     });
 
     await check("匯入的其中一個資料夾列不出來：另一個照常處理", async () => {
