@@ -94,6 +94,17 @@ struct MsgSearch {
     enter: bool,
 }
 
+impl MsgSearch {
+    /// 收下 query 的結果。同一個詞的下一批可能插進了新訊息，選取要跟著原本那一則，不是停在第幾筆。
+    fn accept(&mut self, query: String, found: archive::Found) {
+        let same = self.shown == query;
+        let picked = self.found.hits.get(self.pick).filter(|_| same);
+        let at = picked.and_then(|p| found.hits.iter().position(|h| h.id == p.id));
+        self.pick = at.unwrap_or(self.pick).min(found.hits.len().saturating_sub(1));
+        (self.found, self.shown) = (found, query);
+    }
+}
+
 /// 一次跟 daemon 要幾筆搜尋結果。
 const MSG_SEARCH_PAGE: usize = 200;
 /// 游標離已經拿到的最後一筆剩這麼多就先要下一批，捲到底時才不會頓一下。
@@ -1443,8 +1454,7 @@ impl App {
                 ms.waiting = false;
                 // 只是要下一批卻失敗的話，留著已經拿到的。
                 if found.error.is_none() || ms.shown != query || ms.found.hits.is_empty() {
-                    ms.pick = ms.pick.min(found.hits.len().saturating_sub(1));
-                    (ms.found, ms.shown) = (found, query);
+                    ms.accept(query, found);
                 }
                 if std::mem::take(&mut ms.enter) {
                     self.msg_search_enter();
@@ -4052,6 +4062,31 @@ mod tests {
         assert_eq!(human_size(900), "900 B");
         assert_eq!(human_size(347_566), "340 KB");
         assert_eq!(human_size(3 * 1024 * 1024), "3.0 MB");
+    }
+
+    #[test]
+    fn search_pick_follows_message() {
+        let found = |ids: &[&str]| archive::Found {
+            hits: ids
+                .iter()
+                .map(|id| archive::Hit { id: id.to_string(), chat: "c".into(), from_name: "a".into(), text: "x".into(), time: 0 })
+                .collect(),
+            total: ids.len(),
+            ..Default::default()
+        };
+        let mut ms = MsgSearch::default();
+        ms.accept("x".into(), found(&["3", "2", "1"]));
+        ms.pick = 1;
+        // 下一批回來時前面多了兩則新的：還是選著同一則。
+        ms.accept("x".into(), found(&["5", "4", "3", "2", "1", "0"]));
+        assert_eq!((ms.pick, ms.found.hits[ms.pick].id.as_str()), (3, "2"));
+        // 那一則不見了：留在原位，不超出範圍。
+        ms.accept("x".into(), found(&["5", "4"]));
+        assert_eq!(ms.pick, 1);
+        // 換了搜尋詞：從第一筆開始，不找上一個詞選的那則。
+        ms.pick = 0;
+        ms.accept("y".into(), found(&["6", "5"]));
+        assert_eq!(ms.pick, 0);
     }
 
     #[test]

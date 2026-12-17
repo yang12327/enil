@@ -11,6 +11,7 @@ use std::path::Path;
 
 #[derive(Clone, Debug)]
 pub struct Hit {
+    pub id: String,
     pub chat: String,
     pub from_name: String,
     pub text: String,
@@ -59,6 +60,7 @@ fn search_file(path: &Path, query: &str) -> Result<Found, String> {
 fn hit(m: &Value) -> Option<Hit> {
     let text = ["text", "flexText", "altText"].iter().map(|k| s(m, k)).find(|t| !t.is_empty())?;
     Some(Hit {
+        id: s(m, "id"),
         chat: s(m, "chat"),
         from_name: s(m, "fromName"),
         text: text.replace('\n', " "),
@@ -70,7 +72,11 @@ fn hit(m: &Value) -> Option<Hit> {
 /// 解得開的版本，時間用第一筆 —— 跟 daemon 的 archive.ts 同一套。
 fn load(path: &Path) -> Result<Vec<Hit>, String> {
     // 斷電留下的半行可能斷在一個中文字中間，不能因為那幾個位元組就整份讀不進來。
-    let raw = std::fs::read(path).unwrap_or_default();
+    let raw = match std::fs::read(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![], // 還沒有存檔
+        Err(e) => return Err(format!("存檔讀不了：{e}")),
+    };
     let raw = String::from_utf8_lossy(&raw);
     let mut at: HashMap<String, usize> = HashMap::new();
     let mut rows: Vec<Value> = Vec::new();
@@ -189,6 +195,10 @@ mod tests {
         let err = search_file(&path, "八點").err();
         std::fs::remove_file(&path).unwrap();
         assert!(err.is_some_and(|e| e.contains("已加密")));
+        // 還沒有存檔是 0 筆；有卻讀不了（這裡拿目錄當檔案）要講。
+        assert_eq!(search_file(&path, "八點").unwrap().total, 0);
+        let err = search_file(&std::env::temp_dir(), "八點").err();
+        assert!(err.is_some_and(|e| e.contains("存檔讀不了")));
         assert!(encrypted("enil2.k.x") && !encrypted("enil.k") && !encrypted("enilx.k") && !encrypted("壞掉的一行"));
     }
 }
