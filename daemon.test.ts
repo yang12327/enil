@@ -773,6 +773,25 @@ async function test() {
     });
   }
   {
+    const a = account({ messages: [] }, []);
+    await check("很長的中文請求，分兩次送、在一個字的中間切開，也不會變成亂碼", a, async () => {
+      await up(a);
+      const name = "中文指令".repeat(20_000);
+      const bytes = Buffer.from(JSON.stringify({ cmd: name }) + "\n");
+      const s = connect(/👂 (.+)\n/.exec(a.out())![1].trim());
+      await once(s, "connect");
+      let got = "";
+      s.setEncoding("utf8"); // 收回應時一樣會切到字
+      s.on("data", (d) => got += d);
+      s.write(bytes.subarray(0, 100_001)); // 一個中文字 3 bytes，從字中間切
+      await sleep(100);
+      s.write(bytes.subarray(100_001));
+      await a.until("回應", () => got.includes("\n"));
+      s.destroy();
+      assert.equal(JSON.parse(got).error, `不認得的指令：${name}`);
+    });
+  }
+  {
     const u = people(4);
     const base = minute(now - 3 * HOUR);
     const [had, unsaved, newest] = [[10, "好"], [30, "好"], [90, "最新"]].map(([sec, text]) => msg(1, base + Number(sec) * 1000, { chat: u, text: String(text) }));

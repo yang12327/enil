@@ -1000,6 +1000,7 @@ const WITH_IMPORTS = new Set(["history", "squareRead", "search"]);
 const onConn = (remote: boolean) => (sock: Socket) => {
   let authed = !remote;
   let buf = "";
+  sock.setEncoding("utf8"); // 一個字可能被切在兩段之間，要等湊齊再變成文字
   sock.on("data", async (chunk) => {
     buf += chunk;
     let nl: number;
