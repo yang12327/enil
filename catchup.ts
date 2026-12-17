@@ -5,6 +5,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import type { Anchor, Msg } from "./line.js";
 import { replaceFile } from "./paths.js";
+import { openText, seal } from "./vault.js";
 
 /** 伺服器記的時間比訊息本身的時間晚一點點。交界處多看這麼多，已經有的由 id 擋掉。 */
 const SLACK_MS = 5_000;
@@ -86,7 +87,7 @@ export class Backlog {
   constructor(file: string) {
     this.#file = file;
     try {
-      const saved = JSON.parse(readFileSync(file, "utf8"));
+      const saved = JSON.parse(openText("catchup", readFileSync(file, "utf8")));
       const { gaps, missing, checked, offline } = saved;
       if (!Array.isArray(gaps) || !gaps.every((g) => typeof g?.chat === "string" && isTime(g.after) && isTime(g.to) && g.cursor?.messageId)
         || !Array.isArray(missing)
@@ -105,9 +106,9 @@ export class Backlog {
 
   #save() {
     try {
-      writeFileSync(`${this.#file}.tmp`, JSON.stringify({
+      writeFileSync(`${this.#file}.tmp`, seal("catchup", JSON.stringify({
         gaps: this.gaps, missing: this.missing, checked: this.#checked, offline: this.#offline && [...this.#offline],
-      }), { mode: 0o600 });
+      })), { mode: 0o600 });
       replaceFile(`${this.#file}.tmp`, this.#file);
     } catch (err) {
       console.warn("補抓進度沒存成：", (err as Error).message); // 記憶體裡的照樣繼續

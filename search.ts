@@ -2,11 +2,6 @@
 import { addVersion } from "./archive.js";
 import type { Msg } from "./line.js";
 
-/** 加密過的行（enil1.…）這一版還讀不懂。要講出來，不能當成壞掉的行跳過，變成「找不到」。 */
-function refuseEncrypted(line: string): void {
-  if (/^enil\d+\./.test(line)) throw new Error("部分存檔已加密，請更新 enil");
-}
-
 export interface Found {
   /** 符合的總數，可能比 messages 多 */
   total: number;
@@ -24,7 +19,6 @@ let parsed: { lines: readonly string[]; read: number; byId: Map<string, Msg> } |
 export function latest(lines: readonly string[]): Iterable<Msg> {
   if (parsed?.lines !== lines) parsed = { lines, read: 0, byId: new Map() };
   for (; parsed.read < lines.length; parsed.read++) {
-    refuseEncrypted(lines[parsed.read]);
     try { addVersion(parsed.byId, JSON.parse(lines[parsed.read])); } catch { /* 壞掉的一行 */ }
   }
   return parsed.byId.values();
@@ -52,7 +46,6 @@ export function searchArchive(lines: readonly string[], query: string, chat?: st
  * 所以會重送收過的行，也會有比 since 舊的，由接的人處理（見 SKILL.md）。
  */
 export function archiveFrom(lines: readonly string[], chat?: string, since?: number): readonly string[] {
-  lines.forEach(refuseEncrypted);
   const msg = (l: string): Partial<Msg> => { try { return JSON.parse(l) ?? {}; } catch { return {}; } };
   let out = lines;
   if (since !== undefined) {

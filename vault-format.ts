@@ -6,7 +6,7 @@
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomInt, scrypt, type ScryptOptions } from "node:crypto";
 
 /** 每種用途各有一把從主鑰分出來的鑰匙，A 檔的內容搬到 B 檔就解不開。「media」先保留給以後，別拿去用。 */
-const PURPOSES = ["archive", "import", "storage", "state"] as const;
+const PURPOSES = ["archive", "import", "storage", "state", "catchup"] as const;
 export type Purpose = (typeof PURPOSES)[number];
 
 const NONCE = 12;

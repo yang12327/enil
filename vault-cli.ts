@@ -2,35 +2,20 @@
 //
 //   npx tsx vault-cli.ts export-key <檔案>                  用自訂密碼匯出金鑰備份檔
 //   npx tsx vault-cli.ts import-key <檔案> [--store 來源]   換電腦或鑰匙不見時，從備份檔救回
+//   npx tsx vault-cli.ts unlock [--no-remember]             用開機密碼保管時，輸入密碼讓 daemon 解鎖
 //
 // 密碼只在終端機輸入，不顯示。不收指令參數、環境變數或管線：那些會留在歷史紀錄或程序清單。
 // 成功 exit 0，失敗 exit 1，用法不對 exit 2。
 import { existsSync, rmSync } from "node:fs";
-import { createServer } from "node:net";
-import { createInterface } from "node:readline";
-import { Writable } from "node:stream";
+import { connect, createServer } from "node:net";
 import { parseArgs } from "node:util";
 import { checkMatches, checkTarget, exportKey, importKey, importNotice, openBackup, readBackup } from "./vault-backup.js";
 import { checkPassphrase, suggestPassphrase } from "./vault-format.js";
-import { daemonAlive, expandHome, IS_WINDOWS, sockPaths, STATE_DIR } from "./paths.js";
+import { daemonAlive, expandHome, IS_WINDOWS, SOCK, sockPaths, STATE_DIR } from "./paths.js";
+import { ask, CANCELLED } from "./prompt.js";
 import { loadKey, probeHost, readVault, recommend, storeFrom, type StoreName } from "./vault-store.js";
 
-const USAGE = "用法：\n  export-key <檔案.enilkey>\n  import-key <檔案.enilkey> [--store keyring|systemd|passphrase]";
-
-/** 在終端機問一行。hidden：打的字不顯示。 */
-function ask(prompt: string, hidden = false): Promise<string> {
-  return new Promise((resolve, reject) => {
-    process.stdout.write(prompt);
-    const output = hidden ? new Writable({ write: (_c, _e, done) => done() }) : process.stdout;
-    const rl = createInterface({ input: process.stdin, output, terminal: true, historySize: 0 });
-    rl.on("close", () => reject(new Error("已取消"))); // Ctrl-C、Ctrl-D；已經回答的話這行沒作用
-    rl.once("line", (line) => {
-      resolve(line);
-      rl.close();
-      if (hidden) process.stdout.write("\n");
-    });
-  });
-}
+const USAGE = "用法：\n  export-key <檔案.enilkey>\n  import-key <檔案.enilkey> [--store keyring|systemd|passphrase]\n  unlock [--no-remember]";
 
 /**
  * 訂一組新密碼：輸入兩次，或直接按 Enter 產生一組。不合格就說明原因，重新問。
@@ -52,7 +37,7 @@ async function askNew(what: string): Promise<string> {
       checkPassphrase(passphrase, await ask("再輸入一次：", true));
       return passphrase;
     } catch (err) {
-      if ((err as Error).message === "已取消") throw err;
+      if ((err as Error).message === CANCELLED) throw err;
       console.log((err as Error).message);
     }
   }
@@ -108,19 +93,42 @@ async function runImport(file: string, flag?: string) {
   console.log(`已匯入，鑰匙放在 ${store}。`);
 }
 
+/** 密碼經本機 socket 交給 daemon。留在記憶體的檔案只在 Linux 有，daemon 回報實際有沒有留。 */
+async function runUnlock(remember: boolean) {
+  if (readVault()?.store !== "passphrase") throw new Error("這台不是用開機密碼保管鑰匙，不用解鎖");
+  if (!await daemonAlive()) throw new Error("daemon 沒在跑，請先啟動再解鎖");
+  const passphrase = await ask("開機密碼：", true);
+  const res = await new Promise<any>((resolve, reject) => {
+    let buf = "";
+    const sock = connect(SOCK, () => sock.write(JSON.stringify({ cmd: "unlock", passphrase, remember }) + "\n"));
+    sock.setEncoding("utf8").on("error", reject).on("data", (s) => {
+      buf += s;
+      if (buf.includes("\n")) { sock.destroy(); resolve(JSON.parse(buf)); }
+    });
+    sock.on("close", () => reject(new Error("跟 daemon 的連線斷了，不知道有沒有解鎖")));
+  });
+  if (!res.ok) throw new Error(res.error);
+  console.log(res.data.remembered ? "已解鎖。daemon 重開不用再輸入，重開機後要再輸入一次。" : "已解鎖。daemon 每次重開都要再輸入一次。");
+}
+
 try {
-  const { values, positionals: [cmd, file, ...extra] } = parseArgs({ allowPositionals: true, options: { store: { type: "string" } } });
-  if (!file || extra.length || !(cmd === "import-key" || (cmd === "export-key" && values.store === undefined))) {
+  const { values, positionals: [cmd, file, ...extra] } = parseArgs({ allowPositionals: true, options: { store: { type: "string" }, "no-remember": { type: "boolean" } } });
+  const { store, "no-remember": noRemember } = values;
+  const valid = cmd === "unlock" ? !file && !store
+    : file && !extra.length && !noRemember && (cmd === "import-key" || (cmd === "export-key" && store === undefined));
+  if (!valid) {
     console.error(USAGE);
     process.exitCode = 2;
   } else if (!process.stdin.isTTY) {
     throw new Error("要在終端機執行，密碼不能用管線送進來");
+  } else if (cmd === "unlock") {
+    await runUnlock(!noRemember);
   } else if (!(await import("node:module")).isBuiltin?.("node:sqlite")) {
     throw new Error("這個指令要 Node 22.13 以上"); // 上鎖才用得到，先擋下，不要等輸入完密碼才說
   } else if (cmd === "export-key") {
-    await runExport(expandHome(file));
+    await runExport(expandHome(file!));
   } else {
-    await withoutDaemon(() => runImport(expandHome(file), values.store));
+    await withoutDaemon(() => runImport(expandHome(file!), store));
   }
 } catch (err) {
   console.error((err as Error).message);
