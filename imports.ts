@@ -7,6 +7,7 @@ import { readFile, stat } from "node:fs/promises";
 import { basename } from "node:path";
 import { batchFiles, BrokenBatch, byPlace, deleteBatch, moveBatch, readArchive, readBatch, readBatchHead, writeBatch } from "./archive.js";
 import { ChatView, hoursOff, NO_MID } from "./import-merge.js";
+import { drop, uploaded } from "./import-upload.js";
 import type { Line, Msg } from "./line.js";
 import { type LineTxtResult, parseLineTxt } from "./line-txt.js";
 import { expandHome } from "./paths.js";
@@ -49,7 +50,10 @@ interface Head {
 type Row = Pick<Msg, "time" | "fromName" | "text" | "kind">;
 
 export interface ImportRequest {
-  path: string;
+  /** 檔案在這台電腦的位置。網頁傳來的用 upload */
+  path?: string;
+  /** importUploadStart 給的 id，傳完的檔在記憶體裡 */
+  upload?: string;
   chat?: string;
   /** 找不到聊天室，另外放 */
   separate?: boolean;
@@ -336,10 +340,10 @@ async function findChat(line: Account, r: LineTxtResult, speakers: Set<string>) 
 
 /** 讀檔、對聊天室、算重複。什麼都不寫。 */
 async function plan(line: Account, req: ImportRequest) {
-  const path = expandHome(String(req.path ?? ""));
-  const { size } = await stat(path);
-  if (size > MAX_BYTES) throw new Error("檔案超過 200 MB");
-  let bytes: Buffer | undefined = await readFile(path);
+  const sent = req.upload === undefined ? undefined : uploaded(req.upload);
+  const path = sent?.name ?? expandHome(String(req.path ?? ""));
+  if (!sent && (await stat(path)).size > MAX_BYTES) throw new Error("檔案超過 200 MB");
+  let bytes: Buffer | undefined = sent?.bytes ?? await readFile(path);
   const hash = createHash("sha256").update(bytes).digest("hex");
   const already = entries().findLast((e) => e.head?.hash === hash);
   const id = Date.now().toString(36) + randomBytes(3).toString("hex");
@@ -444,6 +448,7 @@ export const runImport = (line: Account, req: ImportRequest) => alone(async () =
   const open = Object.keys(preview.questions);
   if (open.length || !head || !view) throw new Error(`還有問題要先回答：${open.join("、")}`);
   await writeBatch(head.id, function* () { yield JSON.stringify(head); for (const r of rows) yield JSON.stringify(r); }());
+  if (req.upload !== undefined) drop(String(req.upload)); // 匯入完就不用留了
   known!.set(head.id, { id: head.id, removed: false, head });
   view.serve([...view.served.values()]); // 寫檔的這段期間，LINE 可能又給過
   views.set(head.chat, view);

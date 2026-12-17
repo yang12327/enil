@@ -168,8 +168,9 @@ if (WORLD) {
 async function test() {
   const assert = (await import("node:assert")).default;
   const { spawn } = await import("node:child_process");
-  const { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } = await import("node:fs");
+  const { chmodSync, statSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } = await import("node:fs");
   const { connect } = await import("node:net");
+  const { createHash } = await import("node:crypto");
   const { once } = await import("node:events");
   const { newKey, vaultOf, wrapKey, keyId } = await import("./vault-format.js");
   const { tmpdir } = await import("node:os");
@@ -684,6 +685,18 @@ async function test() {
     await a.until("登入", () => a.state().login?.status === "ok" && listed() > n);
   };
   const minute = (t: number) => Math.floor(t / 60_000) * 60_000;
+  /** 像網頁一樣分段傳上去，回傳 upload 的 id。傳的時候狀態目錄不能多出任何檔。 */
+  const upload = async (a: Account, path: string) => {
+    const bytes = readFileSync(path);
+    const files = () => (readdirSync(a.dir, { recursive: true }) as string[]).filter((f) => !f.startsWith("world.json")).sort();
+    const before = files();
+    const s = await a.ask({ cmd: "importUploadStart", name: "聊天.txt", size: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") });
+    for (let at = 0; at < bytes.length; at += s.chunk) {
+      await a.ask({ cmd: "importUploadChunk", upload: s.upload, offset: at, b64: bytes.subarray(at, at + s.chunk).toString("base64") });
+    }
+    assert.deepEqual(files(), before, "傳的時候不寫檔");
+    return s.upload as string;
+  };
   {
     const u = people(1);
     const base = minute(now - 200 * HOUR);
@@ -703,10 +716,13 @@ async function test() {
       await a.rounds(1);
       const events = a.subscribe();
       const saved = readFileSync(a.at("archive.jsonl"));
-      const p = await a.ask({ cmd: "importPreview", path, chat: u });
+      const sent = await upload(a, path); // 網頁傳來的，跟指令走同一套預覽與匯入
+      const p = await a.ask({ cmd: "importPreview", upload: sent, chat: u });
       assert.deepEqual([p.total, p.duplicates, p.added, p.me], [34, 3, 31, "我"]);
       assert.ok(!existsSync(a.at("imports")), "預覽不寫檔");
-      const done = await a.ask({ cmd: "importRun", path, chat: u });
+      const done = await a.ask({ cmd: "importRun", upload: sent, chat: u });
+      assert.equal(done.file, "聊天.txt");
+      await assert.rejects(a.ask({ cmd: "importPreview", upload: sent }), /過期/, "匯入完就丟掉");
 
       const found = await a.ask({ cmd: "search", query: "舊7" });
       assert.deepEqual(found.messages.map((m: any) => [m.text, m.imported, m.timePrecision]), [["舊7", done.id, "minute"]]);
@@ -849,7 +865,8 @@ async function test() {
       const events = a.subscribe();
       await a.until("訂閱好了", () => events.length > 0); // 不然第一則可能比訂閱早到
       let done = false;
-      const run = a.ask({ cmd: "importRun", path, chat: u }).finally(() => done = true);
+      assert.ok(statSync(path).size < 32 * 1024 * 1024, "網頁傳得上去");
+      const run = a.ask({ cmd: "importRun", upload: await upload(a, path), chat: u }).finally(() => done = true); // 網頁傳來的
       const sent: M[] = [];
       while (!done) {
         sent.push(msg(1, Date.now(), { chat: u, text: `途中${sent.length}` }));
@@ -947,7 +964,7 @@ async function test() {
       await sleep(1_000); // 重試過幾次
       const s = (await a.request({ cmd: "state" })).data;
       assert.deepEqual([s.login.status, s.vault.status, s.login.qrPng], ["idle", "missing", undefined]);
-      for (const cmd of ["search", "archive", "history", "login", "send", "importPreview", "importRun", "imports", "importRemove", "importRestore", "importDelete", "importEdit", "importedChats"]) {
+      for (const cmd of ["search", "archive", "history", "login", "send", "importPreview", "importRun", "imports", "importRemove", "importRestore", "importDelete", "importEdit", "importedChats", "importUploadStart"]) {
         const r = await a.request({ cmd, query: "x", chat: c(1) });
         assert.deepEqual([r.ok, r.code], [false, "vault-missing"], cmd);
       }
