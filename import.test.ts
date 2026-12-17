@@ -234,10 +234,25 @@ try {
     assert.deepEqual(who(), { Amy: AMY2, 我自己: ME, 小華: AMY2, 老王: "imp-老王" });
     await I.editImport(line, { import: r.id, people: { Amy: "" } });
     await I.editImport(line, { import: r.id, me: "小華" });
-    assert.deepEqual(who(), { Amy: "imp-Amy", 我自己: "imp-我自己", 小華: AMY2, 老王: "imp-老王" }, "明確指定的優先於自己");
+    assert.deepEqual(who(), { Amy: "imp-Amy", 我自己: "imp-我自己", 小華: ME, 老王: "imp-老王" }, "後來指定的為準");
+    await I.editImport(line, { import: r.id, me: "Amy" });
+    assert.deepEqual(who(), { Amy: ME, 我自己: "imp-我自己", 小華: "imp-小華", 老王: "imp-老王" }, "取消過，後來又說是自己");
+    await I.editImport(line, { import: r.id, me: "我自己", people: { Amy: "" } });
     await I.editImport(line, { import: r.id, separate: true });
     await I.editImport(line, { import: r.id, chat: G });
     assert.equal(who().Amy, "imp-Amy", "取消過的不會自己接回去");
+    await fresh();
+
+    // 已經退群的人，存檔裡還有他的訊息，也要列出來確認
+    real(G2, AMY, at(8, 0), "以前的", { fromName: "以前的名字" });
+    real(square, P1, at(8, 0), "社群的", { fromName: "別人" });
+    const left = await importFile(txt("與神同行的聊天記錄", "09:00\tAmy\t哈囉"), { chat: G, me: "", people: { Amy: AMY } });
+    const moved: any = await I.editImport(line, { import: left.id, chat: G2, preview: true });
+    assert.deepEqual([moved.confirm, moved.people], [[{ name: "Amy", was: AMY }], { Amy: AMY2 }]);
+    // 社群查不到現在有誰，一律要確認
+    await I.editImport(line, { import: left.id, people: { Amy: P1 } });
+    const sq: any = await I.editImport(line, { import: left.id, chat: square, preview: true });
+    assert.deepEqual([sq.confirm, sq.people], [[{ name: "Amy", was: P1 }], {}]);
     await fresh();
 
     // 社群：同名的不能當成自己，有指定就照指定
@@ -301,6 +316,49 @@ try {
     await fresh();
   }
 
+  // 翻過頁之後，搜尋的結果（含定位出來的時間）跟沒翻過一模一樣；存檔的先配對
+  for (const stored of [10, 30, 50]) for (const first of [true, false]) {
+    if (first) real(U, U, at(9, 0, stored), "好");
+    real(U, U, at(9, 2, stored), "丙");
+    await importFile(one("09:02\t小明\t丙"));
+    await importFile(one("09:00\t小明\t好", "09:00\t小明\t嗯", "09:01\t小明\t甲"));
+    await importFile(one("09:00\t小明\t好", "09:00\t小明\t好", "09:00\t小明\t嗯", "09:01\t小明\t甲", "09:01\t小明\t乙"));
+    const v = () => I.importedView(U)!.sync(archiveLines());
+    const give = (id: string, time: number, text: string) => v().serve([{ id, chat: U, from: U, fromName: "小明", text, time, contentType: "NONE" } as Msg]);
+    give("9001", at(9, 0, 30), "好");
+    give("9002", at(9, 0, 5), "嗯");
+    give("9003", at(9, 1, 40), "甲");
+    give("9005", at(9, 2, 30), "丙");
+    v().list();
+    if (!first) real(U, U, at(9, 0, stored), "好"); // 翻頁之後才存的
+    const key = (ms: Iterable<Msg>) => [...ms].map((m) => [m.id, m.time, m.text].join()).sort();
+    const clean = await import(`./imports.js?clean${stored}${first}` as string) as typeof I;
+    assert.deepEqual(key(I.withImports(readArchive())), key(clean.withImports(readArchive())), `存檔在第 ${stored} 秒，${first ? "先存" : "後存"}`);
+    assert.equal(texts().filter((t) => t === "丙").length, 1);
+    const shown = v().list().map((m) => m.text);
+    assert.deepEqual(["好", "嗯", "甲", "乙"].map((t) => shown.filter((x) => x === t).length), [2, 1, 1, 1], "聊天室裡也不多不少");
+    // LINE 給過的是編輯後的，存檔先收到編輯前的：一樣只看存檔
+    give("9004", at(9, 1, 50), "乙");
+    v().list();
+    appendArchive({ id: "9004", chat: U, from: U, fromName: "小明", text: "改之前", time: at(9, 1, 50), contentType: "NONE" } as Msg);
+    const clean2 = await import(`./imports.js?edit${stored}${first}` as string) as typeof I;
+    assert.deepEqual(key(I.withImports(readArchive())), key(clean2.withImports(readArchive())));
+    await fresh();
+  }
+
+  // 一通看不出結果的真通話，最多抵掉一種結果；同結果換語言寫還是同一通
+  for (const how of ["存檔", "翻頁"]) {
+    const g = (...rows: string[]) => importFile(one(...rows), { chat: U });
+    await g("09:01\t小明\tMissed call");
+    await g("09:01\t小明\tNo answer");
+    await g("09:01\t小明\t未接來電");
+    assert.equal(all().length, 2);
+    const call = { id: "9100", chat: U, from: U, fromName: "小明", text: "", time: at(9, 1, 20), contentType: "CALL" } as Msg;
+    if (how === "存檔") appendArchive(call); else I.importedView(U)!.sync(archiveLines()).serve([call]);
+    assert.deepEqual(I.importedView(U)!.sync(archiveLines()).list().map((m) => m.text).sort(), ["", "No answer"], how);
+    await fresh();
+  }
+
   // 問 LINE 的次數：預覽再匯入，清單和成員都只問一次
   {
     asked.length = 0;
@@ -309,6 +367,11 @@ try {
     await M.previewImport(line, { path });
     const r = await M.runImport(line, { path, me: "" });
     assert.deepEqual(asked, ["list", "members"]);
+    // 再預覽就重新問；換了連線不沿用
+    await M.previewImport(line, { path });
+    assert.equal(asked.length, 4);
+    await assert.rejects(M.runImport({ ...line }, { path, me: "" }), /匯入過/);
+    assert.equal(asked.length, 6);
     await M.moveImport(r.id, true);
     await M.deleteImport(r.id);
   }
@@ -330,6 +393,8 @@ try {
     // 一則真的對到三則一樣的，不算三次
     const same = one(...Array.from({ length: 3 }, () => "10:00\t小明\t第0句話"));
     assert.deepEqual((await I.previewImport(line, { path: file(same) })).warnings, []);
+    for (let i = 0; i < 3; i++) real(U, U, at(9, 30, i), "連發");
+    assert.deepEqual((await I.previewImport(line, { path: file(one("10:30\t小明\t連發")) })).warnings, [], "存檔裡同一分鐘連發的也只算一次");
     const p = await I.previewImport(line, { path: file(off) });
     assert.deepEqual([p.warnings, p.duplicates], [[{ type: "hours-off", hours: -1 }], 0]);
     assert.equal((await I.previewImport(line, { path: file(off), shiftHours: -1 })).duplicates, 4);

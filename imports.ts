@@ -233,20 +233,22 @@ export const editImport = (line: Account, req: { import: string; preview?: boole
   const me = req.me ?? old.me;
   const moved = chat !== old.chat;
   // 沒換聊天室也沒換自己是誰，就沒有人要重新對，不用問 LINE
+  if (req.preview) forget();
   const names = moved || me !== old.me ? await namesIn(line, chat) : new Map<string, Set<string>>();
-  const here = new Set([...names.values()].flatMap((mids) => [...mids]));
+  // 現在還在的人。存檔裡以前的發話者不算；社群查不到，所以是空的
+  const here = new Set(!moved ? [] : chat.startsWith("u") ? [chat] : chat.startsWith("c") ? (await membersOf(line, chat)).map((m) => m.mid) : []);
   const keep: Record<string, string> = {};
   const given = new Set(Object.keys(req.people ?? {}));
   const confirm: { name: string; was: string }[] = [];
   for (const name of speakers) {
     const was = midIn(old.people, name) ?? "";
-    if (given.has(name)) continue;
+    if (given.has(name) || (name === req.me && !chat.startsWith("m"))) continue; // 這次指定的蓋過以前的。社群裡自己的代號不會自動對，以前指定的要留
     if (!old.given.includes(name)) {
       if (!moved && name !== me && name !== old.me) keep[name] = was;
     } else if (!moved || !was || isImportedChat(chat) || here.has(was) || (was === line.me.mid && !chat.startsWith("m"))) {
       keep[name] = was;
       given.add(name);
-    } else confirm.push({ name, was }); // 手動指定的人不在新的聊天室裡
+    } else confirm.push({ name, was }); // 手動指定的人，看不出還在不在新的聊天室裡
   }
   const head: Head = {
     ...old, chat, me, given: [...given],
@@ -263,16 +265,19 @@ export const editImport = (line: Account, req: { import: string; preview?: boole
 
 // ------------------------------------------------------------------ 預覽與匯入
 
-/** 預覽完通常馬上就會匯入，五分鐘內不再問 LINE 一樣的事。 */
-const asked = new Map<string, { at: number; answer: Promise<any> }>();
-function once<T>(key: string, ask: () => Promise<T>): Promise<T> {
-  const had = asked.get(key);
-  if (had && Date.now() - had.at < 5 * 60_000) return had.answer;
-  const answer = ask();
-  asked.set(key, { at: Date.now(), answer });
-  answer.catch(() => asked.delete(key));
+/** 最近一次預覽問過 LINE 的，馬上匯入就不再問。換了連線、過五分鐘、再預覽一次，都重新問。 */
+let asked: { line?: Account; at: number; answers: Map<string, Promise<any>> };
+const forget = (line?: Account) => { asked = { line, at: Date.now(), answers: new Map() }; };
+forget();
+function once<T>(line: Account, key: string, ask: () => Promise<T>): Promise<T> {
+  if (asked.line !== line || Date.now() - asked.at > 5 * 60_000) forget(line);
+  const { answers } = asked;
+  const answer: Promise<T> = answers.get(key) ?? ask();
+  answers.set(key, answer);
+  answer.catch(() => answers.delete(key));
   return answer;
 }
+const membersOf = (line: Account, chat: string) => once(line, chat, () => line.members(chat));
 
 /** 聊天室裡的人：名字 → 有哪些 mid。成員加上存檔裡出現過的。 */
 async function namesIn(line: Account, chat: string): Promise<Map<string, Set<string>>> {
@@ -281,7 +286,7 @@ async function namesIn(line: Account, chat: string): Promise<Map<string, Set<str
     if (mid !== line.me.mid && !mid.startsWith(name)) names.set(name, (names.get(name) ?? new Set()).add(mid)); // 不知道名字時是代號的開頭
   };
   if (chat.startsWith("u")) add(await line.nameOf(chat), chat);
-  if (chat.startsWith("c")) for (const m of await once(chat, () => line.members(chat))) add(m.name, m.mid);
+  if (chat.startsWith("c")) for (const m of await membersOf(line, chat)) add(m.name, m.mid);
   if (!isImportedChat(chat)) for (const m of latest(readArchive())) if (m.chat === chat && m.from && m.fromName) add(m.fromName, m.from);
   return names;
 }
@@ -312,7 +317,7 @@ function peopleOf(
 /** 檔頭的名字最像哪些聊天室。只有一個完全相同、裡面的人也對得上，才先選好。 */
 async function findChat(line: Account, r: LineTxtResult, speakers: Set<string>) {
   const all = [
-    ...(await once("chats", () => line.chatList(Number.MAX_SAFE_INTEGER))).map(({ mid, name, type, lastTime }) => ({ mid, name, type, lastTime })),
+    ...(await once(line, "chats", () => line.chatList(Number.MAX_SAFE_INTEGER))).map(({ mid, name, type, lastTime }) => ({ mid, name, type, lastTime })),
     ...line.squareChats().map(({ mid, name }) => ({ mid, name, type: "SQUARE" as const, lastTime: 0 })),
   ];
   const name = r.header?.chatName ?? "";
@@ -426,7 +431,7 @@ async function plan(line: Account, req: ImportRequest) {
   return { preview, head, rows, view };
 }
 
-export const previewImport = (line: Account, req: ImportRequest) => alone(async () => (await plan(line, req)).preview);
+export const previewImport = (line: Account, req: ImportRequest) => alone(async () => { forget(); return (await plan(line, req)).preview; });
 
 export const runImport = (line: Account, req: ImportRequest) => alone(async () => {
   const { preview, head, rows, view } = await plan(line, req);

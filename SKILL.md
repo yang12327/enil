@@ -217,7 +217,7 @@ npx tsx cli.ts importedchats                   # 另外放的聊天室，只能�
   `chat` 用 `--chat <mid>`（從 `candidates` 挑）或 `--separate`；`me` 用 `--me <名字>`（`suggestedMe` 只是建議，都不是就給空字串）；
   `names` 用 `--name <名字>`，可以給好幾個；`dateOrder` 用 `--date-order mdy` 或 `dmy`。
 - `warnings` 的 `hours-off`：跟已經有的訊息剛好差幾小時，確認後加 `--shift-hours=N`。`same-name`：有人同名，分不出是誰。
-- `import-edit` 換聊天室時先看 `confirm`：原本手動指定、但不在新聊天室裡的人，要問使用者是誰，再用 `--person` 指定。
+- `import-edit` 換聊天室時先看 `confirm`：原本手動指定、但不是新聊天室現在成員的人（改到社群時是全部），要問使用者是誰，再用 `--person` 指定。
 - stderr 出現「少了匯入的 …」：那一批讀不了，結果裡沒有它，要告訴使用者。
 - `read`、`search` 都含匯入的；`archive` 要加 `--imported` 才有，`--follow` 永遠沒有。
 

@@ -212,6 +212,7 @@ npx tsx cli.ts import-remove <id>                   # 整批撤回；import-rest
 npx tsx cli.ts import-edit <id> --person 舊名=<mid> # 改對到哪個聊天室、誰是誰，不用重新匯入；一樣先預覽，加 --yes 才改
 ```
 
+- 聊天室的名字完全相同、只有一個，而且檔案裡至少一個人對得上，才會自動選好；其他的要用 `--chat` 指定。
 - 重複匯入、檔案互相重疊、daemon 之後又收到同一則，都只會看到一則。兩份檔案的寫法差太多、比不出來時會留下兩則。
 - 匯入的另外存在 `imports/`，`archive.jsonl` 不動；不提醒、不算未讀。時間只到分鐘，沒有照片原檔、已讀數和表情。
 - 已經退出的群組用 `--separate` 另外放，只能看，不能傳訊息。
@@ -324,7 +325,7 @@ omarchy plugin add https://github.com/Unayung/omarchy-line.git --enable
 | `importRun` | 同上，加 `again` | 匯入，多回一個 `id`。同一個檔匯入過就回錯誤，`again: true` 才會再匯入 |
 | `imports` | — | 匯入紀錄，新的在前。`removed: true` 是撤回的，有 `error` 的讀不了 |
 | `importRemove` `importRestore` `importDelete` | `import` | 撤回、放回來、刪掉（只刪撤回的）。`import` 是匯入的 `id` |
-| `importEdit` | `import`，`chat` 或 `separate`、`me` `people`、`preview` | 改對應，沒給的不變。`people` 給空字串是取消對應。換聊天室時自動對到的會重新對；手動指定、但不在新聊天室裡的也重新對，列在 `confirm: [{name,was}]`，請人確認。`preview: true` 只看結果，不寫 |
+| `importEdit` | `import`，`chat` 或 `separate`、`me` `people`、`preview` | 改對應，沒給的不變。`people` 給空字串是取消對應。換聊天室時自動對到的會重新對；手動指定、但不是新聊天室現在成員的也重新對（社群查不到成員，一律算不是），列在 `confirm: [{name,was}]`，請人確認。`preview: true` 只看結果，不寫 |
 | `importedChats` | — | 另外放的聊天室 `[{mid,name,lastTime,readOnly:true}]`，`mid` 是 `imported-` 開頭。`history` 讀得到，傳訊息會回錯誤 |
 | `vip` | `chat` `on` | VIP 名單 `[mid]`。帶 `chat` 就是設定（`on: true`）或取消，不帶只讀 |
 | `subscribe` | — | 見下 |

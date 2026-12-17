@@ -53,11 +53,7 @@ function keysOfRow(m: Line): string[] {
 }
 
 /** 已經看得到的一則，等著跟檔案裡的對上。older：編輯之前的內容。 */
-interface Seen {
-  msg: Msg; keys: string[]; older: string[];
-  /** LINE 給過但沒存檔的：第一個對上它的匯入訊息記在這裡，搜尋要給那一則。 */
-  served?: { hid?: Msg };
-}
+interface Seen { msg: Msg; keys: string[]; older: string[] }
 
 /** 沒有 mid 的發話者，from 是這個開頭加名字。 */
 export const NO_MID = "imp-";
@@ -85,7 +81,7 @@ function unseen(rows: Msg[], seen: Seen[], start: number): Msg[] {
         const [hit] = same!.splice(i, 1);
         used.add(hit);
         at.set(row, hit.msg.time);
-        if (hit.served) hit.served.hid ??= Object.assign(row, { time: hit.msg.time });
+        if (hit.msg.contentType === "CALL") hit.keys = [k]; // 一通只有一種結果，後面的批次不能再拿它抵別種
         break;
       }
     }
@@ -115,8 +111,8 @@ function unseen(rows: Msg[], seen: Seen[], start: number): Msg[] {
 export class ChatView {
   #real = new Map<string, Msg>();
   #older = new Map<string, string[]>();
-  /** 有匯入訊息的每一分鐘。real：LINE 給的有哪些。left：匯入的還沒有的。hid：LINE 給過但沒存檔，所以藏起來的。 */
-  #minutes = new Map<number, { batches: Batch[]; real?: Set<string>; left?: Msg[]; hid?: Msg[]; dirty: boolean }>();
+  /** 有匯入訊息的每一分鐘。real：LINE 給的有哪些。left：匯入的、存檔還沒有的。shown：再扣掉 LINE 給過但沒存檔的，沒有這種就不留。 */
+  #minutes = new Map<number, { batches: Batch[]; real?: Set<string>; left?: Msg[]; shown?: Msg[]; dirty: boolean }>();
   #list?: Msg[];
   #lines?: readonly string[];
   #read = 0;
@@ -143,6 +139,15 @@ export class ChatView {
     if (at) { (at.real ??= new Set()).add(m.id); at.dirty = true; }
   }
 
+  /** LINE 給過的那份不要了，接下來以存檔的為準。 */
+  #unserve(id: string): void {
+    if (!this.served.delete(id) || !this.#real.has(id)) return;
+    const at = this.#minutes.get(minuteOf(this.#real.get(id)!.time));
+    if (at) { at.real?.delete(id); at.dirty = true; }
+    this.#real.delete(id);
+    this.#older.delete(id);
+  }
+
   /** LINE 當下給的。存檔沒有的記下來，不然匯入的那份會重複出現。 */
   serve(msgs: Msg[]): void {
     for (const m of msgs) if (!this.#real.has(m.id)) { this.served.set(m.id, m); this.#add(m); }
@@ -165,7 +170,7 @@ export class ChatView {
       try {
         const m = JSON.parse(l) as Msg;
         if (m.chat !== this.chat) continue;
-        this.served.delete(m.id);
+        this.#unserve(m.id);
         this.#add(m);
       } catch { /* 壞掉的一行 */ }
     }
@@ -179,35 +184,40 @@ export class ChatView {
       if (!at.dirty) continue;
       if (max-- <= 0) return true;
       at.dirty = false;
-      const real = [...at.real ?? []].map((id): Seen => {
-        const msg = this.#real.get(id)!;
-        return { msg, keys: keysOfReal(msg), older: this.#older.get(id) ?? [], ...(this.served.has(id) && { served: {} }) };
-      });
-      const seen = [...real];
-      at.left = undefined;
-      for (const { rows } of at.batches) { // 先匯入的先算，後面的批次要跟它比
-        const some = unseen(rows, seen, key * MINUTE);
-        const left = some.length === rows.length ? rows : some; // 多半整分鐘都留著，不多留一個陣列
-        at.left = at.left ? at.left.concat(left) : left;
-        if (at.batches.length > 1) for (const msg of left) seen.push({ msg, keys: keysOfRow(msg), older: [] });
-      }
-      const hid = real.flatMap((s) => s.served?.hid ?? []);
-      at.hid = hid.length ? hid : undefined;
+      const real = [...at.real ?? []].map((id) => this.#real.get(id)!).sort(byPlace); // 跟收到的先後無關
+      const stored = real.filter((m) => !this.served.has(m.id));
+      at.left = this.#merge(at.batches, stored, key * MINUTE);
+      // 搜尋只看存檔，所以分開算；這裡定位會改時間，要用另一份。存檔的排後面，先拿來對
+      at.shown = stored.length === real.length ? undefined
+        : this.#merge(at.batches.map((b) => ({ ...b, rows: b.rows.map((m) => ({ ...m })) })), [...real.filter((m) => this.served.has(m.id)), ...stored], key * MINUTE);
     }
     return false;
+  }
+
+  /** 這一分鐘匯入的，扣掉 real 已經有的。 */
+  #merge(batches: Batch[], real: Msg[], start: number): Msg[] {
+    const seen = real.map((msg): Seen => ({ msg, keys: keysOfReal(msg), older: this.#older.get(msg.id) ?? [] }));
+    let all: Msg[] | undefined;
+    for (const { rows } of batches) { // 先匯入的先算，後面的批次要跟它比
+      const some = unseen(rows, seen, start);
+      const left = some.length === rows.length ? rows : some; // 多半整分鐘都留著，不多留一個陣列
+      all = all ? all.concat(left) : left;
+      if (batches.length > 1) for (const msg of left) seen.push({ msg, keys: keysOfRow(msg), older: [] });
+    }
+    return all!;
   }
 
   /** 存檔的、LINE 給過的、匯入的，合在一起，舊到新。回傳的是快取本身，不能改。 */
   list(): readonly Msg[] {
     this.settle();
-    return this.#list ??= [...this.#real.values(), ...[...this.#minutes.values()].flatMap((at) => at.left ?? [])].sort(byPlace);
+    return this.#list ??= [...this.#real.values(), ...[...this.#minutes.values()].flatMap((at) => at.shown ?? at.left ?? [])].sort(byPlace);
   }
 
-  /** 只有存檔的和匯入的，沒有順序。LINE 給過但沒存檔的不算，匯入的那份就還是要給。 */
+  /** 只有存檔的和匯入的，沒有順序。跟翻頁時 LINE 給過什麼無關。 */
   *saved(): Generator<Msg> {
     this.settle();
     for (const m of this.#real.values()) if (!this.served.has(m.id)) yield m;
-    for (const at of this.#minutes.values()) { yield* at.left ?? []; yield* at.hid ?? []; }
+    for (const at of this.#minutes.values()) yield* at.left ?? [];
   }
 
   /** LINE 給的訊息，供比對時區用。 */
@@ -221,9 +231,9 @@ export class ChatView {
 export function hoursOff(rows: Line[], real: Iterable<Msg>): number {
   const times = new Map<string, number[]>();
   for (const m of real) for (const k of keysOfReal(m)) {
-    const at = times.get(k);
-    if (!at) times.set(k, [minuteOf(m.time)]);
-    else if (at.length < 20) at.push(minuteOf(m.time)); // 到處都有的短句比不出什麼
+    const at = times.get(k), minute = minuteOf(m.time);
+    if (!at) times.set(k, [minute]);
+    else if (at.length < 20 && !at.includes(minute)) at.push(minute); // 到處都有的短句比不出什麼
   }
   const count = new Map<number, number>();
   const done = new Set<string>(); // 同一分鐘一樣的話只算一次，不然一則會對到好幾次

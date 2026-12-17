@@ -170,6 +170,7 @@ async function test() {
   const { spawn } = await import("node:child_process");
   const { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } = await import("node:fs");
   const { connect } = await import("node:net");
+  const { once } = await import("node:events");
   const { newKey, vaultOf, wrapKey, keyId } = await import("./vault-format.js");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
@@ -211,10 +212,13 @@ async function test() {
     let out = "";
     let began = 0; // 這次啟動之前的輸出不算，上一次的 👂 已經沒人在聽
     /** 等 daemon 開始聽再連：它先寫 state.json 才開 socket。 */
+    const subs: Promise<Error | undefined>[] = [];
     const dial = async (line: string) => {
       const heard = () => /👂 (.+)\n/.exec(out.slice(began));
       await a.until("開始聽 socket", () => !!heard());
-      const s = connect(heard()![1].trim(), () => s.write(line + "\n"));
+      const s = connect(heard()![1].trim());
+      await once(s, "connect"); // 連不上就丟錯
+      s.write(line + "\n");
       return s;
     };
     const a = {
@@ -264,12 +268,14 @@ async function test() {
       subscribe() {
         const events: { event: string; data: any }[] = [];
         let buf = "";
-        dial('{"cmd":"subscribe"}').then((s) => s.on("error", () => {}).on("data", (d) => {
+        subs.push(dial('{"cmd":"subscribe"}').then((s) => s.on("error", () => {}).on("data", (d) => {
           buf += d;
           for (let nl; (nl = buf.indexOf("\n")) >= 0; buf = buf.slice(nl + 1)) events.push(JSON.parse(buf.slice(0, nl)));
-        }), () => {});
+        })).then(() => undefined, (err) => err));
         return events;
       },
+      /** 有哪條訂閱沒連上就丟錯，不然看起來會像「沒有事件」。 */
+      async subscribed() { for (const p of subs) { const err = await p; if (err) throw err; } },
       state: () => { try { return JSON.parse(readFileSync(at("state.json"), "utf8")); } catch { return {}; } },
       async until(what: string, ok: () => boolean, ms = 20_000) {
         for (const end = Date.now() + ms; !ok(); await sleep(30)) if (Date.now() > end) assert.fail(`等不到：${what}\n${out}`);
@@ -283,7 +289,7 @@ async function test() {
   type Account = ReturnType<typeof account>;
   const failed: string[] = [];
   async function check(name: string, a: Account, run: () => Promise<void>) {
-    try { await run(); console.log("過　", name); }
+    try { await run(); await a.subscribed(); console.log("過　", name); }
     catch (err) { failed.push(name); console.log("沒過", name, "\n", (err as Error).message.slice(0, 1500)); }
     finally { await a.stop(); rmSync(a.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
   }
@@ -764,6 +770,23 @@ async function test() {
       await a.ask({ cmd: "importRestore", import: done.id });
       assert.equal((await pages()).length, whole.length);
       assert.deepEqual(readFileSync(a.at("archive.jsonl")), saved);
+    });
+  }
+  {
+    const u = people(4);
+    const base = minute(now - 3 * HOUR);
+    const [had, unsaved, newest] = [[10, "好"], [30, "好"], [90, "最新"]].map(([sec, text]) => msg(1, base + Number(sec) * 1000, { chat: u, text: String(text) }));
+    const a = account({ messages: [had, unsaved, newest] }, [had, newest]);
+    writeFileSync(a.at("chat.txt"), exported([{ time: base, name: "人", text: "好" }, { time: base, name: "我", text: "嗯" }]));
+    await check("匯入：往前翻過之後，搜尋與匯出跟翻之前一模一樣", a, async () => {
+      await up(a);
+      await a.ask({ cmd: "importRun", path: a.at("chat.txt"), chat: u });
+      const both = async () => [await a.ask({ cmd: "search", query: "好" }), await a.ask({ cmd: "archive", imported: true, chat: u })];
+      const before = await both();
+      assert.equal(before[0].total, 1);
+      const page = await a.ask({ cmd: "history", chat: u, count: 20 });
+      assert.deepEqual(page.map((m: M) => m.text).sort(), ["嗯", "好", "好", "最新"].sort());
+      assert.deepEqual(await both(), before);
     });
   }
   {
