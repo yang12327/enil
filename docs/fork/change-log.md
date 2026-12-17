@@ -2,6 +2,13 @@
 
 新的放上面。
 
+## 2026-12-18　匯入聊天記錄
+
+- feat commit 可送回主倉庫。新增 `imports.ts`、`import-merge.ts` 與測試；CLI 的 `import` 系列指令，daemon 的 `importPreview` 等八個指令。
+- 匯入的存在 `imports/`，`archive.jsonl` 的內容與格式沒有改。`search`、`history`、`squareRead` 會包含匯入的，標 `imported`。
+- 修正：往前翻頁時，同一時刻有多則訊息會漏或重複。
+- 驗證：Windows 11、Node 24，用假的 LINE 連線和編造的對話，含 40 萬則與匯入途中強制結束。沒有登入 LINE。
+
 ## 2026-12-18　官方帳號標記、社群聊天室
 
 - feat 與 fix commit 都可送回主倉庫。
