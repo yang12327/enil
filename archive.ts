@@ -69,12 +69,13 @@ export function appendArchive(m: Msg): void {
   try {
     // 上次寫到一半就斷電的話，檔尾是沒有換行的半行。直接接上去，這一則會跟它黏成一行壞掉。
     const { size } = fstatSync(fd);
+    if (cache?.size !== size) cache = undefined; // 檔案被換過，寫完可能剛好又一樣大，舊的要先丟掉
     const last = Buffer.alloc(1);
     const torn = size > 0 && readSync(fd, last, 0, 1, size - 1) === 1 && last[0] !== 0x0a;
     const data = (torn ? "\n" : "") + line + "\n";
     appendFileSync(fd, data);
     // 大小用算的，不重新問檔案：中間有別人寫入的話，下次讀取大小對不上就會重讀。
-    if (cache?.size === size) {
+    if (cache) {
       cache.lines.push(line);
       cache.size = size + Buffer.byteLength(data);
     }

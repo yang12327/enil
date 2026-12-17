@@ -101,6 +101,12 @@ try {
   appendArchive(msg("12", 1200, "重新開始"));
   assert.deepEqual(older(), ["重新開始"]);
   sameAsDisk();
+
+  // 刪檔後沒讀過就直接寫等長的新訊息：寫完大小剛好一樣，也不能拿到舊的
+  rmSync(ARCHIVE_FILE);
+  appendArchive(msg("13", 1300, "一樣長喔"));
+  assert.deepEqual(older(), ["一樣長喔"]);
+  sameAsDisk();
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }
