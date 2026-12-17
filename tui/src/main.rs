@@ -3071,6 +3071,8 @@ fn login_screen(
         };
         let status = field("status");
         let png = field("qrPng");
+        // 加密的資料還沒有鑰匙：按 Enter 也登入不了，拿到之後 daemon 會自己登入
+        let locked = matches!(state.pointer("/vault/status").and_then(Value::as_str), Some("locked" | "missing" | "need-passphrase"));
         if status != "qr" || png.is_empty() {
             qr = None;
         } else if qr.as_ref().is_none_or(|(path, _)| *path != png) {
@@ -3093,6 +3095,10 @@ fn login_screen(
             ],
             "starting" => vec![Line::from("登入中…")],
             "" => vec![Line::from("連不上 daemon（systemctl --user start enil）")],
+            _ if locked => vec![
+                Line::from(Span::styled(field("error"), Style::new().fg(theme.warning))),
+                Line::from(Span::styled("拿到鑰匙後會自動登入", dim())),
+            ],
             // idle：沒有可用的憑證；error：上一次登入失敗。
             _ => vec![
                 Line::from(Span::styled(field("error"), Style::new().fg(theme.warning))),
@@ -3105,10 +3111,11 @@ fn login_screen(
             let h = f.area().height.saturating_sub(2).min(46);
             let area = centered(f.area(), h * 2, h);
             let block = pane(Line::from(Span::styled(" 登入 LINE ", bold)), true, theme.accent)
-                .title_bottom(Line::from(" Enter 登入   q 離開 ").right_aligned());
+                .title_bottom(Line::from(if locked { " q 離開 " } else { " Enter 登入   q 離開 " }).right_aligned());
             let inner = block.inner(area).inner(Margin::new(2, 1));
             f.render_widget(block, area);
-            let text_h = 4.min(inner.height);
+            // 沒有圖要放就整格都給文字，原因長的時候才不會被切掉
+            let text_h = if matches!(qr, Some((_, Some(_)))) { 4.min(inner.height) } else { inner.height };
             f.render_widget(
                 Paragraph::new(lines).wrap(Wrap { trim: false }),
                 Rect { height: text_h, ..inner },
