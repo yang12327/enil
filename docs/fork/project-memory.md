@@ -86,7 +86,9 @@
 - D4 分三個 PR：一、讀寫與解鎖（已做）；二、開啟、關閉、狀態、清理與遷移（已做）；三、換鑰匙、換保管處、上鎖、重設。
   第三個合進去之前，`status`、README 與錯誤訊息不能提到那幾個指令，`vault-migrate.test.ts` 有檢查。
 - `enable` 不提供 systemd（不管哪一版），沒有桌面的 Linux 沒指定 `--store` 就停住。D4L 做完要改 `vault-cli.ts` 的 `notReady`。
-- 匯入的批次沒有明文備份，只有存檔有：撤回、刪除、改對應之後內容本來就會不同，備份會永遠刪不掉。
+- 匯入的批次也留明文備份（規劃第 2 節共用規則 0）。只比訊息行，撤回的到 removed/ 找。使用者真正刪掉一批時，它的備份要一起刪，等 #11 合併時接上。
+- 中斷留下的暫存檔只認自己取的名字（`vault-migrate.ts` 的 `OWN_TMP`、`IMPORT_TMP`），完全相符才刪。
+- 互斥：Unix 的舊 socket 要在 `sock.lock` 裡確認沒人聽才刪，不然兩個程式會各刪各的。
 - 半行的明文看不懂，照規劃原樣留著，所以 `status` 可能一直顯示還有 1 筆明文。
 - 重開機的判斷：Linux 用 `boot_id`，macOS 用 `kern.bootsessionuuid`，Windows 用登錄檔的 `BootId`。查不出來就不自動刪，只提醒。
 - 舊版 TUI 的判斷：心跳有 `viewing` 卻沒有 `sealed: true`。
