@@ -2,6 +2,12 @@
 
 新的放上面。
 
+## 2026-12-18　開啟、關閉加密，轉換既有的檔案
+
+- 程式 commit：`12c6a2d` 與後面的 fix、test（可送回主倉庫）。新增 `vault-migrate.ts`、`vault-migrate.test.ts`，指令多了 `status`、`enable`、`disable`、`clean`。
+- 沒開加密的人沒有變化。`vault.json` 多兩個可省略的欄位：`acceptSameDisk`、`plainBoot`。socket 多 `export-key`，TUI 的心跳多 `sealed`。
+- 驗證：三個平台的自動測試，開啟與關閉的每一步都強制結束過一次；五萬則在 Windows 約 2 秒；Windows 終端機用開機密碼走過整套；舊版實際讀過關閉後的資料。沒有登入 LINE，沒有測真的斷電與重開機。
+
 ## 2026-12-18　加密接上 daemon（第一步：能讀寫、能解鎖）
 
 - 程式 commit：`bb08f79`、`a67eb1f`，審查後修正 `f201b11`、`e030643`（可送回主倉庫）。新增 `vault.ts`、`state-file.ts`、`prompt.ts`、`vault.test.ts` 與 `unlock` 指令。
