@@ -149,8 +149,8 @@ async function runStatus() {
     console.log(`鑰匙：${WEAKNESS[cfg.store]()}。\n      用同一個帳號執行的程式都擋不住。`);
     const alive = cfg.on && await daemonAlive();
     const why = alive ? ((await request({ cmd: "state" })).vault ?? { error: "daemon 是舊版，請重新啟動它" }).error : (await whyNoKey(cfg))?.message;
-    console.log(`鑰匙現在拿得到嗎：${why ? `不行，${why}` : "可以"}`);
-    console.log("金鑰備份：" + { none: "還沒有備份。這台壞了就讀不回來，請執行 export-key", outdated: "過期了，備份的是以前的鑰匙，請重新執行 export-key", ok: `有，${cfg.backup?.at.slice(0, 10)} 匯出` }[backupState(cfg)]);
+    console.log(`鑰匙現在拿得到嗎：${!why ? "可以" : !alive && cfg.store === "passphrase" ? "要由人輸入開機密碼" : `不行，${why}`}`);
+    console.log("金鑰備份：" + { none: "還沒有備份。這台壞了就讀不回來，請執行 export-key", outdated: "過期了，備份的是以前的鑰匙，請重新執行 export-key", ok: `有，${new Date(cfg.backup?.at ?? 0).toLocaleDateString()} 匯出` }[backupState(cfg)]);
   }
   for (const { file, plain, sealed, error } of rows) {
     console.log(`${basename(file)}：${error ? `讀不了（${error}）` : `明文 ${plain} 筆，加密 ${sealed} 筆`}`);
@@ -266,7 +266,7 @@ async function runClean() {
   const cfg = readVault();
   const failed = await openVault({ passphrase: cfg?.on ? await askBoot(cfg) : undefined, remember: false });
   if (failed) throw failed;
-  if ((await ask(`會刪掉：\n${plainBackups().join("\n")}\n刪掉後就只剩加密過的存檔。輸入 clean 繼續，其他的會取消：`)).trim().toLowerCase() !== "clean") throw new Error("已取消，沒有刪掉任何檔案");
+  if ((await ask(`會刪掉：\n${plainBackups().join("\n")}\n裡面的訊息現在的存檔都有，才會刪。輸入 clean 繼續，其他的會取消：`)).trim().toLowerCase() !== "clean") throw new Error("已取消，沒有刪掉任何檔案");
   const { dropped, kept } = dropPlain();
   if (dropped.length) console.log(`已刪掉：${dropped.join("、")}\n${NOT_WIPED}`);
   if (kept.length) throw new Error(`裡面有現在的存檔沒有的內容，沒有刪，請自己看過：${kept.join("、")}`);

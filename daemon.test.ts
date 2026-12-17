@@ -163,7 +163,7 @@ if (WORLD) {
 async function test() {
   const assert = (await import("node:assert")).default;
   const { spawn } = await import("node:child_process");
-  const { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } = await import("node:fs");
+  const { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } = await import("node:fs");
   const { connect } = await import("node:net");
   const { newKey, vaultOf, wrapKey, keyId } = await import("./vault-format.js");
   const { tmpdir } = await import("node:os");
@@ -790,8 +790,10 @@ async function test() {
       await a.until("新提醒", () => a.ids().includes(fresh.id));
       await a.rounds(2);
       assert(lstatSync(a.at("state.enc")).isDirectory());
-      rmSync(a.at("state.enc"), { recursive: true });
-      writeFileSync(a.at("state.enc"), old);
+      // 中間沒有檔案的空檔要很短：daemon 剛好在那時讀，會當成真的沒有
+      writeFileSync(a.at("old.enc"), old);
+      rmdirSync(a.at("state.enc"));
+      renameSync(a.at("old.enc"), a.at("state.enc"));
       const saved = () => { try { return JSON.parse(a.vault.open("state", readFileSync(a.at("state.enc"), "utf8"))).map((v: M) => v.id).join(); } catch { return ""; } };
       await a.until("合在一起存回去", () => saved() === [all[0].id, fresh.id].join());
       assert.deepEqual((await a.ask({ cmd: "state" })).vip.map((v: M) => v.id), [all[0].id, fresh.id]);
