@@ -9,14 +9,14 @@ import { replaceFile, STATE_DIR, STATE_FILE } from "./paths.js";
 import { memoryFile, openText, seal, vaultState } from "./vault.js";
 import { VaultError } from "./vault-store.js";
 
-const VIP_FILE = join(STATE_DIR, "state.enc");
+export const VIP_FILE = join(STATE_DIR, "state.enc");
 const HIDDEN = "內容已加密，請改用 cli.ts state";
 
-/** 先寫暫存再 rename：讀的人不會看到寫到一半的檔案。 */
-function put(file: string, text: string): void {
+/** 先寫暫存再 rename：讀的人不會看到寫到一半的檔案。flush：等真的寫進硬碟。 */
+export function putFile(file: string, text: string, flush = false): void {
   const tmp = `${file}.tmp`;
   rmSync(tmp, { force: true }); // 上次中斷留下的可能權限比較寬，或是捷徑
-  writeFileSync(tmp, text, { mode: 0o600 });
+  writeFileSync(tmp, text, { mode: 0o600, flush });
   replaceFile(tmp, file);
 }
 
@@ -32,17 +32,17 @@ interface Snapshot {
 
 export function writeStateFile(state: Snapshot): void {
   const vault = vaultState();
-  if (vault.status === "off") return put(STATE_FILE, JSON.stringify(state, null, 2));
+  if (vault.status === "off") return putFile(STATE_FILE, JSON.stringify(state, null, 2));
   const file = memoryFile("state.json");
   if (file) {
-    put(file, JSON.stringify({ ...state, vault }, null, 2));
+    putFile(file, JSON.stringify({ ...state, vault }, null, 2));
     // 每次都換一次捷徑：監看 state.json 的程式才知道有變
     const tmp = `${STATE_FILE}.tmp`;
     rmSync(tmp, { force: true });
     symlinkSync(file, tmp);
     return renameSync(tmp, STATE_FILE);
   }
-  put(STATE_FILE, JSON.stringify({
+  putFile(STATE_FILE, JSON.stringify({
     ...state,
     me: state.me && { ...state.me, displayName: HIDDEN },
     chats: state.chats.map((c) => ({ ...c, name: HIDDEN, lastText: HIDDEN, lastFrom: HIDDEN })),
@@ -59,7 +59,7 @@ export function saveVip(vip: object[]): void {
   if (vaultState().status === "off") return;
   const text = JSON.stringify(vip);
   if (text === savedVip) return;
-  put(VIP_FILE, seal("state", text));
+  putFile(VIP_FILE, seal("state", text));
   savedVip = text;
 }
 

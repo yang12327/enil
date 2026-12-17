@@ -9,7 +9,7 @@ for (const remote of [true, false]) {
   }
   checkCommand("search", remote);
 }
-for (const cmd of ["login", "archive", "unlock"]) {
+for (const cmd of ["login", "archive", "unlock", "export-key"]) {
   assert.throws(() => checkCommand(cmd, true), /不能從遠端用/);
   checkCommand(cmd, false);
 }

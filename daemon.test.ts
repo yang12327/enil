@@ -699,6 +699,40 @@ async function test() {
   {
     const all = span(1, last, now - HOUR, 3);
     const a = account({ messages: all }, all, [], "keyring");
+    const backup = a.dir + ".enilkey";
+    await check("加密開著：啟動時補完明文；金鑰由 daemon 匯出；舊版 TUI 連進來會提醒一次", a, async () => {
+      try {
+        // 匯入的其中一批換不掉（這裡用同名目錄）：只講，不擋登入
+        mkdirSync(a.at("imports/bad.jsonl"), { recursive: true });
+        writeFileSync(a.at("imports/a.jsonl"), '{"id":"a"}\n{"text":"匯入的假訊息"}\n');
+        writeFileSync(a.at("archive.jsonl"), readFileSync(a.at("archive.jsonl"), "utf8") + JSON.stringify({ id: "9", chat: c(1), text: "舊版留下的明文", time: 9 }) + "\n");
+        a.start();
+        await a.until("登入", () => a.state().login?.status === "ok");
+        assert.deepEqual(a.leaks("舊版留下的明文"), ["archive.jsonl.plain-backup"]);
+        assert(!readFileSync(a.at("imports/a.jsonl"), "utf8").includes("假訊息"));
+        assert.match(a.out(), /bad\.jsonl 還有明文，這次沒轉成/);
+        assert.equal((await a.ask({ cmd: "search", query: "舊版留下的明文" })).total, 1);
+
+        assert.equal((await a.ask({ cmd: "state" })).vault.backup, "none");
+        await a.ask({ cmd: "export-key", path: backup, passphrase: PASS });
+        const { openBackup, readBackup } = await import("./vault-backup.js");
+        assert.equal(vaultOf(await openBackup(readBackup(backup), PASS)).kid, a.vault.kid);
+        assert.equal((await a.ask({ cmd: "state" })).vault.backup, "ok");
+        assert.equal((await a.request({ cmd: "export-key", path: a.at("in.enilkey"), passphrase: PASS })).ok, false, "放在自己的資料夾要拒絕");
+        assert(!a.out().includes(PASS));
+
+        await a.ask({ cmd: "state" }); // CLI 沒有 viewing，不算
+        await a.ask({ cmd: "state", viewing: null, sealed: true });
+        assert.doesNotMatch(a.out(), /TUI 太舊/);
+        for (let i = 0; i < 2; i++) await a.ask({ cmd: "state", viewing: null });
+        assert.equal(a.out().split("TUI 太舊").length, 2);
+        if (process.platform !== "win32") await a.until("通知", () => a.alerts().includes("TUI 太舊"));
+      } finally { rmSync(backup, { force: true }); }
+    });
+  }
+  {
+    const all = span(1, last, now - HOUR, 3);
+    const a = account({ messages: all }, all, [], "keyring");
     await check("用開機密碼：打錯不解鎖，打對就登入；重開要不要再輸入看有沒有記憶體檔案系統", a, async () => {
       await a.usePassphrase();
       a.start();

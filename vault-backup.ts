@@ -98,9 +98,24 @@ export async function exportKey(file: string, passphrase: string, cfg: VaultConf
 export const backupState = (cfg: VaultConfig): "none" | "ok" | "outdated" =>
   !cfg.backup ? "none" : cfg.backup.kid === cfg.kid ? "ok" : "outdated";
 
+/** 會加密的檔案，不含匯入的。 */
+export const DATA_FILES: readonly [Purpose, string][] = [
+  ["archive", ARCHIVE_FILE], ["storage", STORAGE_FILE], ["state", join(STATE_DIR, "state.enc")], ["catchup", CATCHUP_FILE],
+];
+
+/** 匯入的每一批，含撤回的。 */
+export const importFiles = (): string[] => ["imports", join("imports", "removed")].flatMap((name) => {
+  const dir = join(STATE_DIR, name);
+  try {
+    return readdirSync(dir).filter((f) => f.endsWith(".jsonl")).map((f) => join(dir, f));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw err;
+  }
+});
+
 /** 狀態目錄裡加密過的資料：用到哪幾把鑰匙，以及最多 20 筆樣本。unread 是讀不了、不知道有沒有的。一次只讀一個檔，讀完就放掉。 */
 export function scanSealed() {
-  const imports = join(STATE_DIR, "imports");
   const unread = new Map<Purpose, Error>();
   const read = <T>(purpose: Purpose, get: () => T, none: T): T => {
     try { return get(); } catch (err) {
@@ -108,11 +123,7 @@ export function scanSealed() {
       return none;
     }
   };
-  const batches = read("import", () => readdirSync(imports), []).filter((f) => f.endsWith(".jsonl"));
-  const files: [Purpose, string][] = [
-    ["archive", ARCHIVE_FILE], ["storage", STORAGE_FILE], ["state", join(STATE_DIR, "state.enc")], ["catchup", CATCHUP_FILE],
-    ...batches.map((f): [Purpose, string] => ["import", join(imports, f)]),
-  ];
+  const files = [...DATA_FILES, ...read("import", importFiles, []).map((f): [Purpose, string] => ["import", f])];
   const kids = new Set<string>();
   const samples: { purpose: Purpose; text: string }[] = [];
   for (const [purpose, file] of files) {

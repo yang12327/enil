@@ -25,7 +25,8 @@ import { appendArchive, archiveLines, olderFrom, readArchive, timeIn, unreadable
 import { archiveFrom, searchArchive } from "./search.js";
 import { checkCommand } from "./request.js";
 import { loadVip, saveVip, stateHidden, writeStateFile } from "./state-file.js";
-import { openVault, remembered, requireVault, vaultState } from "./vault.js";
+import { exportHeld, openVault, remembered, requireVault, vaultState } from "./vault.js";
+import { finishMigration } from "./vault-migrate.js";
 import { readVault, VaultError } from "./vault-store.js";
 import { squareChats, squarePage } from "./square.js";
 import { activityPayload, apnsPush, voipPush, type ApnsConfig, type PushDevice } from "./apns.js";
@@ -167,6 +168,7 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
     // 正在看的那個不必再彈。帶期限是因為介面可能沒道別就消失（當掉、終端機被關）。
     if ("viewing" in req) {
       viewing = req.viewing ? { chat: String(req.viewing), until: Date.now() + VIEWING_TTL_MS } : undefined;
+      if (!req.sealed) warnOldTui();
     }
     return { ...state, features: FEATURES, vault: vaultState() };
   },
@@ -178,6 +180,11 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
     if (failed) throw failed;
     wake?.();
     return { remembered: remembered() };
+  },
+  /** 把金鑰備份到檔案。path 是這台電腦上的完整路徑。 */
+  async "export-key"(_line, req) {
+    await exportHeld(String(req.path ?? ""), String(req.passphrase ?? ""));
+    return { exported: true };
   },
   async login() {
     if (line) return { status: "ok" };
@@ -694,6 +701,18 @@ function hasOverlay(): boolean {
 const VIEWING_TTL_MS = 25_000;
 let viewing: { chat: string; until: number } | undefined;
 
+let toldOldTui = false;
+/** 舊版的 TUI 自己讀存檔，加密後只會顯示找不到。它的心跳沒有 sealed，看到就提醒更新，一次啟動只講一次。 */
+function warnOldTui() {
+  if (toldOldTui || vaultState().status === "off") return;
+  toldOldTui = true;
+  const [title, text] = ["enil 的 TUI 太舊", "這個版本讀不了加密過的存檔，搜尋會顯示找不到。請重新編譯 TUI。"];
+  console.warn(`⚠️  ${title}：${text}`);
+  const [cmd, args] = process.platform === "darwin"
+    ? ["osascript", ["-e", `display notification "${text}" with title "${title}"`]] : ["notify-send", [title, text]];
+  execFile(cmd as string, args as string[], () => { /* 發不出去的話 log 裡有 */ });
+}
+
 /**
  * 沒有大彈窗可用時的退路：一個不會自己消失的系統通知（大小由桌面決定，我們管不了）。
  * 由 daemon 發而不是介面發 —— 介面沒開、縮小、沒焦點的時候才是最需要它的時候。
@@ -972,7 +991,7 @@ const sha = (s: string) => createHash("sha256").update(s).digest();
 // 先雜湊再比：timingSafeEqual 要兩邊等長，而且長度本身也不該漏出去。
 const tokenOk = (t: unknown) => typeof t === "string" && timingSafeEqual(sha(t), sha(REMOTE_TOKEN));
 
-const NO_SESSION = new Set(["state", "login", "unlock", "file", "push-register", "vip", "search", "archive"]);
+const NO_SESSION = new Set(["state", "login", "unlock", "export-key", "file", "push-register", "vip", "search", "archive"]);
 
 const onConn = (remote: boolean) => (sock: Socket) => {
   let authed = !remote;
@@ -1211,6 +1230,7 @@ async function begin() {
     opening = openVault();
   }
   if (!restored) restore();
+  await finishMigration();
   seedKnownFromArchive();
   await startLogin(false);
 }

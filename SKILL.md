@@ -199,6 +199,11 @@ npx tsx cli.ts archive --follow              # 持續輸出新訊息（含編輯
 
 只從開始存的那天算起，補不回過去。
 
+不要直接讀 `archive.jsonl`：使用者可以開啟加密，開了以後檔案裡是密文。上面的指令不管有沒有加密都一樣能用。
+錯誤說「還沒解鎖」「要輸入密碼」或「鑰匙拿不到」時，不是沒有資料，請使用者自己在終端機處理
+（`npx tsx vault-cli.ts status` 看原因）。開啟、關閉、解鎖都要人輸入，agent 不要代做。
+開啟後刪掉的明文不保證從硬碟清除。加密的指令要 Node 22.13 以上，說明在 README 的「加密」。
+
 ## 常用組合
 
 ```bash
@@ -243,5 +248,5 @@ npx tsx cli.ts chats 50 | jq -r '.[]|select(.unread>0)|"\(.unread)  \(.name)"'
 ## 相關
 
 `~/.local/state/enil/state.json` 是 daemon 的唯讀快照（登入狀態、未讀數），
-omarchy 的 bar 外掛 `io.github.unayung.line` 就是讀它。要輪詢未讀數用這個檔比
+omarchy 的 bar 外掛 `io.github.unayung.line` 就是讀它。加密開著時，Linux 以外的平台只剩未讀數與登入狀態。要輪詢未讀數用這個檔比
 反覆呼叫 CLI 便宜。

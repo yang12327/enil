@@ -26,6 +26,10 @@ export interface VaultConfig {
   wrapped?: Wrapped;
   /** 最近一次匯出金鑰備份檔的是哪一把、什麼時候 */
   backup?: { kid: string; at: string };
+  /** 同意過鑰匙檔跟資料在同一顆硬碟（file 才有） */
+  acceptSameDisk?: true;
+  /** 明文備份是哪次開機留的（vault-migrate.ts） */
+  plainBoot?: string;
 }
 
 export interface StoreOpts {
@@ -234,6 +238,13 @@ export async function withVaultLock<T>(run: () => Promise<T>): Promise<T> {
   }
 }
 
+/** 改 vault.json 的一部分：上鎖、重讀、只換 change 給的。 */
+export const updateVault = (change: (now: VaultConfig) => VaultConfig): Promise<void> => withVaultLock(async () => {
+  const now = readVault();
+  if (!now) throw new Error("vault.json 不見了");
+  writeVault(change(now));
+});
+
 const bindOf = (id: string, kid: string) => `enil-vault 1 ${id} ${kid}`;
 
 /** 向選定的來源拿鑰匙，並核對編號。 */
@@ -251,7 +262,7 @@ export const whyNoKey = (cfg: VaultConfig): Promise<VaultError | undefined> => l
   throw err;
 });
 
-async function fetchKey({ store, id, kid, wrapped }: VaultConfig, opts: StoreOpts): Promise<Buffer> {
+async function fetchKey({ store, id, kid, wrapped, acceptSameDisk }: VaultConfig, opts: StoreOpts): Promise<Buffer> {
   switch (store) {
     case "keyring": {
       const text = await keyringGet(await keyringEntry(id));
@@ -261,7 +272,7 @@ async function fetchKey({ store, id, kid, wrapped }: VaultConfig, opts: StoreOpt
     case "systemd":
       return decode(await systemdCreds(["decrypt", "--user", "--name=enil-key", "-", "-"], readCred(id)), "systemd 保管處");
     case "file":
-      return readKeyFile(opts);
+      return readKeyFile({ acceptSameDisk: acceptSameDisk || opts.acceptSameDisk });
     case "passphrase": {
       if (!wrapped) throw new VaultError("missing", "vault.json 裡沒有用密碼包住的鑰匙");
       try {

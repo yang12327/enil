@@ -439,7 +439,7 @@ impl App {
     /// 所以開關聊天室、焦點變化時都要馬上叫一次，不能只靠定期的那一次。
     fn check_session(&self) {
         let viewing = if self.focused { self.open.clone() } else { None };
-        self.spawn(move || match client::request(serde_json::json!({ "cmd": "state", "viewing": viewing })) {
+        self.spawn(move || match client::request(serde_json::json!({ "cmd": "state", "viewing": viewing, "sealed": true })) {
             Ok(state) => Update::Session(logged_in_mid(&state).is_some()),
             Err(_) => Update::Online(false),
         });
