@@ -64,7 +64,8 @@ npx tsx cli.ts send <chat> <text...>          # 送文字
 npx tsx cli.ts sendfile <chat> <path>         # 送檔案／圖片，支援 ~
 npx tsx cli.ts broadcast <名單檔> <text...>   # 群發，見下節
 npx tsx cli.ts search <詞...> [--chat mid] [--limit N]         # 搜尋存檔，見「長期歷史」
-npx tsx cli.ts archive [--chat mid] [--since 時間] [--follow]  # 存檔原樣輸出，一行一則
+npx tsx cli.ts archive [--chat mid] [--since 時間] [--follow | --imported]  # 存檔原樣輸出，一行一則
+npx tsx cli.ts import <檔案> [--me 名字] [--yes]              # 匯入官方 LINE 匯出的 txt，見「匯入」
 npx tsx cli.ts squares                        # 加入的 OpenChat（不在 chats 裡）
 npx tsx cli.ts sread <squareChatMid> [count]  # 讀某個 OpenChat 聊天室的訊息
 npx tsx cli.ts squarechats                    # 社群裡的聊天室（m 開頭），sread 要的 mid 從這裡看
@@ -173,6 +174,8 @@ npx tsx cli.ts chats 200 | jq -r 'sort_by(-.lastTime)[0:10][]|"\(.name)：\(.las
 | `reactions` | 表情回應 `[{from, type}]`，`type` 是 `NICE` `LOVE` `FUN` `AMAZING` `SAD` `OMG`，認不得的是 `OTHER` |
 | `mentions` | 這則 @ 了誰（mid）；`"all"` 是 @所有人 |
 | `archived` | 從本機存檔補的（伺服器已經不留了）。是存檔當下的快照（編輯過的取最後一個解得開的版本）：沒有後來的已讀數、表情、收回，也不能 `download` |
+| `imported` | 從官方 LINE 的 txt 匯入的，值是哪一批。`id` 是 `imp-` 開頭，`time` 只準到分鐘（`timePrecision`） |
+| `kind` | 匯入的才有，看起來是 `photo` `sticker` `call` `unsent` `system` 這類；`text` 一定是 txt 的原文 |
 
 ## 長期歷史
 
@@ -197,7 +200,27 @@ npx tsx cli.ts archive --follow              # 持續輸出新訊息（含編輯
 - `--follow` 斷線會 exit 1。重跑時 `--since` 給收過最大的 `time`，中間的會補齊，但收過的可能重來很多行，
   要自己處理重複。不能看到收過的 `id` 就丟，編輯會跟著不見。
 
-只從開始存的那天算起，補不回過去。
+只從開始存的那天算起。更早的要從官方 LINE 匯出 txt 再匯入。
+
+### 匯入
+
+```bash
+npx tsx cli.ts import <檔案>                   # 只預覽，不寫任何東西，exit 2
+npx tsx cli.ts import <檔案> --me <名字> --yes # 匯入
+npx tsx cli.ts imports                         # 匯入紀錄與 id
+npx tsx cli.ts import-remove <id>              # 撤回；import-restore 放回來；import-delete 刪掉已撤回的
+npx tsx cli.ts import-edit <id> [--chat mid | --separate] [--me 名字] [--person 名字=mid] [--yes]  # 沒有 --yes 只預覽
+npx tsx cli.ts importedchats                   # 另外放的聊天室，只能看
+```
+
+- 先看預覽的 `questions`，有東西就要先問使用者，**不要自己猜**：
+  `chat` 用 `--chat <mid>`（從 `candidates` 挑）或 `--separate`；`me` 用 `--me <名字>`（`suggestedMe` 只是建議，都不是就給空字串）；
+  `names` 用 `--name <名字>`，可以給好幾個；`dateOrder` 用 `--date-order mdy` 或 `dmy`。
+- `warnings` 的 `hours-off`：跟已經有的訊息剛好差幾小時，確認後加 `--shift-hours=N`。`same-name`：有人同名，分不出是誰。
+- `import-edit` 換聊天室時先看 `confirm`：原本手動指定、但不是新聊天室現在成員的人（改到社群時是全部），要問使用者是誰，再用 `--person` 指定。改成另外放時不檢查。
+- 社群裡會保留以前的手動指定；一般群組用 `--me` 選了自己，會蓋掉那個名字以前的指定。
+- stderr 出現「少了匯入的 …」：那一批讀不了，結果裡沒有它，要告訴使用者。
+- `read`、`search` 都含匯入的；`archive` 要加 `--imported` 才有，`--follow` 永遠沒有。
 
 ## 常用組合
 

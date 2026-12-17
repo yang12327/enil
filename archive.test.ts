@@ -31,13 +31,13 @@ fs.appendFileSync = ((f: any, data: string, ...rest: any[]) => {
 }) as any;
 syncBuiltinESMExports();
 
-const { appendArchive, archiveLines, olderFrom, readArchive, timeIn } = await import("./archive.js");
+const { appendArchive, archiveLines, readArchive } = await import("./archive.js");
+const { ChatView } = await import("./import-merge.js");
 const { ARCHIVE_FILE } = await import("./paths.js");
 
 const msg = (id: string, time: number, text: string, extra: Partial<Msg> = {}) =>
   ({ id, chat: "c1", from: "u1", fromName: "小明", text, time, contentType: "NONE", ...extra }) as Msg;
-const older = (edge = Number.MAX_SAFE_INTEGER, count = 20) =>
-  olderFrom(archiveLines(), "c1", edge, count, new Set()).map((m) => m.text);
+const older = () => new ChatView("c1", []).sync(archiveLines()).list().map((m) => m.text);
 /** 記憶體裡的跟硬碟上的完全相同（剛追加過，檔尾一定有換行）。 */
 const sameAsDisk = () => assert.equal(archiveLines().join("\n") + "\n", readFileSync(ARCHIVE_FILE, "utf8"));
 
@@ -60,8 +60,6 @@ try {
   appendArchive(msg("3", 300, "晚"));
   appendArchive(msg("2", 999, "編輯後"));
   assert.deepEqual(older(), ["早", "編輯後", "晚"]); // 編輯後的內容，留在原本的位置
-  assert.deepEqual(older(250), ["早", "編輯後"]);     // 往前翻頁也看得到
-  assert.equal(timeIn(archiveLines(), "2"), 200);
   sameAsDisk();
   assert.equal(reads, 1);
 

@@ -24,6 +24,8 @@ export const MEDIA_DIR = join(STATE_DIR, "media");
 export const STORAGE_FILE = join(STATE_DIR, "storage.json");
 /** 收到的訊息一則一行，只增不刪 —— LINE 伺服器只留約兩週，要長期歷史只能自己存。 */
 export const ARCHIVE_FILE = join(STATE_DIR, "archive.jsonl");
+/** 從官方 LINE 的 txt 匯入的訊息，一批一個檔；removed/ 是撤回的。見 archive.ts。 */
+export const IMPORTS_DIR = join(STATE_DIR, "imports");
 /** 離線補抓的進度與補不回來的區間，見 catchup.ts。 */
 export const CATCHUP_FILE = join(STATE_DIR, "catchup.json");
 /** 群發紀錄，一次送出一行。同一個 --tag 重跑時靠它跳過已送出的對象。 */

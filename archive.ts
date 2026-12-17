@@ -1,7 +1,10 @@
 // archive.jsonl 的讀與寫：LINE 對次要裝置只留約兩週，更早的只剩我們自己存的這份（見 CLAUDE.md）。
 // 整份留在記憶體，只有 daemon 會寫，所以讀寫都要走這裡 —— 別處直接寫檔，大小變了才會重讀。
-import { appendFileSync, closeSync, fstatSync, openSync, readFileSync, readSync, statSync } from "node:fs";
-import { ARCHIVE_FILE } from "./paths.js";
+import { appendFileSync, closeSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { open } from "node:fs/promises";
+import { join } from "node:path";
+import { ARCHIVE_FILE, IMPORTS_DIR, replaceFile } from "./paths.js";
 import type { Msg } from "./line.js";
 import { openText, requireVault, seal } from "./vault.js";
 import { VaultError } from "./vault-store.js";
@@ -16,36 +19,30 @@ export function addVersion(byId: Map<string, Msg>, m: Msg): void {
   else if (!m.decryptFailed || first.decryptFailed) byId.set(m.id, { ...m, time: first.time });
 }
 
-/**
- * 某聊天室時間 ≤ edge 的最新 count 則，舊到新，不含 skip 裡的 id。補上 archived: true ——
- * 那是存檔當下的快照：沒有後來的已讀數、表情、收回，也不能 download（daemon 沒有它的原始資料）。
- */
-export function olderFrom(lines: readonly string[], chat: string, edge: number, count: number, skip: Set<string>): (Msg & { archived: true })[] {
+/** 固定的先後：同一毫秒的也要排得出來，翻頁才不會漏或重複。 */
+export const byPlace = (a: Msg, b: Msg) => a.time - b.time || a.id.length - b.id.length || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+
+/** 某聊天室存過的每一則，舊到新。 */
+export function roomOf(lines: readonly string[], chat: string): Msg[] {
   const byId = new Map<string, Msg>();
   for (const l of lines) {
     if (!l.includes(chat)) continue; // 先粗篩，省掉大部分 JSON.parse
     try {
       const m = JSON.parse(l) as Msg;
-      if (m.chat === chat && !skip.has(m.id)) addVersion(byId, m);
+      if (m.chat === chat) addVersion(byId, m);
     } catch { /* 壞掉的一行 */ }
   }
-  return [...byId.values()].filter((m) => m.time <= edge)
-    .sort((a, b) => a.time - b.time).slice(-count).map((m) => ({ ...m, archived: true }));
-}
-
-/** 存檔裡某則訊息的時間。往前翻頁的錨點是 archive 來的訊息時，daemon 只能從這裡知道它多舊。 */
-export function timeIn(lines: readonly string[], id: string): number | undefined {
-  for (const l of lines) {
-    if (!l.includes(id)) continue;
-    try {
-      const m = JSON.parse(l) as Msg;
-      if (m.id === id) return m.time;
-    } catch { /* 壞掉的一行 */ }
-  }
+  return [...byId.values()].sort(byPlace);
 }
 
 /** 記憶體裡的存檔（已經解開），與它對應的檔案大小（位元組）。bad：加密過但解不開的行數，那些不在 lines 裡。 */
 let cache: { lines: string[]; size: number; bad: number } | undefined;
+
+function linesOf(raw: Buffer): string[] {
+  const lines = raw.toString("utf8").split("\n");
+  if (lines.at(-1) === "") lines.pop(); // 檔尾的換行，不是一行
+  return lines;
+}
 
 /**
  * 整份存檔，一行一個元素。還沒有存檔是空的，有卻讀不了、或加密了但沒有鑰匙就丟錯。檔案大小跟快取記的一樣就不重讀。回傳的是快取本身，不能改。
@@ -58,8 +55,7 @@ export function readArchive(): readonly string[] {
   try {
     if (cache?.size !== statSync(ARCHIVE_FILE).size) {
       const raw = readFileSync(ARCHIVE_FILE);
-      const rows = raw.toString("utf8").split("\n");
-      if (rows.at(-1) === "") rows.pop(); // 檔尾的換行，不是一行
+      const rows = linesOf(raw);
       const lines: string[] = [];
       for (const row of rows) {
         try { lines.push(openText("archive", row)); } catch (err) { if (err instanceof VaultError) throw err; }
@@ -107,4 +103,100 @@ export function appendArchive(m: Msg): string {
   } finally {
     closeSync(fd);
   }
+}
+
+// ------------------------------------------------------------------ 匯入的批次
+
+// 一批一個檔：第一行是說明，後面一則一行；加密開著時每一行各自加密。撤回就是搬到 removed/。archive.jsonl 完全不動。
+const REMOVED_DIR = join(IMPORTS_DIR, "removed");
+const batchFile = (id: string, removed: boolean) => join(removed ? REMOVED_DIR : IMPORTS_DIR, `${id}.jsonl`);
+
+/** 有哪些批次，沒有順序。 */
+export function batchFiles(): { id: string; removed: boolean }[] {
+  return [false, true].flatMap((removed) => {
+    let names: string[] = [];
+    try { names = readdirSync(removed ? REMOVED_DIR : IMPORTS_DIR); } catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; }
+    return names.filter((n) => n.endsWith(".jsonl")).map((n) => ({ id: n.slice(0, -6), removed }));
+  });
+}
+
+/** 某一批的檔案內容有問題。沒有鑰匙不算，那是 VaultError。 */
+export class BrokenBatch extends Error {}
+function openRow(row: string): string {
+  try { return openText("import", row); } catch (err) { throw err instanceof VaultError ? err : new BrokenBatch((err as Error).message); }
+}
+
+/** head：第一行的說明。total：後面有幾則。rows()：用到才解開。 */
+export function readBatch(id: string, removed: boolean): { head: string; total: number; rows(): string[] } {
+  const [head, ...rows] = linesOf(readFileSync(batchFile(id, removed)));
+  return { head: openRow(head ?? ""), total: rows.length, rows: () => rows.map(openRow) };
+}
+
+/** 只讀第一行的說明。 */
+export function readBatchHead(id: string, removed: boolean): string {
+  const fd = openSync(batchFile(id, removed), "r");
+  try {
+    const parts: Buffer[] = [];
+    for (let end = -1; end < 0;) {
+      const part = Buffer.alloc(1 << 16);
+      const n = readSync(fd, part);
+      end = n ? part.subarray(0, n).indexOf(0x0a) : 0;
+      parts.push(part.subarray(0, end < 0 ? n : end));
+    }
+    return openRow(Buffer.concat(parts).toString("utf8"));
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * 寫一批。先寫暫存檔、強制寫進硬碟、讀回來核對，最後一次換名 —— 中間斷掉等於沒寫過。
+ * 分段寫，幾十萬則的時候 daemon 還收得到新訊息。
+ */
+export async function writeBatch(id: string, rows: Iterable<string>): Promise<void> {
+  requireVault();
+  mkdirSync(IMPORTS_DIR, { recursive: true });
+  const tmp = batchFile(id, false) + ".tmp";
+  try {
+    const hash = createHash("sha256");
+    const back = createHash("sha256");
+    const fh = await open(tmp, "w+", 0o600);
+    try {
+      let part: string[] = [];
+      const flush = async () => {
+        const data = Buffer.from(part.join(""));
+        part = [];
+        hash.update(data);
+        await fh.appendFile(data);
+      };
+      for (const row of rows) if (part.push(seal("import", row) + "\n") >= 5_000) await flush();
+      await flush();
+      await fh.sync();
+      const buf = Buffer.alloc(1 << 20);
+      for (let at = 0, n; (n = (await fh.read(buf, 0, buf.length, at)).bytesRead) > 0; at += n) back.update(buf.subarray(0, n));
+    } finally {
+      await fh.close();
+    }
+    if (hash.digest("hex") !== back.digest("hex")) throw new Error("寫進去的跟讀回來的不一樣");
+    replaceFile(tmp, batchFile(id, false));
+  } catch (err) {
+    rmSync(tmp, { force: true });
+    throw err;
+  }
+}
+
+/** 撤回，或放回來。 */
+export function moveBatch(id: string, removed: boolean): void {
+  mkdirSync(REMOVED_DIR, { recursive: true });
+  renameSync(batchFile(id, !removed), batchFile(id, removed));
+}
+
+/** 真的刪掉。只刪已經撤回的。 */
+export const deleteBatch = (id: string): void => rmSync(batchFile(id, true));
+
+/** 清掉上次寫到一半的暫存檔。只有 daemon 啟動時能叫。 */
+export function cleanBatches(): void {
+  let names: string[] = [];
+  try { names = readdirSync(IMPORTS_DIR); } catch { /* 還沒匯入過 */ }
+  for (const n of names) if (n.endsWith(".jsonl.tmp")) try { rmSync(join(IMPORTS_DIR, n), { force: true }); } catch { /* 正被占用，下次再清 */ }
 }

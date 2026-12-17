@@ -2,6 +2,15 @@
 
 新的放上面。
 
+## 2026-12-18　匯入聊天記錄
+
+- feat commit 可送回主倉庫。新增 `imports.ts`、`import-merge.ts` 與測試；CLI 的 `import` 系列指令，daemon 的 `importPreview` 等八個指令。
+- 匯入的存在 `imports/`，`archive.jsonl` 的內容與格式沒有改。`search`、`history`、`squareRead` 會包含匯入的，標 `imported`。
+- 修正：往前翻頁時，同一時刻有多則訊息會漏或重複；起點找不到時改回錯誤，不再當成翻到底。
+- 審查後修正：翻頁不影響搜尋結果、收回與通話分開算、換聊天室只留現在成員的手動對應、預覽不抓大頭貼、壞掉的一批不影響其他聊天室。
+- 接上加密：開著時 `imports/` 逐行加密，拿不到鑰匙時匯入相關指令先說原因。沒開時格式不變。既有的檔案還不會跟著開關轉換。
+- 驗證：Windows 11、Node 24，用假的 LINE 連線和編造的對話，含 40 萬則與匯入途中強制結束。沒有登入 LINE。
+
 ## 2026-12-18　加密接上 daemon（第一步：能讀寫、能解鎖）
 
 - 程式 commit：`bb08f79`、`a67eb1f`，審查後修正 `f201b11`、`e030643`（可送回主倉庫）。新增 `vault.ts`、`state-file.ts`、`prompt.ts`、`vault.test.ts` 與 `unlock` 指令。

@@ -108,7 +108,7 @@ export function scanSealed() {
       return none;
     }
   };
-  const batches = read("import", () => readdirSync(imports), []).filter((f) => f.endsWith(".jsonl"));
+  const batches = ["", "removed"].flatMap((d) => read("import", () => readdirSync(join(imports, d)), []).filter((f) => f.endsWith(".jsonl")).map((f) => join(d, f)));
   const files: [Purpose, string][] = [
     ["archive", ARCHIVE_FILE], ["storage", STORAGE_FILE], ["state", join(STATE_DIR, "state.enc")], ["catchup", CATCHUP_FILE],
     ...batches.map((f): [Purpose, string] => ["import", join(imports, f)]),

@@ -194,16 +194,20 @@ assert.equal(packOf({ "1": "1", "21": 1, "93": { "1": { "1": [{ "1": 1, "2": 999
 
 // archive：伺服器只留兩週，更早的從自己存的補。舊到新、同一則只算一次、只看那個聊天室。
 {
-  const { olderFrom, timeIn } = await import("./archive.js");
+  const { ChatView, historyPage } = await import("./import-merge.js");
   const m = (id: string, chat: string, time: number) => JSON.stringify({ id, chat, time, text: id });
   const lines = [m("1", "c1", 100), m("2", "c2", 150), m("3", "c1", 200), m("3", "c1", 200), "{壞掉", m("4", "c1", 300), m("5", "c1", 400), ""];
   const ids = (xs: { id: string }[]) => xs.map((x) => x.id).join(",");
-  assert.equal(ids(olderFrom(lines, "c1", 300, 10, new Set())), "1,3,4");      // ≤ edge、去重、跳過別的聊天室與壞行
-  assert.equal(ids(olderFrom(lines, "c1", 300, 2, new Set())), "3,4");         // 取最接近 edge 的那幾則
-  assert.equal(ids(olderFrom(lines, "c1", 300, 10, new Set(["4"]))), "1,3");   // 伺服器已經給過的不重複
-  assert.equal(olderFrom(lines, "c1", 300, 1, new Set())[0].archived, true);
-  assert.equal(timeIn(lines, "4"), 300);
-  assert.equal(timeIn(lines, "9"), undefined);
+  const all = new ChatView("c1", []).sync(lines).list();
+  const given = [{ ...all[2], text: "LINE 給的" }];
+  assert.equal(ids(historyPage(all, [], 10, "4")), "1,3,4");           // 去重、跳過別的聊天室與壞行，含 before 那則
+  assert.equal(ids(historyPage(all, [], 2, "4")), "3,4");              // 取最接近的那幾則
+  assert.equal(ids(historyPage(all, [], 10, "不在存檔", 300)), "1,3,4"); // 存檔沒有那則，用它的時間
+  assert.throws(() => historyPage(all, [], 10, "哪裡都沒有"), /起點已失效/);
+  assert.equal(ids(historyPage(all, [], 10)), "1,3,4,5");
+  assert.equal(ids(historyPage(all, given, 10, "4")), "1,3,4");        // 伺服器已經給過的不重複
+  assert.deepEqual(historyPage(all, given, 2, "4").map((x) => [x.text, (x as { archived?: boolean }).archived]), [["3", true], ["LINE 給的", undefined]]);
+  assert.deepEqual(historyPage(all, given, 1, "4"), given);
 }
 
 // 憑證檔：寫完是 0600、重開讀得回來；壞檔要丟錯，不能當成空的再蓋掉。

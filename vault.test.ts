@@ -20,7 +20,7 @@ const snapshot = () => Object.fromEntries(readdirSync(dir, { recursive: true, wi
 const locked = (code: string) => (err: any) => { assert.equal(err.code, code, err.message); return true; };
 
 if (!scenario) {
-  for (const name of ["off", "on", "mixed", "missing", "nokey", "broken", "passphrase", "noremember", "cli", "unsure", "badcred", "badvip"]) {
+  for (const name of ["off", "on", "mixed", "imports", "importslocked", "missing", "nokey", "broken", "passphrase", "noremember", "cli", "unsure", "badcred", "badvip"]) {
     const state = mkdtempSync(join(tmpdir(), "enil-vault-"));
     const env: NodeJS.ProcessEnv = { ...process.env, ENIL_STATE_DIR: state };
     const r = spawnSync(process.execPath, ["--import", "tsx", import.meta.filename, name], { env, encoding: "utf8", timeout: 120_000 });
@@ -98,7 +98,7 @@ if (!scenario) {
     for (const [file, b64] of Object.entries(snapshot())) assert(!Buffer.from(b64, "base64").includes(SECRET), `${file} 有明文`);
     // 讀回來跟寫進去的一樣
     assert.deepEqual(f.readArchive().map((l) => JSON.parse(l)), [msg("1")]);
-    assert.equal(f.searchArchive(f.readArchive(), SECRET).total, 1);
+    assert.equal(f.searchArchive(f.latest(f.readArchive()), SECRET).total, 1);
     assert.equal(await new f.SafeFileStorage(at("storage.json")).get("refreshToken"), SECRET);
     assert.deepEqual(f.loadVip(), state().vip);
     if (f.stateHidden()) {
@@ -118,12 +118,12 @@ if (!scenario) {
     writeFileSync(at("archive.jsonl"), rows.join("\n"));
     const f = await files();
     assert.equal(await f.openVault(), undefined);
-    assert.equal(f.searchArchive(f.readArchive(), SECRET).total, 2);
+    assert.equal(f.searchArchive(f.latest(f.readArchive()), SECRET).total, 2);
     assert.equal(f.unreadableLines(), 3);
     // 再存一則：原本的每一行都還在，不動它
     f.appendArchive(msg("4"));
     assert.deepEqual(readFileSync(at("archive.jsonl"), "utf8").split("\n").slice(0, 6), rows);
-    assert.equal(f.searchArchive(f.readArchive(), SECRET).total, 3);
+    assert.equal(f.searchArchive(f.latest(f.readArchive()), SECRET).total, 3);
     // 憑證是別把鑰匙加密的：要報錯，不能當成沒登入過，也不能蓋掉
     writeFileSync(at("storage.json"), other.seal("storage", "{}"));
     const before = snapshot();
@@ -131,6 +131,66 @@ if (!scenario) {
     await assert.rejects(async () => storage.get("refreshToken"), locked("locked"));
     await assert.rejects(async () => storage.set("x", "y"), locked("locked"));
     assert.deepEqual(snapshot(), before);
+  } else if (scenario === "imports" || scenario === "importslocked") {
+    const people = { me: { mid: "ume", displayName: "我" }, chatList: async () => [], squareChats: () => [], members: async () => [], nameOf: async () => "小明" } as any;
+    const U = "u" + "1".repeat(32), G = "c" + "2".repeat(32);
+    const txt = (name: string, text: string) => {
+      const f = join(tmpdir(), `enil-${process.pid}-${name}.txt`);
+      writeFileSync(f, `[LINE] ${name}的聊天記錄\n\n2026/05/01（五）\n09:00\t${SECRET}\t${text}\n09:01\t${SECRET}\t${text}二\n`);
+      return f;
+    };
+    const f = await files();
+    const I = await import("./imports.js");
+    const path = txt("搜得到就是外洩群", SECRET);
+    try {
+      const calls = [
+        () => I.previewImport(people, { path, chat: U }), () => I.runImport(people, { path, chat: U, me: "" }), () => I.moveImport("x", true), () => I.moveImport("x", false),
+        () => I.deleteImport("x"), () => I.editImport(people, { import: "x" }), async () => I.listImports(), async () => I.importedChats(),
+        async () => [...I.withImports([])], async () => I.importedView(U), async () => I.missingImports(), () => f.writeBatch("x", ["{}"]),
+      ];
+      const before = snapshot();
+      for (const call of calls) await assert.rejects(call, locked("locked"));
+      assert.deepEqual(snapshot(), before);
+      if (scenario === "importslocked") {
+        ring.clear(); // 一直拿不到：說出原因，不是空的
+        assert.equal((await f.openVault())?.code, "missing");
+        for (const call of calls) await assert.rejects(call, locked("missing"));
+        assert.deepEqual(snapshot(), before);
+      } else {
+        assert.equal(await f.openVault(), undefined);
+        const one = await I.runImport(people, { path, chat: U, me: "" });
+        const two = await I.runImport(people, { path, chat: G, me: "", again: true });
+        const texts = (chat?: string) => [...I.withImports(f.readArchive(), chat)].map((m) => m.text);
+        assert.equal(texts().length, 4);
+        await I.moveImport(two.id, true);
+        await I.editImport(people, { import: one.id, separate: true });
+        assert.equal(I.importedChats()[0].name, "搜得到就是外洩群");
+        await I.editImport(people, { import: one.id, chat: U });
+        for (const name of readdirSync(dir, { recursive: true, withFileTypes: true }).filter((e) => e.isFile() && e.name !== "vault.json")) {
+          const body = readFileSync(join(name.parentPath, name.name), "utf8");
+          assert(!body.includes(SECRET) && body.split("\n").slice(0, -1).every((l) => l.startsWith("enil1.")), name.name); // 每一行都能單獨轉
+        }
+        await I.moveImport(two.id, false);
+        const { scanSealed } = await import("./vault-backup.js");
+        assert.deepEqual([...scanSealed().kids], [mine.kid]);
+
+        // 其中一批是別把鑰匙加密的，或混著沒加密的：只影響那一批
+        const other = vaultOf(newKey());
+        const file = at(`imports/${two.id}.jsonl`);
+        const plain = readFileSync(file, "utf8").split("\n").slice(0, -1).map((l) => mine.open("import", l));
+        const again = async (rows: string[]) => {
+          writeFileSync(file, rows.join("\n") + "\n");
+          const J = await import(`./imports.js?${rows[1].length}-${Math.random()}` as string) as typeof I;
+          return { texts: [...J.withImports(f.readArchive())].length, missing: J.missingImports(), chat: J.missingImports(U), list: J.listImports() };
+        };
+        assert.equal((await again([mine.seal("import", plain[0]), plain[1], mine.seal("import", plain[2])])).texts, 4);
+        const row = await again([mine.seal("import", plain[0]), mine.seal("import", plain[1]), other.seal("import", plain[2])]);
+        assert.deepEqual([row.texts, row.missing.length, row.chat.length], [2, 1, 0]);
+        assert.match(row.missing[0].error, /另一把鑰匙/);
+        const head = await again(plain.map((l) => other.seal("import", l)));
+        assert.deepEqual([head.texts, head.missing.map((m) => m.import), head.list.length], [2, [two.id], 2]);
+      }
+    } finally { rmSync(path, { force: true }); }
   } else if (scenario === "missing" || scenario === "nokey" || scenario === "broken") {
     writeFileSync(at("archive.jsonl"), mine.seal("archive", JSON.stringify(msg("1"))) + "\n");
     writeFileSync(at("storage.json"), mine.seal("storage", "{}"));
