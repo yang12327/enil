@@ -1152,7 +1152,7 @@ async function startLogin(force: boolean): Promise<void> {
       }
     } else {
       console.warn("登入失敗：", message);
-      state.login = { status: "error", error: message + "（再按一次登入可重試）" };
+      state.login = { status: "error", error: err instanceof VaultError ? message : message + "（再按一次登入可重試）" };
     }
     writeState();
   } finally {

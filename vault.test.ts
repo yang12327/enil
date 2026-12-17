@@ -202,9 +202,15 @@ if (!scenario) {
     rmSync(at("archive.jsonl"));
     writeVault({ ...await saveKey("keyring", "test", key), on: false });
     assert.equal((await f.openVault())?.code, "locked");
+    // 就算已經找到同一把鑰匙加密的內容、也拿得到鑰匙，還是要等
+    writeFileSync(at("archive.jsonl"), row);
+    assert.equal((await f.openVault())?.code, "locked");
+    assert.throws(() => f.appendArchive(msg("2")), locked("locked"));
+    assert.equal(readFileSync(at("archive.jsonl"), "utf8"), row);
     rmSync(at("storage.json"), { recursive: true });
     assert.equal(await f.openVault(), undefined);
     assert.equal(f.vaultState().status, "off");
+    assert.equal(f.readArchive().length, 1);
   } else if (scenario === "badcred") {
     // 憑證是別把鑰匙加密的：不管怎麼登入都不能走到 QR。連線換成假的，走到了也碰不到 LINE
     let calls = 0;
@@ -223,6 +229,14 @@ if (!scenario) {
     await assert.rejects(async () => storage.clear(), locked("locked"));
     assert.equal(calls, 0);
     assert.deepEqual(snapshot(), before);
+    // 照提示移走再重新啟動（重新載入 login.js）：沒登入過的樣子，按登入會走到 QR
+    process.env.LINE_FORCE_QR = "";
+    rmSync(at("storage.json"));
+    const again: typeof import("./login.js") = await import("./login.js" + "?again");
+    await assert.rejects(again.login(), (err: any) => err instanceof again.NeedsQrLogin && !err.reason);
+    assert.equal(calls, 0);
+    await assert.rejects(again.login({}, { qrAllowed: true }), /不該連線/);
+    assert(calls > 0);
   } else if (scenario === "badvip") {
     const f = await files();
     assert.equal(await f.openVault(), undefined);

@@ -38,13 +38,14 @@ interface World {
 // ── 假的 login.js ──
 export class NeedsQrLogin extends Error {}
 export const keepAuthToken = async () => {};
+let credentials: any; // 真的也是整個 process 共用一個
 export async function login() {
   const { EventEmitter } = await import("node:events");
   const { appendFileSync, readFileSync } = await import("node:fs");
   // 跟真的一樣先讀憑證，解不開就在這裡丟錯
   const { SafeFileStorage } = await import("./storage.js");
   const { STORAGE_FILE } = await import("./paths.js");
-  await new SafeFileStorage(STORAGE_FILE).get("refreshToken");
+  await (credentials ??= new SafeFileStorage(STORAGE_FILE)).get("refreshToken");
   let last: World = { messages: [] };
   const world = (): World => { try { last = JSON.parse(readFileSync(WORLD!, "utf8")); } catch { /* 正好在改寫 */ } return last; };
   const log = (s: string) => appendFileSync(`${WORLD}.log`, s + "\n");
@@ -732,6 +733,14 @@ async function test() {
       assert.deepEqual(a.log(), []);
       assert.equal(readFileSync(a.at("storage.json"), "utf8"), before);
       assert.match((await a.request({ cmd: "unlock", passphrase: PASS })).error, /不用解鎖/);
+      // 照提示走：停掉、移走、重新啟動、按登入
+      assert.match(a.state().login.error, /停掉 daemon、把這個檔移走、重新啟動，再按登入$/);
+      await a.stop();
+      renameSync(a.at("storage.json"), a.at("storage.json.old"));
+      a.start();
+      await a.until("重新啟動", () => a.out().split("👂").length > 2);
+      await a.ask({ cmd: "login" });
+      await a.until("登入", () => a.state().login?.status === "ok");
     });
   }
   {

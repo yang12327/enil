@@ -34,7 +34,7 @@ export class SafeFileStorage extends BaseStorage {
       try {
         this.#loaded = JSON.parse(openText("storage", this.#sealed));
       } catch (err) {
-        throw err instanceof VaultError ? err : new VaultError("locked", `登入憑證（storage.json）打不開：${(err as Error).message}。原檔沒有動；要改成重新登入，請先把它移走`);
+        throw err instanceof VaultError ? err : new VaultError("locked", `登入憑證（storage.json）打不開：${(err as Error).message}。原檔沒有動。要改成重新登入，請停掉 daemon、把這個檔移走、重新啟動，再按登入`);
       }
       this.#sealed = undefined;
     }

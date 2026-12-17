@@ -30,9 +30,9 @@ const noConfig = () => new VaultError("missing", "這裡有加密過的資料，
 /** 沒開加密時，是不是還有加密過的內容。 */
 function stillSealed(now: VaultConfig | undefined): boolean {
   const { kids, unread } = scanSealed();
-  if (kids.size) return true;
   // 開過加密的：可能還有沒解回來的，等讀得到再說
   if (now && unread.size) throw new VaultError("locked", `不確定還有沒有加密過的資料，有檔案讀不了：${[...unread.values()][0].message}`);
+  if (kids.size) return true;
   // 沒開過的：別的檔案照常用，只有讀不了的那個先不寫
   unsure = new Set(unread.keys());
   return false;
