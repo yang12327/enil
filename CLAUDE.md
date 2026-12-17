@@ -91,16 +91,19 @@ linejs 3.4.2 會自己重連一般的斷線（記成 `LegyPusherError`，4 秒�
   連線靠 ping 維持著，卻再也不送東西。只會留一筆 `[LEGY/PUSH] sync error:` log。
 - **revision 只在記憶體**：daemon 重開後從 0 開始，停機期間的訊息不會補推。
 
-所以 daemon 每次 resync（每分鐘）拿 `chats()` 的 `lastDeliveredMessageId.deliveredTime` 跟
-`known`（我們收過的最新時間）比，伺服器比較新、而且超過 20 秒，就用 `history` 補抓。`known`
+所以 daemon 每次 resync（每分鐘）拿每個聊天室的 `lastDeliveredMessageId` 跟 `known`／`seen`（我們收過的）比，
+伺服器的最後一則沒收過、而且超過 20 秒，就用 `history` 補抓。比的是編號，不只是時間：連續幾則可能只差幾秒。
+要看 `latest()` 的全部，不是 state 的前 50 個。`known`
 與 `seen` 啟動時從 `archive.jsonl` 讀，所以停機期間的也補得回來。補抓的走 `onIncoming(m, true)`
 —— 不加未讀（resync 已經跟伺服器對齊過），但照樣存檔、推送、VIP 提醒。
 
-離線比較久的由 `catchup.ts` 補：缺口記在 `catchup.json`（只有 mid、訊息編號、時間與補不回來的聊天室名稱），
+缺口都由 `catchup.ts` 管，記在 `catchup.json`（只有 mid、訊息編號、時間與補不回來的聊天室名稱），
 從新的往舊翻，翻到上次收到的那則為止。**缺口一定要存檔** —— 重開後新訊息先進存檔，光看存檔最後一則
-就看不出中間還缺一段。要跟「登入那一刻」的 `known` 比（`offline`），推送一開始 `known` 就變了。
-補回來的只進存檔，不走 `onIncoming`：幾天前的訊息不該響 VIP。它用每輪 10 次請求剩下的額度，
-離線漏的也不算進「連續兩輪都要補」。連續翻頁會不會被 LINE 限速**沒有實測過**，所以頁間停一秒、
+就看不出中間還缺一段。要跟「開始收推送之前」的 `known` 比，推送一開始 `known` 就變了；所以先 `begin()` 存檔，記完缺口才清掉。
+最後一則在 24 小時內的先走提醒那條（`toRing`，最近 10 則進 `onIncoming`），提醒過才輪到 `run()` 靜靜補 ——
+反過來的話 `seen` 已經有了，VIP 就不響。靜靜補的不走 `onIncoming`：幾天前的訊息不該響。
+兩條共用每輪 10 頁的額度；離線漏的不算進「連續兩輪都要補」。補回來的是原文，所以存過編輯版的（`edited`）不再寫。
+讀到空的不等於過期，要退避重試幾次才認定補不回來。連續翻頁會不會被 LINE 限速**沒有實測過**，所以頁間停一秒、
 一次啟動最多 300 頁、失敗就拉長間隔。
 
 判定推送死了要兩個條件同時成立：連續兩輪都要補，**而且**三分鐘沒收到任何推送。只看「有補」
@@ -144,7 +147,7 @@ CLI 全部可以直接驗，不要用猜的：
 ```bash
 npx tsx cli.ts chats 5 | jq -r '.[].name'
 npx tsx cli.ts read <mid> 5 | jq -r '.[]|"\(.fromName)：\(.text)"'
-for t in *.test.ts; do npx tsx $t; done    # 純函式的檢查，不碰 LINE
+for t in *.test.ts; do npx tsx $t; done    # 不碰 LINE；daemon.test.ts 會啟動 daemon，但登入換成假的
 ```
 
 **送訊息會真的送到真人手上**。要測送出請用使用者的自我聊天室

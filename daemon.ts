@@ -19,7 +19,7 @@ import { type ChildProcess, execFile } from "node:child_process";
 import { basename, join, sep } from "node:path";
 import { callerOf, type Chat, type ChatEvent, Line, type Msg } from "./line.js";
 import { NeedsQrLogin } from "./login.js";
-import { Backlog, type Missing, SLACK_MS } from "./catchup.js";
+import { Backlog, type Last, type Missing, SLACK_MS } from "./catchup.js";
 import { APNS_FILE, CATCHUP_FILE, expandHome, IS_WINDOWS, MEDIA_DIR, PUSH_DEVICES_FILE, REMOTE_TOKEN_FILE, replaceFile, sockPaths, STATE_DIR, STATE_FILE } from "./paths.js";
 import { appendArchive, archiveLines, olderFrom, readArchive, timeIn } from "./archive.js";
 import { archiveFrom, searchArchive } from "./search.js";
@@ -449,28 +449,40 @@ function previewOf(m: Msg): string {
  * ponytail: 單一檔案、不輪替、不去重。重連時同一則可能寫兩次，讀的人用 id 去重；
  * 檔案大到不好處理再按月切。
  */
-function archive(m: Msg) {
+function archive(m: Msg): boolean {
+  let data: string;
   try {
-    const data = appendArchive(m);
-    for (const [sock, chat] of followers) {
-      if (!chat || chat === m.chat) sock.write(JSON.stringify({ event: "archive", data }) + "\n");
-    }
+    data = appendArchive(m);
   } catch (err) {
     console.warn("存檔失敗：", (err as Error)?.message ?? err);
     return false;
   }
+  for (const [sock, chat] of followers) {
+    if (chat && chat !== m.chat) continue;
+    try { sock.write(JSON.stringify({ event: "archive", data }) + "\n"); } catch { /* 送不到不影響存檔 */ }
+  }
+  return true;
 }
+
+/** 編輯版已經存過的訊息 id。補抓回來的是原文，再存一次會蓋過編輯後的內容。 */
+const edited = new Set<string>();
+/** 存補抓來的訊息。存不進去回 false。 */
+const keep = (m: Msg) => edited.has(m.id) || archive(m);
 
 /**
  * 收到一則訊息（推送來的，或對帳時補抓的）。
- * caughtUp：對帳補抓的。那時聊天室的未讀已經跟伺服器對齊過了，不能再加一次。
+ * caughtUp：對帳補抓的。那時聊天室的未讀已經跟伺服器對齊過了，不能再加一次。存不進去就回 false，
+ * 當成沒收到，下次再補。name：聊天室不在清單裡時用的名字。
  */
-function onIncoming(m: Msg, caughtUp = false) {
-  if (seen.has(m.id)) return; // 推送與對帳可能交出同一則
-  remember(m.id);
-  known.set(m.chat, Math.max(known.get(m.chat) ?? 0, m.time));
-  if (!caughtUp) lastPushAt = Date.now();
-  archive(m);
+function onIncoming(m: Msg, caughtUp = false, name?: string): boolean {
+  if (seen.has(m.id)) return true; // 推送與對帳可能交出同一則
+  if (caughtUp && !keep(m)) return false;
+  seen.add(m.id);
+  if (m.time >= (known.get(m.chat)?.time ?? 0)) known.set(m.chat, { time: m.time, id: m.id });
+  if (!caughtUp) {
+    lastPushAt = Date.now();
+    archive(m);
+  }
   const chat = state.chats.find((c) => c.mid === m.chat);
   const text = previewOf(m);
   if (chat) {
@@ -482,7 +494,7 @@ function onIncoming(m: Msg, caughtUp = false) {
   } else {
     // 沒在清單裡的聊天室（例如剛被加進新群）—— 下次 resync 會補上完整資訊。
     state.chats.unshift({
-      mid: m.chat, type: "GROUP", name: m.chat.slice(0, 10),
+      mid: m.chat, type: "GROUP", name: name ?? m.chat.slice(0, 10),
       unread: m.from === state.me?.mid ? 0 : 1, lastTime: m.time,
       lastText: text, lastFrom: m.fromName,
     });
@@ -499,13 +511,14 @@ function onIncoming(m: Msg, caughtUp = false) {
     if (!watching) {
       // 手機：同一個聊天室剛響過就先不響，連發十則不該來十通電話；隔一陣子的新訊息要再響。
       const ring = Date.now() - (lastRing.get(m.chat) ?? 0) > RING_COOLDOWN_MS;
-      raiseVip({ id: m.id, chat: m.chat, name: chat?.name ?? m.fromName, from: m.fromName, text, time: m.time }, m.from, ring);
+      raiseVip({ id: m.id, chat: m.chat, name: chat?.name ?? name ?? m.fromName, from: m.fromName, text, time: m.time }, m.from, ring);
     }
   }
 
   writeState();
   // 推給訂閱者。OpenChat 不走 onIncoming，所以不會被推送（見 startLogin）。
   push("message", m);
+  return true;
 }
 
 /** VIP 提醒：手機響（ring）、留一筆給卡片與 Live Activity、桌面彈窗。訊息與來電共用。 */
@@ -606,7 +619,8 @@ function onChatEvent(ev: ChatEvent) {
       }
       return push("unsend", { chat: ev.chat, messageId: ev.messageId });
     case "edit":
-      archive(ev.msg); // 同一個 id 再存一筆，就是編輯後的版本
+      // 同一個 id 再存一筆，就是編輯後的版本
+      if (archive(ev.msg) && !ev.msg.decryptFailed) edited.add(ev.msg.id);
       return push("edit", ev.msg);
     default:
       return push(ev.kind, ev);
@@ -695,15 +709,13 @@ async function macAlert(chat: string, chatName: string, fromName: string, previe
 // 補抓本身就修好了漏掉的訊息；連續兩輪都要補、而推送那邊又好幾分鐘沒動靜，判定推送死了，
 // 讓 systemd 重啟整個 daemon（同一個 process 裡重新 listen 不可靠，見 line.ts onTrouble）。
 
-/** 收到過的訊息 id。推送和對帳可能交出同一則。 */
+/**
+ * 收到過的訊息 id。推送和對帳可能交出同一則。
+ * ponytail: 跟存檔一樣全留在記憶體，只增不減。只留最近幾千個的話，補抓重翻舊頁會重複存。
+ */
 const seen = new Set<string>();
-const SEEN_MAX = 5000;
-function remember(id: string) {
-  seen.add(id);
-  if (seen.size > SEEN_MAX) seen.delete(seen.values().next().value!);
-}
-/** 各聊天室我們知道的最新訊息時間（推送來的、補抓的、或啟動時從存檔讀的）。 */
-const known = new Map<string, number>();
+/** 各聊天室收到過的最後一則（推送來的、補抓的、或啟動時從存檔讀的）。 */
+const known = new Map<string, Last>();
 /** 推送最後一次交來訊息的時間。 */
 let lastPushAt = Date.now();
 /** 連續幾輪 resync 都有補抓。 */
@@ -711,10 +723,8 @@ let missRounds = 0;
 
 /** 推送正常時，訊息應該在這段時間內到。比它新的先不算漏。 */
 const PUSH_GRACE_MS = 20_000;
-/** 比這更久以前的不再提醒：已經不是「即時」的事，交給 backfill 靜靜補進存檔。 */
-const CATCHUP_WINDOW_MS = 24 * 3600_000;
-/** 一輪最多補幾次，每次是一個 LINE 請求。這裡的補抓與 backfill 共用這個額度。 */
-const CATCHUP_MAX_CHATS = 10;
+/** 一輪最多翻幾頁，一頁是一次 history 請求。提醒用的與 backfill 共用這個額度。 */
+const CATCHUP_MAX_PAGES = 10;
 /** backfill 一頁幾則。 */
 const BACKFILL_COUNT = 50;
 
@@ -724,85 +734,75 @@ function seedKnownFromArchive() {
     if (!line_) continue;
     try {
       const m = JSON.parse(line_);
-      known.set(m.chat, Math.max(known.get(m.chat) ?? 0, Number(m.time) || 0));
-      seen.add(String(m.id));
+      const id = String(m.id);
+      if (seen.has(id)) continue; // 編輯過的再存一筆，時間以第一筆為準
+      seen.add(id);
+      const time = Number(m.time) || 0;
+      if (time >= (known.get(m.chat)?.time ?? 0)) known.set(m.chat, { time, id });
     } catch { /* 壞掉的一行 */ }
   }
-  while (seen.size > SEEN_MAX) seen.delete(seen.values().next().value!);
 }
 
-/** 登入那一刻收到過的訊息時間。拿到聊天室清單後跟它比，就知道離線期間缺了什麼；比完清掉。 */
-let offline: ReadonlyMap<string, number> | undefined;
-
-/** 登入後第一次拿到聊天室清單時叫。要跟「開始收推送之前」比：新訊息一進來，known 就看不出缺口了。 */
+/** 登入後第一次拿到聊天室清單時叫。 */
 function noteOffline() {
-  if (!offline || !line) return;
-  const before = offline;
-  offline = undefined;
-  let alive = 0;
-  for (const t of before.values()) alive = Math.max(alive, t);
-  const n = backlog.note(line.latest(), before, alive);
+  const n = backlog.noteOffline(line!.latest());
   if (n) console.log(`離線期間有 ${n} 個聊天室漏了訊息，開始補抓`);
 }
 
-let backfilling = false;
 /** 補離線期間漏掉的舊訊息，最多翻 max 頁。只進存檔：不提醒、不推給介面，不然幾天前的會被當成新訊息。 */
-async function backfill(max: number) {
-  if (backfilling || max <= 0 || !line) return;
-  backfilling = true;
-  const session = line;
-  try {
-    await backlog.run(max, {
-      page: (chat, cursor) => {
-        if (line !== session) throw new Error("連線換過了");
-        return session.older(chat, cursor, BACKFILL_COUNT);
-      },
-      store: (msgs) => msgs.every((m) => {
-        if (seen.has(m.id)) return true;
-        if (archive(m) === false) return false;
-        remember(m.id);
-        return true;
-      }),
-      nameOf: (chat) => session.nameOf(chat),
-      pause: () => new Promise((resolve) => setTimeout(resolve, 1_000)),
-    });
-  } finally {
-    backfilling = false;
-  }
+async function backfill(max: number, session: Line) {
+  await backlog.run(max, {
+    page: (chat, cursor) => {
+      if (line !== session) throw new Error("連線換過了");
+      return session.older(chat, cursor, BACKFILL_COUNT);
+    },
+    store: (msgs) => msgs.every((m) => {
+      if (seen.has(m.id)) return true;
+      if (!keep(m)) return false;
+      seen.add(m.id);
+      return true;
+    }),
+    nameOf: (chat) => session.nameOf(chat),
+    pause: () => new Promise((resolve) => setTimeout(resolve, 1_000)),
+  });
 }
 
-async function catchUp(chats: Chat[]) {
+let catchingUp = false;
+async function catchUp() {
+  if (catchingUp || !line) return; // 上一輪還沒跑完（請求很慢時會超過一分鐘）
+  catchingUp = true;
+  try { await reconcile(line); } finally { catchingUp = false; }
+}
+
+async function reconcile(session: Line) {
   const now = Date.now();
   noteOffline();
-  const latest = line!.latest();
-  backlog.note(latest, known, 0, CATCHUP_WINDOW_MS); // 電腦睡了幾天：同一個 process，沒有重新登入
-  const behind = chats.filter((c) => {
-    const k = known.get(c.mid);
-    // 沒見過的聊天室（存檔裡沒有）：當作起點，不補 —— 不然第一次跑會把每個聊天室都抓一遍。
-    if (k === undefined) { known.set(c.mid, c.lastTime); return false; }
-    return c.lastTime > k + SLACK_MS && now - c.lastTime > PUSH_GRACE_MS && now - c.lastTime < CATCHUP_WINDOW_MS;
-  }).slice(0, CATCHUP_MAX_CHATS);
-
-  for (const c of latest) if (!known.has(c.mid)) known.set(c.mid, c.time); // 清單只有前 50 個，其餘的也要有起點
+  const latest = session.latest(); // 全部的聊天室：電腦睡了幾天醒來，落後的可能排在很後面
+  backlog.note(latest.filter((l) => now - l.time > PUSH_GRACE_MS), known, seen);
+  // 沒見過的聊天室（存檔裡沒有）：當作起點，不補 —— 不然第一次跑會把每個聊天室都抓一遍。
+  for (const l of latest) if (!known.has(l.mid)) known.set(l.mid, { time: l.time, id: l.anchor.messageId });
 
   let missed = 0;
-  for (const c of behind) {
+  let used = 0;
+  const nameOf = (chat: string) => session.nameOf(chat);
+  for (const gap of backlog.toRing(now - PUSH_GRACE_MS).slice(0, CATCHUP_MAX_PAGES)) {
+    if (line !== session) return;
+    used++;
+    let msgs: Msg[];
     try {
-      const gap = backlog.pending(c.mid, known.get(c.mid) ?? 0);
-      const after = gap?.after ?? known.get(c.mid) ?? 0;
-      const msgs = await line!.history(c.mid, 10);
-      for (const m of msgs) {
-        if (m.time <= after || seen.has(m.id)) continue;
-        onIncoming(m, true);
-        if (!gap) missed++; // 離線漏的不是推送的錯，不能拿來判定推送死了
-      }
-      // 十則不夠接上：剩下的交給 backfill
-      if (msgs.some((m) => m.time <= after)) { if (gap) backlog.done(gap); }
-      else if (msgs.length) backlog.note(latest.filter((l) => l.mid === c.mid), new Map([[c.mid, after]]), 0);
-      known.set(c.mid, Math.max(known.get(c.mid) ?? 0, c.lastTime));
+      msgs = await session.history(gap.chat, 10);
     } catch (err) {
-      console.warn("補抓失敗：", c.mid.slice(0, 8), (err as Error)?.message ?? err);
+      console.warn("補抓失敗，晚點再試：", gap.chat.slice(0, 8), (err as Error)?.message ?? err);
+      await backlog.fail(gap, false, nameOf);
+      continue;
     }
+    if (!msgs.length) { await backlog.fail(gap, true, nameOf); continue; }
+    const edge = gap.after - SLACK_MS;
+    const lost = msgs.filter((m) => m.time >= edge && !seen.has(m.id));
+    const name = state.chats.some((c) => c.mid === gap.chat) ? undefined : await nameOf(gap.chat);
+    if (!lost.every((m) => onIncoming(m, true, name))) return; // 存不進去：缺口留著，下一輪再來
+    if (!gap.offline) missed += lost.length;
+    backlog.rung(gap, msgs.some((m) => m.time < edge)); // 十則不夠接上的，剩下的交給 backfill
   }
   if (missed) console.warn(`推送漏了 ${missed} 則，已補抓`);
 
@@ -810,7 +810,7 @@ async function catchUp(chats: Chat[]) {
   if (missRounds >= 2 && now - lastPushAt > 3 * 60_000) {
     restart("推送連續兩輪漏訊息，而且三分鐘沒收到任何推送");
   }
-  await backfill(CATCHUP_MAX_CHATS - behind.length);
+  await backfill(CATCHUP_MAX_PAGES - used, session);
 }
 
 /**
@@ -1039,7 +1039,8 @@ async function startLogin(force: boolean): Promise<void> {
     state.me = line.me;
     state.login = { status: "ok" };
     lastPushAt = Date.now();
-    offline = new Map(known);
+    // 要在開始收推送之前：新訊息一進來，known 就看不出缺口了
+    backlog.begin(known, seen);
     line.onMessage((m) => onIncoming(m));
     line.onEvents(onChatEvent);
     line.onAnyOp(tallyOp);
@@ -1104,7 +1105,7 @@ setInterval(async () => {
     const chats = await line.chats(50);
     mergeChats(chats);
     writeState();
-    await catchUp(chats);
+    await catchUp();
   } catch (err) {
     console.warn("resync 失敗：", (err as Error)?.message ?? err);
   }
