@@ -2,6 +2,14 @@
 
 新的放上面。
 
+## 2026-12-18　search、archive 指令，TUI 搜尋改問 daemon
+
+- 程式 commit：`218888d`（daemon 與 CLI）、`f023d6e`、`874dfb2`（TUI），審查後修正
+  `a48484f`（daemon 與 CLI）、`1b68b5e`（TUI），都可送回主倉庫。
+- 既有指令的參數與回傳格式沒有改。
+- 驗證：daemon 與 CLI 在 Windows 11、Node 24 用假的 LINE 連線與假資料跑過。TUI 在 GitHub Actions 的
+  Ubuntu 編譯、跑測試，並用 tmux 接假資料實際操作過。macOS 沒有實際操作過。
+
 ## 2026-12-18　讀官方 LINE txt 的解析器
 
 - 新增 `line-txt.ts` 與測試（可送回主倉庫）。純函式，還沒有接上任何指令，匯入另案做。

@@ -63,6 +63,8 @@ npx tsx cli.ts download <messageId> [--full]  # 下載媒體，回傳本機路�
 npx tsx cli.ts send <chat> <text...>          # 送文字
 npx tsx cli.ts sendfile <chat> <path>         # 送檔案／圖片，支援 ~
 npx tsx cli.ts broadcast <名單檔> <text...>   # 群發，見下節
+npx tsx cli.ts search <詞...> [--chat mid] [--limit N]         # 搜尋存檔，見「長期歷史」
+npx tsx cli.ts archive [--chat mid] [--since 時間] [--follow]  # 存檔原樣輸出，一行一則
 npx tsx cli.ts squares                        # 加入的 OpenChat（不在 chats 裡）
 npx tsx cli.ts sread <squareChatMid> [count]  # 讀某個 OpenChat 聊天室的訊息
 npx tsx cli.ts login                          # 沒有快取憑證時觸發 QR 登入
@@ -109,7 +111,7 @@ npx tsx cli.ts sread m290e5a05910d59960aeb8c91cb1ad85e 20 \
   | jq -r '.[]|"\(.time/1000|strflocaltime("%m-%d %H:%M"))  \(.fromName)：\(.text)"'
 ```
 
-`send` 仍不支援 OpenChat。daemon 每 10 秒拉一輪把新訊息存進 `archive.jsonl`。
+`send` 仍不支援 OpenChat。daemon 每 10 秒拉一輪把新訊息存進存檔（見「長期歷史」）。
 
 **不要拿 `fetchMyEvents` 的通知當訊息來源。** 那是推播通知，5 秒內連發會合併成
 最後一則 —— 實測「照片 → 想找這樣的店面 → 松山區」通知只給了「松山區」。enil
@@ -127,7 +129,7 @@ npx tsx cli.ts sread m290e5a05910d59960aeb8c91cb1ad85e 20 \
 OpenChat 的訊息用 `chatName`（只有 OpenChat 訊息會帶這個欄位）：
 
 ```bash
-jq -rc 'select(.chatName=="某某社群")|"\(.fromName)：\(.text)"' ~/.local/state/enil/archive.jsonl
+npx tsx cli.ts archive | jq -rc 'select(.chatName=="某某社群")|"\(.fromName)：\(.text)"'
 ```
 
 **別人**發的訊息 `fromName` 是正常的顯示名稱；**使用者自己**發的會退成 mid 前綴
@@ -172,16 +174,27 @@ npx tsx cli.ts chats 200 | jq -r 'sort_by(-.lastTime)[0:10][]|"\(.name)：\(.las
 
 ## 長期歷史
 
-LINE 對次要裝置只保留約兩週。daemon 收到的每則訊息都會落地成
-`~/.local/state/enil/archive.jsonl`，一則一行，欄位跟 `read` 回傳的一樣。
+LINE 對次要裝置只保留約兩週。daemon 收到的每則訊息都會存下來，
+欄位跟 `read` 回傳的一樣。
 伺服器給不滿 `count` 時，`read`（與往前翻頁）會自動從這份補更舊的，補上的帶
-`archived: true`。直接查也可以：
+`archived: true`。直接查用 `search` 與 `archive`，沒登入、daemon 沒開也能用：
 
 ```bash
-jq -r 'select(.chat=="<mid>")|"\(.fromName)：\(.text)"' ~/.local/state/enil/archive.jsonl
+npx tsx cli.ts search 開會 筆電 --limit 20   # 每個詞都要有（發話者名字也算），不分大小寫，新到舊
+npx tsx cli.ts archive | jq -r 'select(.chat=="<mid>")|"\(.fromName)：\(.text)"'
+npx tsx cli.ts archive --follow              # 持續輸出新訊息（含編輯、OpenChat），要 daemon 開著
 ```
 
-只從開始存的那天算起，補不回過去。重連可能重複寫同一則，需要時用 `id` 去重。
+- `search` 回 `{ total, searched, messages }`：符合幾則、找過幾則、最新的幾則（預設 80）。
+  同一則只出現一次，編輯過的是新版。
+- `archive` 是存檔的原樣：重連可能重複寫同一則，編輯過的會再多一行（`id` 一樣）。
+  錯誤印在 stderr，接 `jq` 時記得看一下。
+- `--since` 給毫秒（訊息的 `time`）或 ISO 時間（只寫日期是 UTC），從第一則不早於它的那行開始，後面整段照原本順序輸出，
+  不是只給比較新的：裡面可能有更舊的訊息和編輯（時間舊、寫得晚）。
+- `--follow` 斷線會 exit 1。重跑時 `--since` 給收過最大的 `time`，中間的會補齊，但收過的可能重來很多行，
+  要自己處理重複。不能看到收過的 `id` 就丟，編輯會跟著不見；同一個 `id` 以後到的那行為準。
+
+只從開始存的那天算起，補不回過去。
 
 ## 常用組合
 

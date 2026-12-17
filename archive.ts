@@ -5,12 +5,18 @@ import { ARCHIVE_FILE } from "./paths.js";
 import type { Msg } from "./line.js";
 
 /**
+ * 把存檔的一行併進去。同一個 id 可能有好幾筆（重連重寫、編輯後的新版）：內容用最後一個解得開的版本，
+ * 全部都解不開才用最後一筆。時間用第一筆 —— 編輯不該讓訊息換位置，不然往前翻頁會漏掉或重複。
+ */
+export function addVersion(byId: Map<string, Msg>, m: Msg): void {
+  const first = byId.get(m.id);
+  if (!first) byId.set(m.id, m);
+  else if (!m.decryptFailed || first.decryptFailed) byId.set(m.id, { ...m, time: first.time });
+}
+
+/**
  * 某聊天室時間 ≤ edge 的最新 count 則，舊到新，不含 skip 裡的 id。補上 archived: true ——
  * 那是存檔當下的快照：沒有後來的已讀數、表情、收回，也不能 download（daemon 沒有它的原始資料）。
- *
- * 同一個 id 可能有好幾筆（重連重寫、編輯後的新版）：內容用最後一個解得開的版本，
- * 全部都解不開才用最後一筆。
- * 時間用第一筆 —— 編輯不該讓訊息換位置，不然往前翻頁會漏掉或重複。
  */
 export function olderFrom(lines: readonly string[], chat: string, edge: number, count: number, skip: Set<string>): (Msg & { archived: true })[] {
   const byId = new Map<string, Msg>();
@@ -18,10 +24,7 @@ export function olderFrom(lines: readonly string[], chat: string, edge: number, 
     if (!l.includes(chat)) continue; // 先粗篩，省掉大部分 JSON.parse
     try {
       const m = JSON.parse(l) as Msg;
-      if (m.chat !== chat || skip.has(m.id)) continue;
-      const first = byId.get(m.id);
-      if (!first) byId.set(m.id, m);
-      else if (!m.decryptFailed || first.decryptFailed) byId.set(m.id, { ...m, time: first.time });
+      if (m.chat === chat && !skip.has(m.id)) addVersion(byId, m);
     } catch { /* 壞掉的一行 */ }
   }
   return [...byId.values()].filter((m) => m.time <= edge)
@@ -43,11 +46,11 @@ export function timeIn(lines: readonly string[], id: string): number | undefined
 let cache: { lines: string[]; size: number } | undefined;
 
 /**
- * 整份存檔，一行一個元素。檔案大小跟快取記的一樣就不重讀。回傳的是快取本身，不能改。
+ * 整份存檔，一行一個元素。還沒有存檔是空的，有卻讀不了就丟錯。檔案大小跟快取記的一樣就不重讀。回傳的是快取本身，不能改。
  * 只看大小：只有 daemon 會寫這個檔，別人把它改成一樣大的內容看不出來，要重開 daemon。
  * ponytail: 每次仍整份掃過。大到有感再按聊天室建索引。
  */
-export function archiveLines(): readonly string[] {
+export function readArchive(): readonly string[] {
   try {
     if (cache?.size !== statSync(ARCHIVE_FILE).size) {
       const raw = readFileSync(ARCHIVE_FILE);
@@ -56,14 +59,20 @@ export function archiveLines(): readonly string[] {
       cache = { lines, size: raw.length };
     }
     return cache.lines;
-  } catch {
+  } catch (err) {
     cache = undefined;
-    return []; // 還沒有存檔
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw new Error(`存檔讀不了：${(err as Error).message}`);
   }
 }
 
-/** 存一則，同時加進記憶體。寫不進去就丟錯，記憶體不會多出硬碟沒有的東西。 */
-export function appendArchive(m: Msg): void {
+/** 同上，但讀不了也當成空的：history 這些沒有存檔也要能動。 */
+export function archiveLines(): readonly string[] {
+  try { return readArchive(); } catch { return []; }
+}
+
+/** 存一則，同時加進記憶體，回傳寫進去的那一行。寫不進去就丟錯，記憶體不會多出硬碟沒有的東西。 */
+export function appendArchive(m: Msg): string {
   const line = JSON.stringify(m);
   const fd = openSync(ARCHIVE_FILE, "a+", 0o600); // 訊息內文是隱私，建檔就 0600
   try {
@@ -79,6 +88,7 @@ export function appendArchive(m: Msg): void {
       cache.lines.push(line);
       cache.size = size + Buffer.byteLength(data);
     }
+    return line;
   } finally {
     closeSync(fd);
   }

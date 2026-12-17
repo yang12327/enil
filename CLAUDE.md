@@ -162,6 +162,9 @@ for t in *.test.ts; do npx tsx $t; done    # 純函式的檢查，不碰 LINE
   讀的時候用 `id` 去重：取最後一個解得開的版本，全部都解不開才取最後一筆；時間用第一筆，
   訊息才不會換位置。daemon 讀寫它只走 `archive.ts`，整份留在記憶體，用檔案大小判斷要不要重讀。
   只有 daemon 該寫這個檔：別處改了而大小沒變，daemon 看不出來，要重開。
+  `search.ts` 是搜尋與匯出，daemon 與「daemon 沒開時的 CLI」共用；TUI 也問 daemon 的 `search`，
+  只有舊 daemon 或 daemon 沒開時才自己讀檔（`tui/src/archive.rs`，去重規則要跟 `archive.ts` 一致）。
+  `--follow` 登記在 `followers`，不走 `subscribe`：它含 OpenChat，舊的訂閱者不該突然收到。
   它從加上這功能的那天開始累積，補不回過去。
   `history` 在伺服器給不滿時從這裡補更舊的（`archive.ts`，標 `archived: true`）。
   所以 `line.history` 遇到認不得的 `before`（archive 來的）要回空陣列，不能退回最新錨點 ——
@@ -170,8 +173,8 @@ for t in *.test.ts; do npx tsx $t; done    # 純函式的檢查，不碰 LINE
   `./storage.json`，換個目錄啟動就會重掃 QR 並 rotate 掉舊憑證，所以搬進來了；
   `paths.ts` 的 `prepareStorage()` 負責搬家。
 - 建立在 enil 之上的應用（監看聊天室、自動通報之類）放在別的 repo，不在這裡。
-  enil 是逆向的 LINE 客戶端，介面只有兩個：讀 `archive.jsonl`、要送訊息時呼叫
-  `cli.ts send`。
+  enil 是逆向的 LINE 客戶端，介面只有兩個：讀存檔用 `cli.ts search`／`archive`
+  （持續收用 `--follow`），要送訊息時呼叫 `cli.ts send`。不要直接讀檔。
 - systemd unit：`enil.service`，裡面的 `@REPO@` 是佔位符（安裝時 `sed` 換成 `$PWD`）。
   不要改回寫死路徑 —— repo 放哪都該能跑，WorkingDirectory 只是為了找 `daemon.ts`
   與 `node_modules`，憑證與狀態都不看 CWD。
