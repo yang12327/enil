@@ -7,6 +7,7 @@ import { closeSync, existsSync, fstatSync, linkSync, openSync, readFileSync, rea
 import { randomUUID } from "node:crypto";
 import { userInfo } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { IS_WINDOWS, replaceFile, STATE_DIR } from "./paths.js";
 import { checkWrapped, keyId, unwrapKey, wrapKey, type Wrapped } from "./vault-format.js";
 
@@ -180,27 +181,52 @@ export function readKeyFile({ acceptSameDisk }: StoreOpts = {}): Buffer {
 const VAULT_FILE = join(STATE_DIR, "vault.json");
 
 function checkVersion(cfg: VaultConfig): void {
-  if (cfg.v !== 1) throw new VaultError("locked", `不認得的 vault.json 版本（${cfg.v}），請更新 enil`);
+  if (!Number.isInteger(cfg?.v)) throw new VaultError("locked", "vault.json 壞了：格式不對，或內容不完整");
+  if (cfg.v !== 1) throw new VaultError("locked", "不認得的 vault.json 版本，請更新 enil");
 }
 
-/** 沒有這個檔就是沒開過加密。有卻讀不懂要丟錯，不能當成沒有。 */
+/** 沒有這個檔就是沒開過加密。有卻讀不懂要丟錯，不能當成沒有。訊息不帶檔案內容。 */
 export function readVault(): VaultConfig | undefined {
   let cfg: VaultConfig;
   try {
     cfg = JSON.parse(readFileSync(VAULT_FILE, "utf8"));
-    if (typeof cfg !== "object" || !cfg) throw new Error("不是設定檔");
   } catch (err) {
     if (codeOf(err) === "ENOENT") return undefined;
-    throw new VaultError("locked", `vault.json 讀不了：${reason(err)}`);
+    throw new VaultError("locked", err instanceof SyntaxError ? "vault.json 壞了：格式不對，或內容不完整" : `vault.json 讀不了（${codeOf(err)}）`);
   }
   checkVersion(cfg);
   return cfg;
 }
 
 export function writeVault(cfg: VaultConfig): void {
-  const tmp = VAULT_FILE + ".tmp";
-  writeFileSync(tmp, JSON.stringify(cfg, null, 2) + "\n", { mode: 0o600, flush: true });
-  replaceFile(tmp, VAULT_FILE);
+  const tmp = `${VAULT_FILE}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify(cfg, null, 2) + "\n", { mode: 0o600, flag: "wx", flush: true });
+    replaceFile(tmp, VAULT_FILE);
+  } catch (err) {
+    rmSync(tmp, { force: true });
+    throw err;
+  }
+}
+
+/**
+ * 改 vault.json 的程式都要拿這把鎖，而且在鎖裡面重讀設定再改。別的視窗正在改就直接丟錯，不等。
+ * 借 sqlite 的檔案鎖：node 沒有自己的，而且程式中斷時作業系統會自動放開，不會留下過期的鎖。
+ * vault.lock 永遠是空檔，不用刪。
+ */
+export async function withVaultLock<T>(run: () => Promise<T>): Promise<T> {
+  const lock = new DatabaseSync(join(STATE_DIR, "vault.lock"));
+  try {
+    try {
+      lock.exec("BEGIN EXCLUSIVE");
+    } catch (err) {
+      if ((err as { errcode?: number }).errcode !== 5) throw err; // 5 = SQLITE_BUSY
+      throw new Error("另一個視窗正在改鑰匙的設定，等它做完再試一次");
+    }
+    return await run();
+  } finally {
+    lock.close();
+  }
 }
 
 const bindOf = (id: string, kid: string) => `enil-vault 1 ${id} ${kid}`;
@@ -213,6 +239,12 @@ export async function loadKey(cfg: VaultConfig, opts: StoreOpts = {}): Promise<B
   if (kid !== cfg.kid) throw new VaultError("missing", `拿到的是另一把鑰匙（${kid}，要的是 ${cfg.kid}）`);
   return key;
 }
+
+/** 不用人輸入密碼就拿得到鑰匙回 undefined，否則是原因：missing 沒有了、locked 現在讀不到、need-passphrase 要密碼。 */
+export const whyNoKey = (cfg: VaultConfig): Promise<VaultError | undefined> => loadKey(cfg).then(() => undefined, (err) => {
+  if (err instanceof VaultError) return err;
+  throw err;
+});
 
 async function fetchKey({ store, id, kid, wrapped }: VaultConfig, opts: StoreOpts): Promise<Buffer> {
   switch (store) {

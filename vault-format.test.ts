@@ -61,7 +61,7 @@ const bad = (kdf: object) => ({ ...wrapped, kdf: { ...wrapped.kdf, ...kdf } });
 for (const [w, why] of [
   [null, /格式不對/], [{ ...wrapped, kdf: undefined }, /格式不對/], [{ ...wrapped, box: wrapped.box.slice(0, -4) }, /格式不對/],
   [bad({ name: "md5" }), /格式不對/], [bad({ salt: "短" }), /格式不對/],
-  [bad({ N: 2 ** 16 }), /參數/], [bad({ N: 2 ** 24 }), /參數/], [bad({ N: "131072" }), /參數/], [bad({ r: 1024 }), /參數/], [bad({ p: 1000 }), /參數/],
+  [bad({ N: 2 ** 16 }), /參數/], [bad({ N: 2 ** 24 }), /參數/], [bad({ N: "131072" }), /格式不對/], [bad({ p: undefined }), /格式不對/], [bad({ salt: [wrapped.kdf.salt] }), /格式不對/], [bad({ r: 1024 }), /參數/], [bad({ p: 1000 }), /參數/],
 ] as [any, RegExp][]) assert.throws(() => checkWrapped(w), why);
 await assert.rejects(unwrapKey(pass, bad({ p: 1000 }), "bind"), /參數/);
 for (const short of ["", "一二三四五六七八九十一", "1234567890123456789"]) {
@@ -70,8 +70,9 @@ for (const short of ["", "一二三四五六七八九十一", "12345678901234567
 }
 checkPassphrase("一二三四五六七八九十一二");
 checkPassphrase("31415926535897932384");
+checkPassphrase("abcdefghijab"); // 只有數字才把 9 接 0 算連號
 for (const [easy, why] of [
-  ["aaaaaaaaaaaaaaa", /同一個字/], ["12345678901234567890", /連號/], ["abcdefghijklmn", /連號/], ["ｎｍｌｋｊｉｈｇｆｅｄｃｂａ", /連號/],
+  ["aaaaaaaaaaaaaaa", /同一個字/], ["12345678901234567890", /連號/], ["09876543210987654321", /連號/], ["abcdefghijklmn", /連號/], ["ｎｍｌｋｊｉｈｇｆｅｄｃｂａ", /連號/],
   ["Password-1234", /很多人/], ["correct horse battery staple", /很多人/],
 ] as const) {
   assert.throws(() => checkPassphrase(easy), why);

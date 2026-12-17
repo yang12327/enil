@@ -82,7 +82,7 @@ try {
   await fails(() => loadKey(saved), "missing", /另一把鑰匙/);
   ring.store.set("t", "亂寫的");
   await fails(() => loadKey(saved), "locked", /不是 enil 的鑰匙/);
-  await fails(() => loadKey({ ...saved, v: 2 } as any), "locked", /版本（2）/);
+  await fails(() => loadKey({ ...saved, v: 2 } as any), "locked", /請更新 enil/);
   // 存進去但讀回來不對：要講已經寫入、是哪一個
   ring.lossy = true;
   await fails(() => saveKey("keyring", "寫壞的", key), "locked", /已經寫入 keyring（id 寫壞的），但還沒驗證成功/);

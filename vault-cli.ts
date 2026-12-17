@@ -10,7 +10,7 @@ import { createServer } from "node:net";
 import { createInterface } from "node:readline";
 import { Writable } from "node:stream";
 import { parseArgs } from "node:util";
-import { checkMatches, checkTarget, exportKey, importKey, openBackup, readBackup } from "./vault-backup.js";
+import { checkMatches, checkTarget, exportKey, importKey, importNotice, openBackup, readBackup } from "./vault-backup.js";
 import { checkPassphrase, suggestPassphrase } from "./vault-format.js";
 import { daemonAlive, expandHome, IS_WINDOWS, sockPaths, STATE_DIR } from "./paths.js";
 import { loadKey, probeHost, readVault, recommend, storeFrom, type StoreName } from "./vault-store.js";
@@ -32,12 +32,18 @@ function ask(prompt: string, hidden = false): Promise<string> {
   });
 }
 
-/** 訂一組新密碼：輸入兩次，或直接按 Enter 產生一組。不合格就說明原因，重新問。 */
+/**
+ * 訂一組新密碼：輸入兩次，或直接按 Enter 產生一組。不合格就說明原因，重新問。
+ * 輸出被導到檔案或別的程式時不產生：產生的密碼要印出來，會跟著寫進去。
+ */
 async function askNew(what: string): Promise<string> {
   console.log(`${what}：至少 12 個字，可以用中文。忘記就救不回來，請存進密碼管理員。`);
+  const canShow = process.stdout.isTTY;
   for (;;) {
-    let passphrase = await ask("新密碼（直接按 Enter 幫你產生一組）：", true);
-    if (!passphrase) {
+    let passphrase = await ask(canShow ? "新密碼（直接按 Enter 幫你產生一組）：" : "新密碼：", true);
+    if (!passphrase && canShow) {
+      const answer = await ask("產生的密碼會顯示在畫面上，捲回去也看得到。要產生嗎？(y/N) ");
+      if (answer.trim().toLowerCase() !== "y") continue;
       passphrase = suggestPassphrase();
       console.log(`幫你產生的密碼：${passphrase}`);
     }
@@ -85,7 +91,12 @@ async function runImport(file: string, flag?: string) {
   const backup = readBackup(file);
   const key = await openBackup(backup, await ask("備份檔的密碼：", true));
   const opened = checkMatches(key);
-  console.log(opened ? `鑰匙對得上，解開 ${opened} 行確認過。` : "鑰匙編號對得上，這台還沒有加密過的資料。");
+  console.log(opened ? `鑰匙對得上，抽查解開 ${opened} 筆。` : "鑰匙編號對得上，這台還沒有加密過的資料。");
+  const notice = await importNotice();
+  if (notice) {
+    console.log(notice);
+    await ask("按 Enter 繼續，Ctrl-C 取消：");
+  }
   if (!store) {
     const advice = recommend(probeHost());
     console.log(advice.text);

@@ -87,8 +87,8 @@ export function checkPassphrase(passphrase: string, again = passphrase): void {
   if (codes.length < 12) throw new Error("密碼太短：至少 12 個字");
   if (/^\d+$/.test(p) && codes.length < 20) throw new Error("密碼太短：只用數字的話至少 20 個");
   if (codes.every((c) => c === codes[0])) throw new Error("密碼太好猜：全部是同一個字");
-  // 9 後面接 0 也算連號
-  const run = (step: number) => codes.every((c, i) => !i || c - codes[i - 1] === step || c - codes[i - 1] === -9 * step);
+  const wraps = /^\d+$/.test(p); // 全是數字時，9 後面接 0 也算連號
+  const run = (step: number) => codes.every((c, i) => !i || c - codes[i - 1] === step || (wraps && c - codes[i - 1] === -9 * step));
   if (run(1) || run(-1)) throw new Error("密碼太好猜：是連號");
   if (COMMON.has(p.toLowerCase().replace(/[^\p{L}\p{N}]/gu, ""))) throw new Error("密碼太好猜：很多人用這一組");
   if (normalize(again) !== p) throw new Error("兩次輸入的密碼不一樣");
@@ -106,8 +106,9 @@ export function suggestPassphrase(): string {
  */
 export function checkWrapped(w: unknown): asserts w is Wrapped {
   const { kdf, box } = (w ?? {}) as Partial<Wrapped>;
-  if (kdf?.name !== "scrypt" || !/^[\w-]{22}$/.test(kdf.salt) || typeof box !== "string" || !/^[\w-]{80}$/.test(box)) {
-    throw new Error("格式不對，或檔案不完整");
+  const text = (v: unknown, length: number) => typeof v === "string" && v.length === length && /^[\w-]+$/.test(v);
+  if (kdf?.name !== "scrypt" || ![kdf.N, kdf.r, kdf.p].every(Number.isInteger) || !text(kdf.salt, 22) || !text(box, 80)) {
+    throw new Error("檔案壞了：格式不對，或內容不完整");
   }
   if (kdf.N !== SCRYPT.N || kdf.r !== SCRYPT.r || kdf.p !== SCRYPT.p) {
     throw new Error("密碼的計算參數不在允許範圍：檔案被改過，或要更新 enil");
