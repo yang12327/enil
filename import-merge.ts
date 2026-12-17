@@ -116,6 +116,8 @@ export class ChatView {
   #list?: Msg[];
   #lines?: readonly string[];
   #read = 0;
+  /** 存檔是編輯前的、翻頁時 LINE 給了編輯後的：只在聊天室畫面那份拿來比對，搜尋不看。 */
+  #newer = new Map<string, Msg>();
   /** 存檔沒有、翻頁時 LINE 給過的。 */
   readonly served: Map<string, Msg>;
 
@@ -139,18 +141,32 @@ export class ChatView {
     if (at) { (at.real ??= new Set()).add(m.id); at.dirty = true; }
   }
 
-  /** LINE 給過的那份不要了，接下來以存檔的為準。 */
-  #unserve(id: string): void {
-    if (!this.served.delete(id) || !this.#real.has(id)) return;
+  /** LINE 給過的那份不要了，接下來以存檔的為準。回傳 LINE 給的那份。 */
+  #unserve(id: string): Msg | undefined {
+    const live = this.#real.get(id);
+    if (!this.served.delete(id) || !live) return;
     const at = this.#minutes.get(minuteOf(this.#real.get(id)!.time));
     if (at) { at.real?.delete(id); at.dirty = true; }
     this.#real.delete(id);
     this.#older.delete(id);
+    return live;
+  }
+
+  /** 同一則，LINE 給的跟存檔的內容不一樣。 */
+  #edited(m: Msg): void {
+    const had = this.#real.get(m.id)!;
+    if (keysOfReal(m).join() === keysOfReal(had).join()) return;
+    this.#newer.set(m.id, m);
+    const at = this.#minutes.get(minuteOf(had.time));
+    if (at) at.dirty = true;
   }
 
   /** LINE 當下給的。存檔沒有的記下來，不然匯入的那份會重複出現。 */
   serve(msgs: Msg[]): void {
-    for (const m of msgs) if (!this.#real.has(m.id)) { this.served.set(m.id, m); this.#add(m); }
+    for (const m of msgs) {
+      if (!this.#real.has(m.id)) { this.served.set(m.id, m); this.#add(m); }
+      else if (!this.served.has(m.id)) this.#edited(m);
+    }
   }
 
   /** 讀進存檔新增的部分。 */
@@ -170,8 +186,9 @@ export class ChatView {
       try {
         const m = JSON.parse(l) as Msg;
         if (m.chat !== this.chat) continue;
-        this.#unserve(m.id);
+        const live = this.#unserve(m.id);
         this.#add(m);
+        if (live) this.#edited(live);
       } catch { /* 壞掉的一行 */ }
     }
     if (fresh) this.serve([...this.served.values()]);
@@ -188,15 +205,18 @@ export class ChatView {
       const stored = real.filter((m) => !this.served.has(m.id));
       at.left = this.#merge(at.batches, stored, key * MINUTE);
       // 搜尋只看存檔，所以分開算；這裡定位會改時間，要用另一份。存檔的排後面，先拿來對
-      at.shown = stored.length === real.length ? undefined
-        : this.#merge(at.batches.map((b) => ({ ...b, rows: b.rows.map((m) => ({ ...m })) })), [...real.filter((m) => this.served.has(m.id)), ...stored], key * MINUTE);
+      at.shown = stored.length === real.length && !stored.some((m) => this.#newer.has(m.id)) ? undefined
+        : this.#merge(at.batches.map((b) => ({ ...b, rows: b.rows.map((m) => ({ ...m })) })), [...real.filter((m) => this.served.has(m.id)), ...stored], key * MINUTE, this.#newer);
     }
     return false;
   }
 
   /** 這一分鐘匯入的，扣掉 real 已經有的。 */
-  #merge(batches: Batch[], real: Msg[], start: number): Msg[] {
-    const seen = real.map((msg): Seen => ({ msg, keys: keysOfReal(msg), older: this.#older.get(msg.id) ?? [] }));
+  #merge(batches: Batch[], real: Msg[], start: number, newer?: Map<string, Msg>): Msg[] {
+    const seen = real.map((msg): Seen => {
+      const live = newer?.get(msg.id); // 編輯後的也算同一則，只占一個名額
+      return { msg, keys: keysOfReal(msg), older: [...this.#older.get(msg.id) ?? [], ...live ? keysOfReal(live) : []] };
+    });
     let all: Msg[] | undefined;
     for (const { rows } of batches) { // 先匯入的先算，後面的批次要跟它比
       const some = unseen(rows, seen, start);

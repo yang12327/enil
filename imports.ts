@@ -257,6 +257,7 @@ export const editImport = (line: Account, req: { import: string; preview?: boole
   const { unknown: _, ...shown } = head;
   if (req.preview) return { ...shown, confirm };
   await writeBatch(e.id, function* () { yield JSON.stringify(head); yield* rows; }());
+  forget();
   views.delete(old.chat);
   views.delete(chat);
   e.head = head;
@@ -446,5 +447,6 @@ export const runImport = (line: Account, req: ImportRequest) => alone(async () =
   known!.set(head.id, { id: head.id, removed: false, head });
   view.serve([...view.served.values()]); // 寫檔的這段期間，LINE 可能又給過
   views.set(head.chat, view);
+  forget();
   return { id: head.id, ...preview };
 });

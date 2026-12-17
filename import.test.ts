@@ -322,7 +322,7 @@ try {
     real(U, U, at(9, 2, stored), "丙");
     await importFile(one("09:02\t小明\t丙"));
     await importFile(one("09:00\t小明\t好", "09:00\t小明\t嗯", "09:01\t小明\t甲"));
-    await importFile(one("09:00\t小明\t好", "09:00\t小明\t好", "09:00\t小明\t嗯", "09:01\t小明\t甲", "09:01\t小明\t乙"));
+    await importFile(one("09:00\t小明\t好", "09:00\t小明\t好", "09:00\t小明\t嗯", "09:01\t小明\t甲", "09:01\t小明\t乙", "09:01\t小明\t丁"));
     const v = () => I.importedView(U)!.sync(archiveLines());
     const give = (id: string, time: number, text: string) => v().serve([{ id, chat: U, from: U, fromName: "小明", text, time, contentType: "NONE" } as Msg]);
     give("9001", at(9, 0, 30), "好");
@@ -340,9 +340,16 @@ try {
     // LINE 給過的是編輯後的，存檔先收到編輯前的：一樣只看存檔
     give("9004", at(9, 1, 50), "乙");
     v().list();
-    appendArchive({ id: "9004", chat: U, from: U, fromName: "小明", text: "改之前", time: at(9, 1, 50), contentType: "NONE" } as Msg);
+    const edited = (id: string, sec: number, text: string) => ({ id, chat: U, from: U, fromName: "小明", text, time: at(9, 1, sec), contentType: "NONE" } as Msg);
+    appendArchive(edited("9004", 50, "改之前"));
+    // 反過來：存檔先有編輯前的，翻頁才拿到編輯後的
+    appendArchive(edited("9006", 55, "丁之前"));
+    give("9006", at(9, 1, 55), "丁");
     const clean2 = await import(`./imports.js?edit${stored}${first}` as string) as typeof I;
     assert.deepEqual(key(I.withImports(readArchive())), key(clean2.withImports(readArchive())));
+    // 聊天室最後看到的：LINE 給的新版只出現一次，匯入的那則不重複
+    const page = historyPage(v().list(), [edited("9004", 50, "乙"), edited("9006", 55, "丁")], 50).map((m) => m.text);
+    assert.deepEqual(["好", "嗯", "甲", "乙", "丁", "改之前", "丁之前"].map((t) => page.filter((x) => x === t).length), [2, 1, 1, 1, 1, 0, 0], "編輯過的不重複");
     await fresh();
   }
 
