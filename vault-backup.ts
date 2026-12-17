@@ -126,10 +126,9 @@ function scanSealed() {
  * 這把鑰匙是不是這台的：vault.json 與所有加密過的資料都要是同一個編號，而且抽查解得開。
  * 回傳解開幾筆；只有 vault.json、資料還沒加密過時是 0。對不上就丟錯。
  */
-export function checkMatches(key: Buffer): number {
+export function checkMatches(key: Buffer, cfg: VaultConfig | undefined): number {
   const vault = vaultOf(key);
   const { kids, samples } = scanSealed();
-  const cfg = readVault();
   if (cfg) kids.add(cfg.kid);
   if (!kids.size) throw new Error("這台沒有加密過的資料可以核對。請先把 archive.jsonl 和 imports 放進 enil 的資料夾");
   const list = [...kids].join("、");
@@ -141,8 +140,7 @@ export function checkMatches(key: Buffer): number {
 }
 
 /** 匯入會換掉什麼，要先給人看。沒有設定過回 undefined；本來就拿得到鑰匙的話不必匯入，丟錯。 */
-export async function importNotice(): Promise<string | undefined> {
-  const old = readVault();
+export async function importNotice(old: VaultConfig | undefined): Promise<string | undefined> {
   if (!old) return undefined;
   const why = await whyNoKey(old);
   if (!why) throw new Error("這台已經拿得到這把鑰匙，不用匯入");
@@ -159,10 +157,11 @@ export async function importNotice(): Promise<string | undefined> {
  */
 export async function importKey(b: Backup, key: Buffer, store: Exclude<StoreName, "file">, opts: StoreOpts = {}): Promise<VaultConfig> {
   return withVaultLock(async () => {
-    checkMatches(key); // 等人選擇的期間檔案可能變過，寫之前再看一次
-    await importNotice();
+    const old = readVault();
+    checkMatches(key, old); // 等人選擇的期間檔案可能變過，寫之前再看一次
+    await importNotice(old);
     const saved = await saveKey(store, randomUUID(), key, opts);
-    const cfg: VaultConfig = { ...saved, on: readVault()?.on ?? true, backup: { kid: saved.kid, at: b.created } };
+    const cfg: VaultConfig = { ...saved, on: old?.on ?? true, backup: { kid: saved.kid, at: b.created } };
     try {
       writeVault(cfg);
     } catch (err) {

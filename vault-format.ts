@@ -85,10 +85,11 @@ export function checkPassphrase(passphrase: string, again = passphrase): void {
   const p = normalize(passphrase);
   const codes = [...p].map((c) => c.codePointAt(0)!);
   if (codes.length < 12) throw new Error("密碼太短：至少 12 個字");
-  if (/^\d+$/.test(p) && codes.length < 20) throw new Error("密碼太短：只用數字的話至少 20 個");
+  const digitsOnly = /^\d+$/.test(p);
+  if (digitsOnly && codes.length < 20) throw new Error("密碼太短：只用數字的話至少 20 個");
   if (codes.every((c) => c === codes[0])) throw new Error("密碼太好猜：全部是同一個字");
-  const wraps = /^\d+$/.test(p); // 全是數字時，9 後面接 0 也算連號
-  const run = (step: number) => codes.every((c, i) => !i || c - codes[i - 1] === step || (wraps && c - codes[i - 1] === -9 * step));
+  // 全是數字時，9 後面接 0 也算連號
+  const run = (step: number) => codes.every((c, i) => !i || c - codes[i - 1] === step || (digitsOnly && c - codes[i - 1] === -9 * step));
   if (run(1) || run(-1)) throw new Error("密碼太好猜：是連號");
   if (COMMON.has(p.toLowerCase().replace(/[^\p{L}\p{N}]/gu, ""))) throw new Error("密碼太好猜：很多人用這一組");
   if (normalize(again) !== p) throw new Error("兩次輸入的密碼不一樣");

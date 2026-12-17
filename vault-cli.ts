@@ -90,9 +90,10 @@ async function runImport(file: string, flag?: string) {
   let store = writable(flag);
   const backup = readBackup(file);
   const key = await openBackup(backup, await ask("備份檔的密碼：", true));
-  const opened = checkMatches(key);
+  const old = readVault();
+  const opened = checkMatches(key, old);
   console.log(opened ? `鑰匙對得上，抽查解開 ${opened} 筆。` : "鑰匙編號對得上，這台還沒有加密過的資料。");
-  const notice = await importNotice();
+  const notice = await importNotice(old);
   if (notice) {
     console.log(notice);
     await ask("按 Enter 繼續，Ctrl-C 取消：");
@@ -114,6 +115,8 @@ try {
     process.exitCode = 2;
   } else if (!process.stdin.isTTY) {
     throw new Error("要在終端機執行，密碼不能用管線送進來");
+  } else if (!(await import("node:module")).isBuiltin?.("node:sqlite")) {
+    throw new Error("這個指令要 Node 22.13 以上"); // 上鎖才用得到，先擋下，不要等輸入完密碼才說
   } else if (cmd === "export-key") {
     await runExport(expandHome(file));
   } else {
