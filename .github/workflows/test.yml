@@ -22,7 +22,8 @@ jobs:
     strategy:
       fail-fast: false # 一個平台壞了，另外兩個的結果照樣要看得到
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        # macOS 用 Intel 機器：GitHub 的 ARM 機器（macos-latest）容量不足，排隊 15 分鐘就被取消
+        os: [windows-latest, macos-26-intel, ubuntu-latest]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -49,7 +50,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest] # TUI 走 unix socket，Windows 不能編
+        os: [macos-26-intel, ubuntu-latest] # TUI 走 unix socket，Windows 不能編
     steps:
       - uses: actions/checkout@v7
         with:
