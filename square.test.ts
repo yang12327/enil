@@ -6,6 +6,7 @@ process.env.ENIL_STATE_DIR = mkdtempSync(join(tmpdir(), "enil-square-"));
 
 import assert from "node:assert";
 import type { Msg } from "./line.js";
+const { latest } = await import("./search.js");
 const { squareChats, squarePage } = await import("./square.js");
 
 const msg = (id: string, chat: string, time: number, x: Partial<Msg> = {}) =>
@@ -36,7 +37,7 @@ const ids = (ms: Msg[]) => ms.map((m) => m.id);
   const recent = [...Array.from({ length: 8 }, (_, i) => msg(String(i + 1), "m1", i + 1, { fromName: "pAAAAAAA" })), msg("9", "m1", 100, { text: "LINE 版" })];
   const all: Msg[] = [];
   for (let before: string | undefined; ;) {
-    const page = squarePage(saved, recent, "m1", 3, before, (id) => id !== "13");
+    const page = squarePage(latest(saved), recent, "m1", 3, before, (id) => id !== "13");
     if (!page.length) break;
     all.unshift(...page);
     before = page[0].id;
@@ -45,8 +46,8 @@ const ids = (ms: Msg[]) => ms.map((m) => m.id);
   assert.equal(all[8].text, "9", "存檔有的用存檔的");
   assert.equal(all[0].fromName, "小明", "補來的用存檔裡的名字");
   assert.deepEqual(all.filter((m) => "archived" in m).map((m) => m.id), ["13"]);
-  assert.throws(() => squarePage(saved, recent, "m1", 3, "沒這則", () => true), /翻頁起點已失效/);
-  assert.deepEqual(squarePage(saved, recent, "m1", 3, "1", () => true), [], "真的沒有更舊的");
+  assert.throws(() => squarePage(latest(saved), recent, "m1", 3, "沒這則", () => true), /翻頁起點已失效/);
+  assert.deepEqual(squarePage(latest(saved), recent, "m1", 3, "1", () => true), [], "真的沒有更舊的");
 }
 
 console.log("square ok");

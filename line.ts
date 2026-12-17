@@ -11,6 +11,7 @@ import { LINEStruct } from "@evex/linejs/thrift";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, extname, join } from "node:path";
 import { keepAuthToken, login, type LoginHandlers, type LoginOptions } from "./login.js";
+import type { LineTxtKind } from "./line-txt.js";
 import { MEDIA_DIR } from "./paths.js";
 
 export type ChatType = "USER" | "GROUP" | "ROOM" | "SQUARE";
@@ -79,6 +80,12 @@ export interface Msg {
   mentions?: string[];
   /** 聊天室名稱。只有 OpenChat 訊息會帶 —— square 的名字事後查不到 */
   chatName?: string;
+  /** 從官方 LINE 的 txt 匯入的，值是哪一批。編號是 imp- 開頭，沒有已讀、表情、原檔 */
+  imported?: string;
+  /** 時間只準到分鐘（匯入的才有）。同一分鐘裡的先後照檔案的順序 */
+  timePrecision?: "minute";
+  /** 匯入的訊息看起來是什麼，不是一般文字才有。text 一定是原文 */
+  kind?: Exclude<LineTxtKind, "text">;
 }
 
 const FLEX_IMAGE_MAX = 4;

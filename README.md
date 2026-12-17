@@ -14,7 +14,7 @@
   在第二台機器登入 enil，第一台會被踢掉。會不會影響你原本在用的電腦版或平板版 LINE，
   沒有驗證過。
 - **訊息與金鑰都存在本機、沒有加密。** daemon 收到的每則訊息明文寫進
-  `archive.jsonl`，E2EE 私鑰在 `storage.json`，都只靠檔案權限（0600）保護。
+  `archive.jsonl`（匯入的在 `imports/`），E2EE 私鑰在 `storage.json`，都只靠檔案權限（0600）保護。
   拿得到你家目錄的人就讀得到。
 - **訊息會真的送到真人手上**，無法從程式端收回。`broadcast` 更是一次打擾一整份名單。
 
@@ -183,6 +183,7 @@ npm run line send <mid> "訊息"
 npm run line sendfile <mid> ~/a.png
 npm run line search 開會 筆電           # 搜尋存檔（每個詞都要有，新到舊）
 npx tsx cli.ts archive --follow        # 存檔一行一則輸出；--follow 持續輸出新訊息
+npx tsx cli.ts import 聊天.txt         # 匯入官方 LINE 匯出的聊天記錄，先預覽，加 --yes 才匯入
 npm run line squares                   # 加入的 OpenChat（不在 chats 裡）
 npm run line sread <squareChatMid> 20  # 讀某個 OpenChat
 npm run line squarechats               # 社群裡的聊天室，squareChatMid 從這裡看
@@ -200,6 +201,21 @@ exit 3。交給 agent 做只需要讀的事時用。它只管 CLI，daemon 的 s
 LINE 伺服器對次要裝置只保留約兩週的歷史。daemon 會把收到的每則訊息
 存下來，那是唯一的長期紀錄，從開始跑的那天算起。用 `search` 找、用 `archive` 整份輸出，
 沒登入、daemon 沒開也能用。
+
+更早的可以從官方 LINE 匯出 txt 再匯入（手機：聊天室 → 設定 → 傳送聊天記錄；電腦版只會存當下顯示出來的訊息）：
+
+```bash
+npx tsx cli.ts import 聊天.txt                      # 預覽：對到哪個聊天室、幾則、幾則已經有了，不寫任何東西
+npx tsx cli.ts import 聊天.txt --me 我的名字 --yes   # 匯入。群組一定要說哪個名字是你
+npx tsx cli.ts imports                              # 匯入紀錄
+npx tsx cli.ts import-remove <id>                   # 整批撤回；import-restore 放回來，import-delete 刪掉已撤回的
+npx tsx cli.ts import-edit <id> --person 舊名=<mid> # 改對到哪個聊天室、誰是誰，不用重新匯入
+```
+
+- 重複匯入、檔案互相重疊、daemon 之後又收到同一則，都只會看到一則。
+- 匯入的另外存在 `imports/`，`archive.jsonl` 不動；不提醒、不算未讀。時間只到分鐘，沒有照片原檔、已讀數和表情。
+- 已經退出的群組用 `--separate` 另外放，只能看，不能傳訊息。
+- daemon 要開著而且已經登入，匯入時要跟 LINE 核對聊天室和成員。支援中、英、日文的檔案，最大 200 MB。
 
 ## VIP
 
@@ -277,7 +293,7 @@ omarchy plugin add https://github.com/Unayung/omarchy-line.git --enable
 
 | cmd | 參數 | 回傳 |
 |---|---|---|
-| `state` | — | 上面那份快照，多一個 `features`：這一版支援的功能（`search` `archive` `squareChats` `official`），舊版沒有 |
+| `state` | — | 上面那份快照，多一個 `features`：這一版支援的功能（`search` `archive` `squareChats` `official` `import`），舊版沒有 |
 | `login` | — | 觸發 QR 登入（沒有快取憑證時） |
 | `chats` | `limit` `query` | 聊天室陣列（含 `lastText`／`lastFrom` 預覽；前 60 個帶 `avatar`）。官方帳號多 `official: true`，不確定就沒有 |
 | `history` | `chat` `count` `markRead` `before` | 訊息陣列（舊到新） |
@@ -298,6 +314,12 @@ omarchy plugin add https://github.com/Unayung/omarchy-line.git --enable
 | `file` | `path` | `{b64}`：媒體快取裡某個檔案的內容。給不在同一台機器上的消費者（手機）用 |
 | `sendData` | `chat` `name` `b64` | `sendFile` 的遠端版，檔案內容跟著請求來 |
 | `push-register` | `token` `sandbox` | 登記手機的 VoIP 推播 token |
+| `importPreview` | `path`，其他選填：`chat` 或 `separate`、`me` `people:{名字:mid}` `names` `dateOrder` `shiftHours` | 匯入的預覽，不寫檔：對到的 `chat` 或 `candidates`、`people`、`total` `duplicates` `added` `from` `to`、`unknown`（讀不懂的行）、`warnings`、`sample`。`questions` 不是空的要先回答；有 `refused` 就不能匯入；`already` 是匯入過同一個檔 |
+| `importRun` | 同上，加 `again` | 匯入，多回一個 `id`。同一個檔匯入過就回錯誤，`again: true` 才會再匯入 |
+| `imports` | — | 匯入紀錄，新的在前。`removed: true` 是撤回的，有 `error` 的讀不了 |
+| `importRemove` `importRestore` `importDelete` | `import` | 撤回、放回來、刪掉（只刪撤回的）。`import` 是匯入的 `id` |
+| `importEdit` | `import`，`chat` 或 `separate`、`me` `people` | 改對應，沒給的不變。`people` 給空字串是取消對應 |
+| `importedChats` | — | 另外放的聊天室 `[{mid,name,lastTime,readOnly:true}]`，`mid` 是 `imported-` 開頭。`history` 讀得到，傳訊息會回錯誤 |
 | `vip` | `chat` `on` | VIP 名單 `[mid]`。帶 `chat` 就是設定（`on: true`）或取消，不帶只讀 |
 | `subscribe` | — | 見下 |
 

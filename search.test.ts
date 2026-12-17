@@ -3,7 +3,7 @@
 // 第一組資料跟 tui/src/archive.rs 的測試一樣：舊 daemon 時 TUI 自己讀檔，兩邊結果要一致。
 
 import assert from "node:assert";
-import { archiveFrom, searchArchive } from "./search.js";
+import { archiveFrom, latest, searchArchive } from "./search.js";
 
 const lines = [
   `{"id":"1","chat":"cA","fromName":"Alice","text":"明天開會\\n記得帶筆電","time":100}`,
@@ -13,29 +13,29 @@ const lines = [
   "壞掉的一行",
   `{"id":"4","chat":"cB","fromName":"Carol","text":"MEETING moved","time":400}`,
 ];
-const ids = (q: string, chat?: string, limit?: number) => searchArchive(lines, q, chat, limit).messages.map((m) => m.id);
+const ids = (q: string, chat?: string, limit?: number) => searchArchive(latest(lines), q, chat, limit).messages.map((m) => m.id);
 
 assert.deepEqual(ids("meeting"), ["4"]);      // 不分大小寫
 assert.deepEqual(ids("開會 筆電"), ["1"]);     // 每個詞都要有，同一則只出現一次
 assert.deepEqual(ids("開會 出貨"), []);
 assert.deepEqual(ids("alice"), ["1"]);        // 發話者名字也算，圖片不收
 assert.deepEqual(ids("新訊息"), []);           // FLEX 找 flexText，不是「您有新訊息」
-assert.deepEqual(searchArchive(lines, "  "), { total: 0, searched: 3, messages: [] });
+assert.deepEqual(searchArchive(latest(lines), "  "), { total: 0, searched: 3, messages: [] });
 assert.deepEqual(ids("o"), ["4", "2"]);       // 新到舊
 assert.deepEqual(ids("o", "cA"), ["2"]);
 assert.deepEqual(ids("o", undefined, 1), ["4"]);
-assert.equal(searchArchive(lines, "o", undefined, 1).total, 2); // 有上限，總數照給
+assert.equal(searchArchive(latest(lines), "o", undefined, 1).total, 2); // 有上限，總數照給
 
 // 存檔往後加了一行編輯：找得到新版、找不到舊版，位置不變
 lines.push(`{"id":"1","chat":"cA","fromName":"Alice","text":"後天開會","time":999}`);
-assert.deepEqual(searchArchive(lines, "後天").messages.map((m) => m.time), [100]);
+assert.deepEqual(searchArchive(latest(lines), "後天").messages.map((m) => m.time), [100]);
 assert.deepEqual(ids("明天"), []);
 
 // 沒有發話者名字的，不能被「undefined」找到
-assert.equal(searchArchive([`{"id":"1","chat":"c","text":"x","time":1}`], "undefined").total, 0);
+assert.equal(searchArchive(latest([`{"id":"1","chat":"c","text":"x","time":1}`]), "undefined").total, 0);
 
 const many = Array.from({ length: 100 }, (_, i) => JSON.stringify({ id: String(i), chat: "c", fromName: "a", text: "x", time: i }));
-const found = searchArchive(many, "x");
+const found = searchArchive(latest(many), "x");
 assert.deepEqual([found.total, found.messages.length, found.messages[0].id], [100, 80, "99"]);
 
 // 匯出：原樣；since 從第一則不早於它的那行起全給，後到的編輯（時間較舊）也在
@@ -55,7 +55,7 @@ assert.deepEqual(archiveFrom([...before, ...after], undefined, 110), [...before.
 
 // 有加密的行：丟錯講清楚，重問一次也一樣，不能變成「找不到」
 const mixed = [...lines, "enil1.abcd1234.xxxx"];
-for (const run of [() => searchArchive(mixed, "meeting"), () => searchArchive(mixed, "meeting"), () => archiveFrom(mixed)]) {
+for (const run of [() => searchArchive(latest(mixed), "meeting"), () => searchArchive(latest(mixed), "meeting"), () => archiveFrom(mixed)]) {
   assert.throws(run, /已加密/);
 }
 

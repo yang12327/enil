@@ -1,4 +1,4 @@
-// 搜尋與匯出存檔。純函式，只吃 readArchive() 給的內容 —— daemon 與「daemon 沒開時的 CLI」共用。
+// 搜尋與匯出存檔。純函式，只吃存檔與匯入的內容 —— daemon 與「daemon 沒開時的 CLI」共用。
 import { addVersion } from "./archive.js";
 import type { Msg } from "./line.js";
 
@@ -31,11 +31,11 @@ export function latest(lines: readonly string[]): Iterable<Msg> {
 }
 
 /** 空白分開的每個詞都要出現，不分大小寫，發話者名字也算。FLEX 找的是 flexText，其次 altText。 */
-export function searchArchive(lines: readonly string[], query: string, chat?: string, limit = 80): Found {
+export function searchArchive(all: Iterable<Msg>, query: string, chat?: string, limit = 80): Found {
   const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
   let searched = 0;
   const hits: Msg[] = [];
-  for (const m of latest(lines)) {
+  for (const m of all) {
     const text = m.text || m.flexText || m.altText;
     if (!text || (chat && m.chat !== chat)) continue;
     searched++;

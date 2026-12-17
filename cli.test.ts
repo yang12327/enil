@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 const dir = mkdtempSync(join(tmpdir(), "enil-cli-"));
 process.env.ENIL_STATE_DIR = dir;
 
@@ -24,8 +24,8 @@ function cli(args: string[], closeAfter = false) {
   });
 }
 /** 開一個假 daemon，收到請求就交給 reply，跑完 run 關掉。 */
-async function withDaemon<T>(reply: (s: Socket) => void, run: () => Promise<T>): Promise<T> {
-  const server = createServer((s) => { s.on("error", () => {}); s.once("data", () => reply(s)); });
+async function withDaemon<T>(reply: (s: Socket, req: string) => void, run: () => Promise<T>): Promise<T> {
+  const server = createServer((s) => { s.on("error", () => {}); s.once("data", (d) => reply(s, String(d))); });
   await new Promise<void>((r) => server.listen(SOCK, r));
   try { return await run(); } finally { await new Promise((r) => server.close(r)); }
 }
@@ -52,6 +52,22 @@ try {
     s.on("close", () => clearInterval(t));
   }, () => cli(["archive", "--follow"], true));
   assert.deepEqual([follow.code, follow.err], [0, ""]);
+
+  // 匯入：沒有 --yes 只預覽；參數看不懂就不送出去
+  const asked: any[] = [];
+  const ask = (...args: string[]) => withDaemon((s, req) => { asked.push(JSON.parse(req)); s.end('{"ok":true,"data":{}}\n'); }, () => cli(args));
+  assert.equal((await ask("import", "a.txt", "--person", "A=B=u1", "--name", "甲", "--name", "乙", "--shift-hours=-1")).code, 2);
+  assert.equal((await ask("import", "a.txt", "--me", "", "--yes")).code, 0);
+  assert.equal((await ask("import-edit", "x1", "--separate")).code, 0);
+  assert.deepEqual(asked, [
+    { cmd: "importPreview", path: resolve("a.txt"), people: { "A=B": "u1" }, names: ["甲", "乙"], shiftHours: -1 },
+    { cmd: "importRun", path: resolve("a.txt"), me: "" },
+    { cmd: "importEdit", import: "x1", separate: true },
+  ]);
+  for (const bad of [["import"], ["import", "a", "--shift-hours", "x"], ["import", "a", "--person", "甲"], ["import", "a", "--yse"], ["archive", "--follow", "--imported"], ["import-remove"]]) {
+    assert.equal((await ask(...bad)).code, 2, bad.join(" "));
+  }
+  assert.equal(asked.length, 3);
 
   // 沒有存檔是空的；有卻讀不了（這裡用同名目錄）要報錯
   rmSync(ARCHIVE_FILE);

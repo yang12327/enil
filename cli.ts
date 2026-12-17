@@ -8,16 +8,19 @@
 //   npx tsx cli.ts sendfile <chat> <path>
 //   npx tsx cli.ts broadcast <名單檔> <text...> [--tag N] [--delay 秒] [--dry-run] [--yes]
 //   npx tsx cli.ts search <詞...> [--chat <mid>] [--limit N]   搜尋存檔，新到舊
-//   npx tsx cli.ts archive [--chat <mid>] [--since 時間] [--follow]  存檔原樣輸出，一行一則
+//   npx tsx cli.ts archive [--chat <mid>] [--since 時間] [--follow | --imported]  存檔原樣輸出，一行一則
+//   npx tsx cli.ts import <檔案> [--yes] …        匯入官方 LINE 匯出的 txt，沒有 --yes 只預覽
 //   npx tsx cli.ts login                          沒有快取憑證時觸發 QR 登入
 //   npx tsx cli.ts state
 //
 // 成功 exit 0 並印出 JSON；失敗 exit 1 並印出 {"ok":false,"error":...}
 // ENIL_READONLY=1 時，會送出或標已讀的指令 exit 3（見下面 readonlyBlocked）
 import { connect } from "node:net";
+import { resolve as absolute } from "node:path";
 import { parseArgs } from "node:util";
 import { readArchive } from "./archive.js";
-import { SOCK } from "./paths.js";
+import { importedLines, withImports } from "./imports.js";
+import { expandHome, SOCK } from "./paths.js";
 import { runBroadcast } from "./broadcast.js";
 import { archiveFrom, searchArchive } from "./search.js";
 
@@ -80,7 +83,13 @@ const USAGE = "用法：\n" +
   "  sendfile <chat> <path>\n" +
   "  broadcast <名單檔> <text...> [--tag 名稱] [--delay 秒] [--dry-run] [--yes]\n" +
   "  search <詞...> [--chat mid] [--limit 筆數]\n" +
-  "  archive [--chat mid] [--since 毫秒或 ISO 時間] [--follow]\n" +
+  "  archive [--chat mid] [--since 毫秒或 ISO 時間] [--follow | --imported]（--imported 連匯入的一起）\n" +
+  "  import <檔案> [--chat mid | --separate] [--me 名字] [--person 名字=mid]… [--name 名字]…\n" +
+  "         [--date-order mdy|dmy] [--shift-hours=N] [--again] [--yes]（沒有 --yes 只預覽）\n" +
+  "  imports              （匯入紀錄）\n" +
+  "  import-remove | import-restore | import-delete <id>（撤回、放回來、刪掉已撤回的）\n" +
+  "  import-edit <id> [--chat mid | --separate] [--me 名字] [--person 名字=mid]…（改對應）\n" +
+  "  importedchats        （另外放的聊天室，只能看）\n" +
   "  squares              （加入的 OpenChat，不在 chats 裡）\n" +
   "  squarechats          （社群裡的聊天室，m 開頭）\n" +
   "  squareread <squareChatMid> [count] [before]（以存檔為主，可往前翻）\n" +
@@ -147,7 +156,7 @@ if (onArchive) {
     if (err.code === "EPIPE") process.exit();
     throw err;
   });
-  let opts: { chat?: string; limit?: string; since?: string; follow?: boolean } = {};
+  let opts: { chat?: string; limit?: string; since?: string; follow?: boolean; imported?: boolean } = {};
   let words: string[] = [];
   let since: number | undefined;
   let usageError = "";
@@ -156,16 +165,17 @@ if (onArchive) {
     ({ values: opts, positionals: words } = parseArgs({
       args: rest,
       allowPositionals: cmd === "search",
-      options: cmd === "search" ? { chat: text, limit: text } : { chat: text, since: text, follow: { type: "boolean" } },
+      options: cmd === "search" ? { chat: text, limit: text } : { chat: text, since: text, follow: { type: "boolean" }, imported: { type: "boolean" } },
     }));
     if (opts.since !== undefined) since = /^\d+$/.test(opts.since) ? Number(opts.since) : Date.parse(opts.since);
     if (Number.isNaN(since)) usageError = `看不懂的時間：${opts.since}`;
+    if (opts.follow && opts.imported) usageError = "--follow 不含匯入的";
     if (cmd === "search" && !words.length) usageError = "要給搜尋的詞";
     if (opts.limit !== undefined && !/^\d+$/.test(opts.limit)) usageError = `--limit 要是數字：${opts.limit}`;
   } catch (err) {
     usageError = (err as Error).message;
   }
-  const { chat } = opts;
+  const { chat, imported } = opts;
   const limit = opts.limit === undefined ? undefined : Number(opts.limit);
   const query = words.join(" ");
   /** daemon 在就問它，沒在跑才自己讀。 */
@@ -182,12 +192,15 @@ if (onArchive) {
       console.error(`${usageError}\n${USAGE}`);
       process.exitCode = 2;
     } else if (cmd === "search") {
-      const found = await askOr({ cmd, query, chat, limit }, () => searchArchive(readArchive(), query, chat, limit));
+      const found = await askOr({ cmd, query, chat, limit }, () => searchArchive(withImports(readArchive()), query, chat, limit));
       console.log(JSON.stringify(found, null, 2));
     } else if (opts.follow) {
       await follow({ cmd, chat, since, follow: true });
     } else {
-      printLines((await askOr({ cmd, chat, since }, () => ({ lines: archiveFrom(readArchive(), chat, since) }))).lines);
+      printLines((await askOr({ cmd, chat, since, imported }, () => {
+        const lines = readArchive();
+        return { lines: [...archiveFrom(lines, chat, since), ...(imported ? importedLines(lines, chat, since) : [])] };
+      })).lines);
     }
   } catch (err) {
     const message = (err as Error).message;
@@ -197,8 +210,49 @@ if (onArchive) {
   }
 }
 
+/** import 與 import-edit 的參數。看不懂就說明原因，回 undefined（後面會印用法）。 */
+function importReq(): object | undefined {
+  try {
+    const text = { type: "string" } as const, list = { type: "string", multiple: true } as const, yes = { type: "boolean" } as const;
+    const mapping = { chat: text, separate: yes, me: text, person: list };
+    const { values: o, positionals: [target, ...extra] } = parseArgs({
+      args: rest, allowPositionals: true,
+      options: cmd === "import-edit" ? mapping : { ...mapping, name: list, "date-order": text, "shift-hours": text, again: yes, yes },
+    }) as { values: Record<string, any>; positionals: string[] };
+    if (!target || extra.length) return undefined;
+    if (o["date-order"] && !["mdy", "dmy"].includes(o["date-order"])) throw new Error("--date-order 只能是 mdy 或 dmy");
+    const shiftHours = o["shift-hours"] === undefined ? undefined : Number(o["shift-hours"]);
+    if (Number.isNaN(shiftHours)) throw new Error(`--shift-hours 要是數字：${o["shift-hours"]}`); // JSON 沒有 NaN，送過去會變成沒給
+    const people = o.person && Object.fromEntries(o.person.map((p: string) => {
+      const at = p.lastIndexOf("="); // 名字裡可能有等號，mid 不會有
+      if (at < 1) throw new Error(`--person 要寫成 名字=mid：${p}`);
+      return [p.slice(0, at), p.slice(at + 1)];
+    }));
+    const shared = { chat: o.chat, separate: o.separate, me: o.me, people };
+    return cmd === "import-edit" ? { cmd: "importEdit", import: target, ...shared } : {
+      cmd: o.yes ? "importRun" : "importPreview", path: absolute(expandHome(target)), ...shared, names: o.name,
+      dateOrder: o["date-order"], shiftHours, again: o.again,
+    };
+  } catch (err) {
+    console.error((err as Error).message);
+  }
+}
+
 const req = (cmd === "broadcast" || onArchive || readonlyBlocked ? undefined : (() => {
   switch (cmd) {
+    case "import":
+    case "import-edit":
+      return importReq();
+    case "imports":
+      return { cmd };
+    case "import-remove":
+      return args[0] && { cmd: "importRemove", import: args[0] };
+    case "import-restore":
+      return args[0] && { cmd: "importRestore", import: args[0] };
+    case "import-delete":
+      return args[0] && { cmd: "importDelete", import: args[0] };
+    case "importedchats":
+      return { cmd: "importedChats" };
     case "chats":
       return { cmd: "chats", limit: args[0] ? Number(args[0]) : undefined, query: args[1] };
     case "read":
@@ -249,6 +303,10 @@ if (req) {
     const res = await ask(req);
     console.log(JSON.stringify(res.ok ? res.data : res, null, 2));
     process.exitCode = res.ok ? 0 : 1;
+    if (res.ok && (req as { cmd: string }).cmd === "importPreview") {
+      console.error("\n沒有 --yes，還沒匯入。確認上面的內容無誤再加 --yes。");
+      process.exitCode = 2;
+    }
   } catch (err) {
     console.log(JSON.stringify({ ok: false, error: (err as Error).message }));
     process.exitCode = 1;

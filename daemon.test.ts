@@ -151,7 +151,7 @@ if (WORLD) {
 async function test() {
   const assert = (await import("node:assert")).default;
   const { spawn } = await import("node:child_process");
-  const { chmodSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } = await import("node:fs");
+  const { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } = await import("node:fs");
   const { connect } = await import("node:net");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
@@ -586,6 +586,152 @@ async function test() {
       assert.deepEqual((await a.ask({ cmd: "squareRead", chat: room(1), count: 2 })).map((m: M) => m.id), [big.at(-1), fresh.id]);
       assert.equal((await a.ask({ cmd: "squareChats" }))[0].mid, room(1));
       assert.ok(!events.some((e) => e.event === "message"));
+    });
+  }
+
+
+  // ── 匯入 ──
+  const people = (n: number) => "u" + String(n).padStart(32, "0");
+  /** 官方 LINE 匯出的樣子。時間照這台電腦的時區。 */
+  const exported = (rows: { time: number; name: string; text: string }[]) => {
+    const two = (n: number) => String(n).padStart(2, "0");
+    let day = "";
+    return "[LINE] 與人的聊天記錄\r\n儲存日期：2026/01/01 00:00\r\n" + rows.map(({ time, name, text }) => {
+      const t = new Date(time);
+      const d = `${t.getFullYear()}/${two(t.getMonth() + 1)}/${two(t.getDate())}（${"日一二三四五六"[t.getDay()]}）`;
+      const head = d === day ? "" : `\r\n${day = d}\r\n`;
+      return `${head}${two(t.getHours())}:${two(t.getMinutes())}\t${name}\t${text}\r\n`;
+    }).join("");
+  };
+  /** 開起來，等到這一次真的登入了（state.json 可能是上一次留下的）。 */
+  const up = async (a: Account) => {
+    const listed = () => a.log().filter((l) => l === "listed").length;
+    const n = listed();
+    a.start();
+    await a.until("登入", () => a.state().login?.status === "ok" && listed() > n);
+  };
+  const minute = (t: number) => Math.floor(t / 60_000) * 60_000;
+  {
+    const u = people(1);
+    const base = minute(now - 200 * HOUR);
+    const server = [0, 1, 2].map((i) => msg(1, now - 3 * HOUR + i * 60_000, { chat: u, text: `伺服器${i}` }));
+    const a = account({ messages: server }, server, [1]);
+    writeFileSync(a.at("vip"), u + "\n");
+    const rows = [
+      ...Array.from({ length: 30 }, (_, i) => ({ time: base, name: i % 2 ? "人" : "我", text: `舊${i}` })), // 都在同一分鐘
+      ...server.map((m) => ({ time: m.time, name: "人", text: m.text })),
+      { time: server[1].time, name: "我", text: "只有檔案有" },
+    ].sort((x, y) => minute(x.time) - minute(y.time));
+    writeFileSync(a.at("chat.txt"), exported(rows));
+    const path = a.at("chat.txt");
+    await check("匯入：搜尋、往前翻、撤回、另外放；不提醒、不算未讀、不動存檔", a, async () => {
+      a.start();
+      await a.until("登入", () => a.state().login?.status === "ok");
+      await a.rounds(1);
+      const events = a.subscribe();
+      const saved = readFileSync(a.at("archive.jsonl"));
+      const p = await a.ask({ cmd: "importPreview", path, chat: u });
+      assert.deepEqual([p.total, p.duplicates, p.added, p.me], [34, 3, 31, "我"]);
+      assert.ok(!existsSync(a.at("imports")), "預覽不寫檔");
+      const done = await a.ask({ cmd: "importRun", path, chat: u });
+
+      const found = await a.ask({ cmd: "search", query: "舊7" });
+      assert.deepEqual(found.messages.map((m: any) => [m.text, m.imported, m.timePrecision]), [["舊7", done.id, "minute"]]);
+      const pages = async () => {
+        const got: any[] = [];
+        for (let before: string | undefined, n = 0; ; n++) {
+          const older = (await a.ask({ cmd: "history", chat: u, count: 5, before })).filter((m: any) => m.id !== before);
+          if (!older.length) return got;
+          assert.ok(n < 30, "翻頁卡住");
+          got.unshift(...older);
+          before = older[0].id;
+        }
+      };
+      const whole = [...Array.from({ length: 30 }, (_, i) => `舊${i}`), "伺服器0", "伺服器1", "只有檔案有", "伺服器2"];
+      const got = await pages();
+      assert.deepEqual(got.map((m) => m.text).sort(), [...whole].sort());
+      assert.deepEqual(got.slice(0, 30).map((m) => m.text), whole.slice(0, 30));
+      assert.equal(new Set(got.map((m) => m.id)).size, whole.length);
+      assert.ok(got.every((m) => Boolean(m.imported) === !m.text.startsWith("伺服器")));
+      assert.ok(!(await a.ask({ cmd: "archive" })).lines.some((l: string) => l.includes("imp-")));
+      assert.equal((await a.ask({ cmd: "archive", imported: true })).lines.length, whole.length);
+
+      await a.rounds(2);
+      assert.deepEqual(events.filter((e) => e.event).map((e) => e.event), [], "沒有任何事件");
+      assert.deepEqual([a.state().vip, a.state().chats.map((x: any) => [x.mid, x.unread])], [[], [[u, 1]]]);
+      assert.deepEqual(readFileSync(a.at("archive.jsonl")), saved);
+
+      // 另外放：只能看，不能傳；重開後都還在
+      await a.ask({ cmd: "importEdit", import: done.id, separate: true });
+      const [room] = await a.ask({ cmd: "importedChats" });
+      assert.deepEqual([room.name, room.readOnly, (await pages()).length], ["人", true, 3]);
+      for (const req of [{ cmd: "send", text: "x" }, { cmd: "sendFile", path }, { cmd: "sendData", b64: "eA==" }, { cmd: "sendSticker", sticker: { id: 1 } }]) {
+        await assert.rejects(a.ask({ ...req, chat: room.mid }), /不能傳訊息/);
+      }
+      const reads = a.log().filter((l) => l.startsWith("start")).length;
+      assert.equal((await a.ask({ cmd: "history", chat: room.mid, count: 50, markRead: true })).length, 34);
+      assert.equal(a.log().filter((l) => l.startsWith("start")).length, reads, "不問 LINE");
+      await a.stop();
+      await up(a);
+      await a.ask({ cmd: "importEdit", import: done.id, chat: u });
+      assert.equal((await pages()).length, whole.length);
+      await a.ask({ cmd: "importRemove", import: done.id });
+      assert.deepEqual((await pages()).map((m) => m.text), ["伺服器0", "伺服器1", "伺服器2"]);
+      await a.ask({ cmd: "importRestore", import: done.id });
+      assert.equal((await pages()).length, whole.length);
+      assert.deepEqual(readFileSync(a.at("archive.jsonl")), saved);
+    });
+  }
+  {
+    const u = people(2);
+    const start = minute(now - 24 * 400 * HOUR);
+    const had = msg(1, now - HOUR, { chat: u });
+    const a = account({ messages: [had] }, [had]);
+    const rows = Array.from({ length: 400_000 }, (_, i) => ({ time: start + i * 60_000, name: i % 2 ? "人" : "我", text: `這是一句大約二十個字的假訊息內容${i}` }));
+    writeFileSync(a.at("big.txt"), exported(rows));
+    const path = a.at("big.txt");
+    await check("匯入 40 萬則：途中收得到新訊息；隨時強制結束，不是全部就是沒有", a, async () => {
+      await up(a);
+      const events = a.subscribe();
+      let done = false;
+      const run = a.ask({ cmd: "importRun", path, chat: u }).finally(() => done = true);
+      const sent: M[] = [];
+      while (!done) {
+        sent.push(msg(1, Date.now(), { chat: u, text: `途中${sent.length}` }));
+        a.put({ messages: [had, ...sent] });
+        await sleep(150);
+      }
+      const whole = await run;
+      const during = a.ids().filter((id) => sent.some((m) => m.id === id)).length;
+      assert.ok(during >= 3, `途中只收到 ${during} 則`);
+      await a.until("全部收到", () => sent.every((m) => a.ids().includes(m.id)));
+      assert.equal(new Set(a.ids()).size, a.ids().length);
+      await a.until("每則都通知", () => events.filter((e) => e.event === "message").length === sent.length);
+      console.log(`　　　途中收到 ${during}/${sent.length} 則`);
+
+      const t0 = Date.now();
+      await a.ask({ cmd: "importRemove", import: whole.id });
+      await a.ask({ cmd: "importDelete", import: whole.id });
+      await a.ask({ cmd: "importRun", path, chat: u });
+      const took = Date.now() - t0;
+      await a.ask({ cmd: "importRemove", import: (await a.ask({ cmd: "imports" }))[0].id });
+      const kept = new Set<number>();
+      for (let i = 1; i <= 10; i++) { // 從頭到尾每一段都斷一次，後半（寫檔、換名）密一點
+        const before = (await a.ask({ cmd: "imports" })).length;
+        void a.ask({ cmd: "importRun", path, chat: u, again: true }).catch(() => {});
+        await sleep(took * (i < 4 ? i / 5 : 0.6 + (i - 4) * 0.08));
+        await a.stop();
+        await up(a);
+        const list: any[] = await a.ask({ cmd: "imports" });
+        assert.ok(list.every((x) => !x.error && x.total === 400_000), JSON.stringify(list.map((x) => x.error)));
+        assert.ok(!existsSync(a.at("imports")) || !readdirSync(a.at("imports")).some((f) => f.endsWith(".tmp")), "暫存檔要清掉");
+        const now_ = list.filter((x) => !x.removed);
+        assert.ok(now_.length <= 1);
+        assert.equal((await a.ask({ cmd: "search", query: "二十個字", limit: 1 })).total, now_.length * 400_000);
+        kept.add(list.length - before);
+        for (const x of now_) { await a.ask({ cmd: "importRemove", import: x.id }); await a.ask({ cmd: "importDelete", import: x.id }); }
+      }
+      console.log("　　　強制結束後：", kept.has(0) ? "有沒匯入的" : "", kept.has(1) ? "有全部匯入的" : "");
     });
   }
 

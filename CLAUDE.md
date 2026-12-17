@@ -130,6 +130,17 @@ linejs 只把新訊息（`message`）和編輯（`message:edit`）包成事件�
 `history` 要帶 `withReadCount: true` 才有已讀數。表情在 `raw.reactions`，沒有
 `predefinedReactionType` 的是自訂／付費回應，記成 `OTHER`。
 
+## 匯入的訊息（2026-12-18）
+
+官方 LINE 匯出的 txt 沒有訊息編號，時間只到分鐘。所以**存的時候全部存，看的時候才去掉重複**：
+一批一個檔放 `imports/`，`import-merge.ts` 每次拿同一分鐘、同一個人、同樣內容的「次數」來比。
+匯入時就把重複的丟掉會簡單很多，但撤回那一批時，別批重疊的訊息會跟著不見。
+
+- 不寫進 `archive.jsonl`：別人在追蹤它，補抓也靠它判斷收到哪裡。匯入的不走 `onIncoming`，`known`／`seen` 都不能有它。
+- 檔案第一行是說明（聊天室、誰是誰），後面只有時間、名字、內容。`from`、`id` 是讀的時候算的，所以改對應只換第一行。
+- LINE 當下給、存檔沒有的訊息也要一起比（`ChatView.serve`），否則往前翻到交界處會出現兩則。
+- 一個聊天室的合併結果留在記憶體，新訊息進來只重算那一分鐘。
+
 ## 自動化的邊界
 
 登入有兩種，只有一種可以自動做：
@@ -183,7 +194,7 @@ for t in *.test.ts; do npx tsx $t; done    # 不碰 LINE；daemon.test.ts 會啟
   `--follow` 登記在 `followers`，不走 `subscribe`：它含 OpenChat，舊的訂閱者不該突然收到。
   它從加上這功能的那天開始累積，補不回過去。
   `history` 在伺服器給不滿時從這裡補更舊的（`archive.ts`，標 `archived: true`）。
-  所以 `line.history` 遇到認不得的 `before`（archive 來的）要回空陣列，不能退回最新錨點 ——
+  所以 `line.history` 遇到認不得的 `before`（archive 或匯入來的）要回空陣列，不能退回最新錨點 ——
   那會把最新一頁當成「更舊的」再給一次。
   憑證本來在 CWD 的
   `./storage.json`，換個目錄啟動就會重掃 QR 並 rotate 掉舊憑證，所以搬進來了；

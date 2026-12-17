@@ -35,11 +35,11 @@ export function squareChats(lines: readonly string[], live: SquareInfo[]): Squar
  * downloadable：媒體還拿不拿得到；拿不到的標 archived，意思同 history。
  */
 export function squarePage(
-  lines: readonly string[], recent: Msg[], chat: string, count: number, before: string | undefined, downloadable: (id: string) => boolean,
+  saved: Iterable<Msg>, recent: Msg[], chat: string, count: number, before: string | undefined, downloadable: (id: string) => boolean,
 ): Msg[] {
   const byId = new Map<string, Msg>();
   const names = new Map<string, string>();
-  for (const m of latest(lines)) {
+  for (const m of saved) {
     if (m.chat !== chat) continue;
     byId.set(m.id, m);
     if (m.from && !m.from.startsWith(m.fromName)) names.set(m.from, m.fromName); // 不知道名字時 fromName 是代號的開頭
