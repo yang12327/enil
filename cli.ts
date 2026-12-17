@@ -91,6 +91,8 @@ const USAGE = "用法：\n" +
   "  search <詞...> [--chat mid] [--limit 筆數]\n" +
   "  archive [--chat mid] [--since 毫秒或 ISO 時間] [--follow]\n" +
   "  squares              （加入的 OpenChat，不在 chats 裡）\n" +
+  "  squarechats          （社群裡的聊天室，m 開頭）\n" +
+  "  squareread <squareChatMid> [count] [before]（以存檔為主，可往前翻）\n" +
   "  login                （沒有快取憑證時，觸發 QR 登入）\n" +
   "  settings             （帳號設定，唯讀；notificationDisabledWithSub 看手機通知）\n" +
   "  set-notify-with-sub <true|false>（設 notificationDisabledWithSub；false＝手機照樣通知）\n" +
@@ -231,6 +233,10 @@ const req = (cmd === "broadcast" || onArchive || readonlyBlocked ? undefined : (
       return { cmd: "login" };
     case "squares":
       return { cmd: "squares" };
+    case "squarechats":
+      return { cmd: "squareChats" };
+    case "squareread":
+      return { cmd: "squareRead", chat: args[0], count: args[1] ? Number(args[1]) : undefined, before: args[2] };
     case "sread":
       return { cmd: "squareHistory", chat: args[0], count: args[1] ? Number(args[1]) : undefined };
     case "state":

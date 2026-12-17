@@ -21,9 +21,17 @@ export interface Chat {
   name: string;
   unread: number;
   lastTime: number;
+  /** 官方帳號。不確定就沒有這個欄位 */
+  official?: true;
   /** 大頭貼的本機路徑（一對一是對方的照片，群組是群組圖）。只有清單前面那些有 */
   avatar?: string;
 }
+
+/** 社群的一個聊天室（m 開頭）。所屬社群知道才有。 */
+export interface SquareInfo { mid: string; name: string; squareMid?: string; squareName?: string }
+
+/** 好友清單的一筆。official：是官方帳號；不確定就沒有。 */
+export interface Contact { mid: string; name: string; official?: true }
 
 /** 某則訊息在伺服器上的位置，往前翻頁用。 */
 export interface Anchor { messageId: string; deliveredTime: number }
@@ -116,6 +124,37 @@ export type ChatEvent =
 const SQUARE_MAX_PAGES = 20;
 /** 記住多少個已交出去的 OpenChat 訊息 id，用來擋重複。 */
 const SQUARE_SEEN_MAX = 5000;
+/**
+ * 每個社群聊天室在記憶體留最後幾則（原始訊息，平均約 1 KB：50 個聊天室約 15 MB）。
+ * 不放進 #raw：那裡總共只有 RAW_CACHE_MAX 則，會把一般聊天的媒體擠掉。
+ */
+const SQUARE_KEEP = 300;
+/** 社群的圖在背景同時抓幾張。 */
+const SQUARE_IMAGES = 3;
+
+/**
+ * 可能是讀社群事件的位置（syncToken）失效了。這是推測：ILLEGAL_ARGUMENT 不是專屬的錯誤，
+ * LINE 實際上用哪個，沒有用真帳號驗證過。所以只從頭讀一次，再被拒絕就當一般錯誤。
+ */
+const badSync = (err: unknown) => (err as any)?.data?.errorCode === "ILLEGAL_ARGUMENT";
+
+/** 輪詢中的一個社群聊天室。 */
+interface SquareRoom {
+  /** 讀到事件流的哪裡。沒有就是從歷史開頭。 */
+  sync?: string;
+  /** 從頭讀過了，新的位置還沒被接受過。這時再被拒絕就不再從頭。 */
+  reset?: boolean;
+  /** 追到過最新的了。還沒的話 recent 是中段，不能當最近的訊息。 */
+  ready: boolean;
+  /** 最後 SQUARE_KEEP 則，訊息 id → 原始訊息與轉好的（有人讀才轉）。 */
+  recent: Map<string, { raw: any; msg?: Promise<Msg> }>;
+  /** 只通知這個時間之後的。 */
+  since: number;
+  /** 通知過的最後一則的時間。 */
+  last: number;
+  /** 排隊中的通知，同一個聊天室照順序。 */
+  queue: Promise<void>;
+}
 
 const FLEX_LINES_MAX = 40;
 const FLEX_LINKS_MAX = 8;
@@ -346,6 +385,8 @@ export class Line {
   #names = new Map<string, string>();
   /** mid → 大頭貼在 CDN 上的路徑（picturePath）。跟名字同一趟 getContacts 拿到的。 */
   #pictures = new Map<string, string>();
+  /** 官方帳號的 mid。也是同一趟 getContacts 拿到的。 */
+  #official = new Set<string>();
   #anchors = new Map<string, any>();
   /** 上次拿清單時的未讀數與類型，全部的聊天室都有。 */
   #boxes = new Map<string, { unread: number; type: ChatType }>();
@@ -421,6 +462,7 @@ export class Line {
       name: this.#names.get(b.id) ?? b.id.slice(0, 10),
       unread: Number(b.unreadCount ?? 0),
       lastTime: Number(b.lastDeliveredMessageId?.deliveredTime ?? 0),
+      ...this.#officialFlag(b.id),
     }));
     // 大頭貼只給前面這些 —— 清單畫面用得到的就這麼多。搜尋會一次要幾百個聊天室，
     // 全抓等於對 CDN 連發幾百個請求。抓過的有快取，每分鐘的 resync 不會重抓。
@@ -460,9 +502,14 @@ export class Line {
     return this.#names.get(mid) ?? mid.slice(0, 10);
   }
 
+  #rawOf(id: string): any {
+    if (this.#raw.has(id)) return this.#raw.get(id);
+    for (const room of this.#squareRooms.values()) if (room.recent.has(id)) return room.recent.get(id)!.raw;
+  }
+
   /** 伺服器給過的某則訊息的時間（Msg.time）。沒看過就是 undefined。 */
   timeOf(id: string): number | undefined {
-    const raw = this.#raw.get(id);
+    const raw = this.#rawOf(id);
     return raw ? Number(raw.createdTime ?? 0) : undefined;
   }
 
@@ -670,13 +717,13 @@ export class Line {
     await this.#base.talk.react({ id: BigInt(messageId), reaction: type as any });
   }
 
-  #contacts?: { at: number; list: { mid: string; name: string }[] };
+  #contacts?: { at: number; list: Contact[] };
 
   /**
    * 好友清單：mid 與顯示名稱。給「跟還沒聊過的好友開對話」用 —— chats() 只列有訊息的聊天室。
    * 好友不常變，快取 10 分鐘；每次打開搜尋都拉幾百人沒有必要。
    */
-  async contacts(): Promise<{ mid: string; name: string }[]> {
+  async contacts(): Promise<Contact[]> {
     if (this.#contacts && Date.now() - this.#contacts.at < CONTACTS_TTL_MS) return this.#contacts.list;
     const ids: unknown = await this.#base.talk.getAllContactIds({ syncReason: "INTERNAL" } as any);
     const mids = (Array.isArray(ids) ? ids : []).map(String).filter((m) => m.startsWith("u") && m !== this.me.mid);
@@ -685,7 +732,7 @@ export class Line {
       const batch = mids.slice(i, i + CONTACTS_BATCH);
       await this.#resolveNames(batch, batch.map(() => "USER"));
     }
-    const list = mids.map((mid) => ({ mid, name: this.#names.get(mid) ?? mid.slice(0, 8) }));
+    const list = mids.map((mid) => ({ mid, name: this.#names.get(mid) ?? mid.slice(0, 8), ...this.#officialFlag(mid) }));
     this.#contacts = { at: Date.now(), list };
     return list;
   }
@@ -875,7 +922,9 @@ export class Line {
   #squareSync = "";
 
   /**
-   * 拉一輪 OpenChat 的新訊息。呼叫端自己定時跑。
+   * 拉一輪 OpenChat 的新訊息。呼叫端自己定時跑；上一輪還沒跑完就什麼都不做。
+   * onMsg：一則新訊息，拿到就給，不等其他聊天室也不等圖片。onImage：同一則的圖片抓好了，多了 mediaPath。
+   * onReady：某個聊天室追到最新了。
    *
    * 為什麼是拉不是推：square 的推送只送一個 subscriptionId 當「你有新事件」的
    * 鈴聲，客戶端收到才去 fetchMyEvents 取內容 —— 而那個訂閱會過期。linejs 的
@@ -887,7 +936,28 @@ export class Line {
    * 一次呼叫就好。代價是延遲變成輪詢間隔，對「偵測有人在 OpenChat 說了什麼」
    * 這個用途夠了。
    */
-  async squareMessages(): Promise<Msg[]> {
+  async squareMessages(onMsg: (m: Msg) => void, onImage: (m: Msg) => void, onReady: (chatMid: string) => void): Promise<void> {
+    if (this.#squarePolling) return;
+    this.#squarePolling = true;
+    try {
+      await this.#squareNotes();
+      for (const chatMid of this.#squareChats.keys()) {
+        try {
+          await this.#squarePoll(chatMid, onMsg, onImage, onReady);
+        } catch (err) {
+          console.warn(`OpenChat 聊天室拉取失敗（${chatMid.slice(0, 10)}）：`,
+            (err as Error)?.message ?? err);
+        }
+      }
+    } finally {
+      this.#squarePolling = false;
+    }
+  }
+  #squarePolling = false;
+  /** 同 SquareRoom.reset，這是 #squareSync 的。 */
+  #squareReset = false;
+
+  async #squareNotes(): Promise<void> {
     // OpenChat 的訊息**不能**從 fetchMyEvents 拿。它回的是 NOTIFICATION_MESSAGE ——
     // 推播通知，快速連發會合併成最後一則。實測「照片 → 想找這樣的店面 → 松山區」
     // 三則在 5 秒內發出，通知只給了「松山區」，照片與中間那句都沒有；拿同一個聊天室
@@ -898,9 +968,16 @@ export class Line {
     let sync = this.#squareSync;
     let cont: string | undefined;
     for (let page = 0; page < SQUARE_MAX_PAGES; page++) {
-      const res: any = await this.#base.square.fetchMyEvents({
-        syncToken: sync, continuationToken: cont, limit: 100,
-      });
+      let res: any;
+      try {
+        res = await this.#base.square.fetchMyEvents({ syncToken: sync, continuationToken: cont, limit: 100 });
+      } catch (err) {
+        if (!sync || !badSync(err)) throw err;
+        if (!this.#squareReset) { this.#squareSync = ""; this.#squareReset = true; } // 下一輪從頭
+        console.warn("OpenChat 通知流的位置被拒絕：", (err as Error)?.message ?? err);
+        return; // 已經知道的聊天室照樣讀
+      }
+      if (sync && !page) this.#squareReset = false;
       for (const ev of res?.events ?? []) {
         this.#harvestSquareChat(ev);
         const note = ev?.payload?.notificationMessage;
@@ -918,22 +995,11 @@ export class Line {
       if (!cont) break;
     }
     this.#squareSync = sync;
-
-    const out: Msg[] = [];
-    for (const chatMid of this.#squareChats.keys()) {
-      try {
-        out.push(...await this.#squareChatNew(chatMid));
-      } catch (err) {
-        console.warn(`OpenChat 聊天室拉取失敗（${chatMid.slice(0, 10)}）：`,
-          (err as Error)?.message ?? err);
-      }
-    }
-    return out.sort((a, b) => a.time - b.time);
   }
 
-  /** 各聊天室自己的事件流游標。 */
-  #chatSync = new Map<string, string>();
-  /** 只收 daemon 開始追之後的訊息，見 #squareChatNew()。 */
+  /** 各聊天室讀到哪裡、最近的訊息。只有 #squarePoll() 會讀事件流。 */
+  #squareRooms = new Map<string, SquareRoom>();
+  /** 只收 daemon 開始追之後的訊息，見 #squarePoll()。 */
   #squareSince = Date.now();
   /** 已經交出去的訊息 id。上限見 SQUARE_SEEN_MAX。 */
   #squareSeen = new Set<string>();
@@ -941,64 +1007,90 @@ export class Line {
   #squareMemberNames = new Map<string, string>();
 
   /**
-   * 一個聊天室自上次以來的新訊息。
+   * 把一個聊天室往新的方向讀，讀到沒有新的或滿 SQUARE_MAX_PAGES 頁（下一輪接著讀）。
    *
    * 第一次拉某個聊天室時沒有游標，伺服器會從歷史開頭給 —— 那些不能交出去，否則
    * 會被重新寫進 archive、watcher 當成新訊息重複通報（實際發生過，一次洗了 11 則）。
-   * 所以只收 #squareSince 之後的；另外用 #squareSeen 再擋一次，重複通報的代價
-   * 太高，多一道保險值得。
+   * 所以只收 since 之後的；另外用 #squareSeen 再擋一次，重複通報的代價
+   * 太高，多一道保險值得。舊的只留在記憶體，給 squareHistory()、squareRecent() 讀。
    */
-  async #squareChatNew(chatMid: string): Promise<Msg[]> {
-    let sync = this.#chatSync.get(chatMid);
-    const events: any[] = [];
-    for (let page = 0; page < SQUARE_MAX_PAGES; page++) {
-      const res: any = await this.#base.square.fetchSquareChatEvents({
-        squareChatMid: chatMid, syncToken: sync, limit: 100,
-      });
-      const got: any[] = res?.events ?? [];
-      events.push(...got);
-      sync = res?.syncToken ?? sync;
-      if (!got.length) break;
+  async #squarePoll(chatMid: string, onMsg: (m: Msg) => void, onImage: (m: Msg) => void, onReady: (chatMid: string) => void): Promise<void> {
+    let room = this.#squareRooms.get(chatMid);
+    if (!room) {
+      room = { ready: false, recent: new Map(), since: this.#squareSince, last: this.#squareSince, queue: Promise.resolve() };
+      this.#squareRooms.set(chatMid, room);
     }
-    if (sync) this.#chatSync.set(chatMid, sync);
-
-    const out: Msg[] = [];
-    for (const ev of events) {
+    for (let page = 0; page < SQUARE_MAX_PAGES && !this.#closed; page++) {
+      let res: any;
       try {
+        res = await this.#base.square.fetchSquareChatEvents({ squareChatMid: chatMid, syncToken: room.sync, limit: 100 });
+      } catch (err) {
+        // 位置失效：下一輪從頭追，通知過的不重推。其他錯誤（網路、伺服器忙）保留位置，下一輪再試。
+        if (room.sync && !room.reset && badSync(err)) {
+          Object.assign(room, { sync: undefined, reset: true, ready: false, since: room.last });
+          room.recent.clear();
+        }
+        throw err;
+      }
+      if (room.sync && !page) room.reset = false; // 上一輪留下的位置還能用
+      const events: any[] = res?.events ?? [];
+      for (const ev of events) {
         // 自己發的是 SEND_MESSAGE、別人發的是 RECEIVE_MESSAGE
         const raw = (ev?.payload?.sendMessage ?? ev?.payload?.receiveMessage)?.squareMessage?.message;
-        if (!raw) continue;
-        const id = String(raw.id ?? "");
+        const id = String(raw?.id ?? "");
+        if (!id) continue;
+        room.recent.set(id, { raw });
+        if (room.recent.size > SQUARE_KEEP) room.recent.delete(room.recent.keys().next().value!);
         const time = Number(raw.createdTime ?? 0);
-        if (!id || time < this.#squareSince || this.#squareSeen.has(id)) continue;
-
-        const msg = await this.#toMsg(raw);
-        msg.chat = chatMid;
-        msg.chatName = this.#squareChats.get(chatMid) || undefined;
-        const name = this.#squareMemberNames.get(String(raw.from ?? ""));
-        if (name) msg.fromName = name;
-        // 圖片當下就抓：daemon 一重啟 raw 快取就空了，那則的媒體就再也下載不到。
-        // 原圖不是縮圖 —— 要從招牌、門牌、路名看出物件位置，縮圖的解析度不夠。
-        if (msg.contentType === "IMAGE") {
-          try {
-            msg.mediaPath = await this.download(msg.id, false);
-          } catch (err) {
-            console.warn("OpenChat 圖片下載失敗：", (err as Error)?.message ?? err);
-          }
-        }
+        if (time < room.since || this.#squareSeen.has(id)) continue;
         this.#squareSeen.add(id);
-        out.push(msg);
-      } catch (err) {
-        console.warn(`OpenChat 事件處理失敗，跳過這則（type=${ev?.type}）：`,
-          (err as Error)?.message ?? err);
+        if (this.#squareSeen.size > SQUARE_SEEN_MAX) this.#squareSeen.delete(this.#squareSeen.keys().next().value!);
+        room.last = Math.max(room.last, time);
+        room.queue = room.queue.then(() => this.#squareDeliver(chatMid, raw, onMsg, onImage));
+      }
+      room.sync = res?.syncToken ?? room.sync;
+      if (!events.length) {
+        if (!room.ready) { room.ready = true; onReady(chatMid); }
+        return;
       }
     }
-    if (this.#squareSeen.size > SQUARE_SEEN_MAX) {
-      // Set 依插入序，砍最舊的一半就好
-      const drop = [...this.#squareSeen].slice(0, this.#squareSeen.size / 2);
-      for (const d of drop) this.#squareSeen.delete(d);
+  }
+
+  async #squareDeliver(chatMid: string, raw: any, onMsg: (m: Msg) => void, onImage: (m: Msg) => void): Promise<void> {
+    try {
+      const msg = await this.#toMsg(raw);
+      msg.chat = chatMid;
+      msg.chatName = this.#squareChats.get(chatMid) || undefined;
+      const name = this.#squareMemberNames.get(String(raw.from ?? ""));
+      if (name) msg.fromName = name;
+      onMsg(msg);
+      if (msg.contentType === "IMAGE") {
+        this.#squareImages.push({ msg, raw });
+        void this.#squareFetchImages(onImage);
+      }
+    } catch (err) {
+      console.warn("OpenChat 訊息處理失敗，跳過這則：", (err as Error)?.message ?? err);
     }
-    return out;
+  }
+
+  #squareImages: { msg: Msg; raw: any }[] = [];
+  #squareFetching = 0;
+  /**
+   * 圖片當下就抓：daemon 一重啟 raw 快取就空了，那則的媒體就再也下載不到。
+   * 原圖不是縮圖 —— 要從招牌、門牌、路名看出物件位置，縮圖的解析度不夠。
+   */
+  async #squareFetchImages(onImage: (m: Msg) => void): Promise<void> {
+    if (this.#squareFetching >= SQUARE_IMAGES) return;
+    this.#squareFetching++;
+    for (let it; (it = this.#squareImages.shift());) {
+      try {
+        this.#cacheRaw(it.raw); // 排隊太久的話可能被擠出快取了
+        onImage({ ...it.msg, mediaPath: await this.download(it.msg.id, false) });
+      } catch (err) {
+        console.warn("OpenChat 圖片下載失敗：", (err as Error)?.message ?? err);
+      }
+    }
+    this.#squareFetching--;
   }
 
   /**
@@ -1007,6 +1099,7 @@ export class Line {
    */
   async squares(): Promise<Chat[]> {
     const res: any = await this.#base.square.getJoinedSquares({ request: { limit: 100 } });
+    for (const sq of res?.squares ?? []) if (sq.name) this.#squareNames.set(String(sq.mid), sq.name);
     return (res?.squares ?? []).map((sq: any) => ({
       mid: String(sq.mid),
       type: "SQUARE" as ChatType,
@@ -1017,47 +1110,44 @@ export class Line {
   }
 
   /**
-   * 一個 OpenChat 聊天室的最近訊息，舊到新。talk 的 history() 對 square 無效，
-   * 這是 square 的對應物。
-   *
-   * 這才是 OpenChat 的完整訊息紀錄。fetchMyEvents 回的是 NOTIFICATION_MESSAGE ——
-   * 推播通知，快速連發時會合併成一則，所以只靠它會漏訊息。
+   * 一個 OpenChat 聊天室的最近訊息，舊到新，最多 SQUARE_KEEP 則。talk 的 history() 對 square 無效，
+   * 這是 square 的對應物。不發請求，拿的是輪詢留在記憶體的 —— 伺服器只能從舊往新給，
+   * 要最新的就得從頭讀到尾，輪詢本來就讀過一遍了。
    */
   async squareHistory(squareChatMid: string, count = 20): Promise<Msg[]> {
-    // 照 linejs 自己的 ClientSquareChat.listen()：不帶 syncToken、不帶 direction，
-    // 從歷史開頭給，一路翻到 events 為空（= 追到現在）。帶 direction BACKWARD
-    // 反而一則都不回。
-    const events: any[] = [];
-    let sync: string | undefined;
-    for (let page = 0; page < SQUARE_MAX_PAGES; page++) {
-      const res: any = await this.#base.square.fetchSquareChatEvents({
-        squareChatMid, syncToken: sync, limit: 100,
-      });
-      const got: any[] = res?.events ?? [];
-      events.push(...got);
-      sync = res?.syncToken ?? sync;
-      if (!got.length) break;
-    }
+    if (!this.#squareChats.has(squareChatMid)) throw new Error("還沒看過這個聊天室：mid 不對，或它在 daemon 啟動後還沒有動靜");
+    const room = this.#squareRooms.get(squareChatMid);
+    if (!room?.ready) throw new Error("還在讀這個聊天室的訊息，過一會兒再試");
     const out: Msg[] = [];
-    for (const ev of events) {
-      // 自己發的是 SEND_MESSAGE、別人發的是 RECEIVE_MESSAGE
-      const sm = ev?.payload?.sendMessage?.squareMessage
-        ?? ev?.payload?.receiveMessage?.squareMessage;
-      const raw = sm?.message;
-      if (!raw) continue;
+    for (const it of [...room.recent.values()]
+      .sort((a, b) => Number(a.raw.createdTime ?? 0) - Number(b.raw.createdTime ?? 0)).slice(-count)) {
       try {
-        const msg = await this.#toMsg(raw);
-        msg.chat = squareChatMid;
-        msg.chatName = this.#squareChats.get(squareChatMid);
-        out.push(msg);
+        out.push({ ...await (it.msg ??= this.#toMsg(it.raw, false)), chat: squareChatMid, chatName: this.#squareChats.get(squareChatMid) });
       } catch { /* 單則失敗不影響其他 */ }
     }
-    out.sort((a, b) => a.time - b.time);
-    return out.slice(-count);
+    return out;
+  }
+
+  /** 記憶體裡有的全部，帶發話者名字。還沒追到最新就是空的。 */
+  async squareRecent(chatMid: string): Promise<Msg[]> {
+    if (!this.#squareRooms.get(chatMid)?.ready) return [];
+    return (await this.squareHistory(chatMid, SQUARE_KEEP)).map((m) => ({ ...m, fromName: this.#squareMemberNames.get(m.from) ?? m.fromName }));
+  }
+
+  /** 這次啟動後在事件裡看過的聊天室。不發請求。 */
+  squareChats(): SquareInfo[] {
+    return [...this.#squareChats].map(([mid, name]) => {
+      const squareMid = this.#squareOf.get(mid);
+      const squareName = squareMid && this.#squareNames.get(squareMid);
+      return { mid, name, ...(squareMid && { squareMid }), ...(squareName && { squareName }) };
+    });
   }
 
   /** squareChatMid → 聊天室名稱。從事件流裡撿的，見 #harvestSquareChat()。 */
   #squareChats = new Map<string, string>();
+  /** squareChatMid → 所屬社群的 mid，與社群 mid → 名稱。也是從事件撿的。 */
+  #squareOf = new Map<string, string>();
+  #squareNames = new Map<string, string>();
 
   /**
    * 從事件裡撿 squareChat 的名字。
@@ -1069,7 +1159,9 @@ export class Line {
    */
   #harvestSquareChat(ev: any): void {
     for (const payload of Object.values(ev?.payload ?? {})) {
-      const chat = (payload as any)?.chat;
+      const { chat, square } = (payload as any) ?? {};
+      if (square?.mid && square.name) this.#squareNames.set(String(square.mid), String(square.name));
+      if (chat?.squareChatMid && chat.squareMid) this.#squareOf.set(String(chat.squareChatMid), String(chat.squareMid));
       if (chat?.squareChatMid && chat?.name) {
         this.#squareChats.set(String(chat.squareChatMid), String(chat.name));
       }
@@ -1098,7 +1190,7 @@ export class Line {
    * 三種來源照 linejs 自己的順序試（client/features/message/talk.ts:365）。
    */
   async download(messageId: string, preview = false): Promise<string> {
-    const raw = this.#raw.get(messageId);
+    const raw = this.#rawOf(messageId);
     if (!raw) throw new Error("訊息不在快取裡（先讀一次那個聊天室的歷史）");
 
     const contentType = String(raw.contentType ?? "");
@@ -1236,6 +1328,8 @@ export class Line {
     };
   }
 
+  #officialFlag(mid: string): { official?: true } { return this.#official.has(mid) ? { official: true } : {}; }
+
   // 群組/聊天室的名稱在 getChats，一對一的在 getContacts。
   async #resolveNames(mids: string[], types: string[]): Promise<void> {
     const chatMids: string[] = [];
@@ -1257,11 +1351,20 @@ export class Line {
       try {
         for (const c of await this.#base.talk.getContacts({ mids: [...new Set(userMids)] })) {
           this.#names.set(c.mid, c.displayName || c.mid.slice(0, 10));
+          if (isOfficial(c)) this.#official.add(c.mid);
           if (c.picturePath) this.#pictures.set(c.mid, c.picturePath);
         }
       } catch { /* 同上 */ }
     }
   }
+}
+
+/**
+ * 是不是官方帳號。capableBuddy 的意思是從 linejs 的型別推的，還沒用真帳號核對過，所以只認明確的 true。
+ * Contact.type 不能用：那是「怎麼加到好友的」。
+ */
+export function isOfficial(contact: any): boolean {
+  return contact?.capableBuddy === true;
 }
 
 /** 訊息屬於哪個聊天室：一對一時對方是 from（別人發的）或 to（自己發的）。 */

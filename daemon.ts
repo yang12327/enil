@@ -27,6 +27,7 @@ import { checkCommand } from "./request.js";
 import { loadVip, saveVip, stateHidden, writeStateFile } from "./state-file.js";
 import { openVault, remembered, requireVault, vaultState } from "./vault.js";
 import { VaultError } from "./vault-store.js";
+import { squareChats, squarePage } from "./square.js";
 import { activityPayload, apnsPush, voipPush, type ApnsConfig, type PushDevice } from "./apns.js";
 import { isVip, MAC_REPLY_BUTTON, macAlertArgs, setVip, vipAlertArgs, vipList } from "./vip.js";
 
@@ -148,6 +149,15 @@ function clearQr() {
 
 // ------------------------------------------------------------------ 指令
 
+/** 這一版多了哪些功能，用戶端靠它決定要不要顯示，不必試了再猜錯誤文字。只在 state 的回應裡，不寫進 state.json。 */
+const FEATURES = ["search", "archive", "squareChats", "official"];
+
+/** 從存檔找不到東西、而存檔又有解不開的行：不能當成真的沒有。 */
+function sure<T>(found: T[]): T[] {
+  if (!found.length && unreadableLines()) throw new VaultError("locked", `存檔有 ${unreadableLines()} 行加密過但解不開，沒辦法確定是不是真的沒有`);
+  return found;
+}
+
 const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
   async state(_line, req) {
     // 互動介面順便回報「使用者現在正盯著哪個聊天室」（null = 沒有）。只有 VIP 提醒用得到：
@@ -155,7 +165,7 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
     if ("viewing" in req) {
       viewing = req.viewing ? { chat: String(req.viewing), until: Date.now() + VIEWING_TTL_MS } : undefined;
     }
-    return { ...state, vault: vaultState() };
+    return { ...state, features: FEATURES, vault: vaultState() };
   },
   /** 用開機密碼保管鑰匙時，由人輸入密碼。 */
   async unlock(_line, req) {
@@ -202,6 +212,17 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
     if (!line) throw new Error("還沒登入");
     return await line.squares();
   },
+  async squareChats(line) {
+    return sure(squareChats(readArchive(), line.squareChats())).map(({ last, ...c }) =>
+      last ? { ...c, lastTime: last.time, lastText: previewOf(last), lastFrom: last.fromName } : c);
+  },
+  async squareRead(line, req) {
+    const chat = String(req.chat ?? "");
+    if (!chat.startsWith("m")) throw new Error("缺 chat（squareChatMid，m 開頭）");
+    const recent = await line.squareRecent(chat);
+    const before = req.before === undefined ? undefined : String(req.before);
+    return sure(squarePage(readArchive(), recent, chat, req.count ?? 20, before, (id) => line.timeOf(id) !== undefined));
+  },
   async history(line, req) {
     if (!req.chat) throw new Error("缺 chat");
     const count = req.count ?? 20;
@@ -217,12 +238,11 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
     // 伺服器給不滿（只留約兩週、或翻到底了）：從自己存的 archive 補更舊的。
     if (msgs.length >= count) return msgs;
     const lines = archiveLines();
-    if (!msgs.length && unreadableLines()) throw new VaultError("locked", `存檔有 ${unreadableLines()} 行加密過但解不開，沒辦法確定有沒有更舊的訊息`);
     const edge = msgs.length ? msgs[0].time
       : req.before ? line.timeOf(String(req.before)) ?? timeIn(lines, String(req.before))
       : Number.MAX_SAFE_INTEGER;
-    if (edge === undefined) return msgs; // 錨點哪裡都找不到，不知道從哪裡往前
-    return [...olderFrom(lines, req.chat, edge, count - msgs.length, new Set(msgs.map((m) => m.id))), ...msgs];
+    if (edge === undefined) return sure(msgs); // 錨點哪裡都找不到，不知道從哪裡往前
+    return sure([...olderFrom(lines, req.chat, edge, count - msgs.length, new Set(msgs.map((m) => m.id))), ...msgs]);
   },
   async search(_line, req) {
     return { ...searchArchive(readArchive(), String(req.query ?? ""), req.chat, req.limit), unreadable: unreadableLines() || undefined };
@@ -534,7 +554,7 @@ function onIncoming(m: Msg, caughtUp = false): boolean {
   }
 
   writeState();
-  // 推給訂閱者。OpenChat 不走 onIncoming，所以不會被推送（見 startLogin）。
+  // 推給訂閱者。OpenChat 不走 onIncoming，推的是另一個事件 square-message。
   push("message", m);
   return true;
 }
@@ -1131,12 +1151,15 @@ async function startLogin(force: boolean): Promise<void> {
 
 // 定期工作。只建一次，跟登入幾次無關（被踢之後重新登入不會疊出第二組）；沒登入時跳過。
 //
-// OpenChat 只存檔，不進 state.chats —— chats() 看不到 square，下一次 resync 就會把它們
+// OpenChat 只存檔與推 square-message，不進 state.chats —— chats() 看不到 square，下一次 resync 就會把它們
 // 洗掉，結果是聊天室清單每分鐘閃一次。要顯示得先讓 chats 認識 square，那是另一件事。
 setInterval(async () => {
   if (!line) return;
   try {
-    for (const m of await line.squareMessages()) archive(m);
+    await line.squareMessages((m) => {
+      archive(m);
+      push("square-message", m);
+    }, archive, (chat) => push("square-ready", { chat }));
   } catch (err) {
     console.warn("OpenChat 拉取失敗：", (err as Error)?.message ?? err);
   }
