@@ -3,7 +3,7 @@
 import { appendFileSync, closeSync, fstatSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 import { ARCHIVE_FILE } from "./paths.js";
 import type { Msg } from "./line.js";
-import { openText, seal } from "./vault.js";
+import { openText, requireVault, seal } from "./vault.js";
 import { VaultError } from "./vault-store.js";
 
 /**
@@ -54,6 +54,7 @@ let cache: { lines: string[]; size: number; bad: number } | undefined;
  * ponytail: 每次仍整份掃過。大到有感再按聊天室建索引。
  */
 export function readArchive(): readonly string[] {
+  requireVault(); // 還沒有存檔、或整份是明文時也一樣，跟其他操作一致
   try {
     if (cache?.size !== statSync(ARCHIVE_FILE).size) {
       const raw = readFileSync(ARCHIVE_FILE);

@@ -26,7 +26,7 @@ import { archiveFrom, searchArchive } from "./search.js";
 import { checkCommand } from "./request.js";
 import { loadVip, saveVip, stateHidden, writeStateFile } from "./state-file.js";
 import { openVault, remembered, requireVault, vaultState } from "./vault.js";
-import { VaultError } from "./vault-store.js";
+import { readVault, VaultError } from "./vault-store.js";
 import { squareChats, squarePage } from "./square.js";
 import { activityPayload, apnsPush, voipPush, type ApnsConfig, type PushDevice } from "./apns.js";
 import { isVip, MAC_REPLY_BUTTON, macAlertArgs, setVip, vipAlertArgs, vipList } from "./vip.js";
@@ -70,6 +70,8 @@ interface VipAlert {
 let backlog: Backlog;
 /** 上次留下的東西讀回來了沒。加密開著時要先拿到鑰匙；還沒讀回來就不能寫，會蓋掉。 */
 let restored = false;
+/** 上次還沒讀的提醒讀回來了沒。暫時讀不到時，每次寫 state 再試一次。 */
+let vipLoaded = false;
 
 let state: State = {
   me: null,
@@ -86,6 +88,7 @@ const macAlerts = new Map<string, ChildProcess | undefined>();
 
 function writeState() {
   state.updatedAt = Date.now();
+  if (restored) restoreVip();
   // VIP 提醒留到那個聊天室被讀了為止 —— 不管是在這台、在手機上讀的（resync 會把 unread
   // 對齊成 0），都算。每次寫 state 都順手清，不必在每個會動 unread 的地方各寫一次。
   // 聊天室清單還沒拿到（剛啟動、還沒登入）時不篩：那時誰都是 0 未讀，會把讀回來的提醒全清掉。
@@ -101,7 +104,7 @@ function writeState() {
     if (!IS_WINDOWS) throw err;
     console.warn("state.json 這次沒寫成：", (err as Error).message);
   }
-  if (restored) {
+  if (vipLoaded) {
     try {
       saveVip(state.vip);
     } catch (err) {
@@ -169,6 +172,8 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
   },
   /** 用開機密碼保管鑰匙時，由人輸入密碼。 */
   async unlock(_line, req) {
+    // 別種保管方式不用輸入密碼，也不該多留一份鑰匙在記憶體檔案
+    if (readVault()?.store !== "passphrase") throw new Error("這台不是用開機密碼保管鑰匙，不用解鎖");
     const failed = await openVault({ passphrase: String(req.passphrase ?? ""), remember: req.remember !== false });
     if (failed) throw failed;
     wake?.();
@@ -921,10 +926,16 @@ mkdirSync(STATE_DIR, { recursive: true });
 const [SOCK, ...ALSO] = sockPaths(STATE_DIR); // 要在目錄建好之後算，ALSO 只有 Windows 的預設目錄才有
 // 上一次還沒讀的 VIP 提醒：只放在記憶體的話，daemon 一重開就沒了，而那則訊息已經存檔過，
 // 補抓時也不會再當成新的 —— 提醒就這樣被吞掉。從上次存的讀回來。
-function restore() {
-  state.vip = loadVip();
+function restoreVip() {
+  const old = vipLoaded ? undefined : loadVip();
+  if (!old) return;
+  vipLoaded = true;
+  state.vip = [...old, ...state.vip].slice(-VIP_ALERTS_MAX);
   // 重啟不算「提醒有變」：這些上次就通報過了，不要每次重啟都再響一輪。
-  activitySig = state.vip.map((a) => a.id).join(",");
+  activitySig = [...old.map((a) => a.id), ...(activitySig ? [activitySig] : [])].join(",");
+}
+function restore() {
+  restoreVip();
   backlog = new Backlog(CATCHUP_FILE);
   state.missing = backlog.missing;
   restored = true;
@@ -1130,7 +1141,7 @@ async function startLogin(force: boolean): Promise<void> {
     if (!force) {
       // 快取憑證不能用（沒有、被拒、或網路問題）。不自作主張開 QR —— 等人按登入。
       // 原因要寫進 state：TUI 的登入畫面會顯示，人才知道是被別台踢了還是網路斷了。
-      const reason = err instanceof NeedsQrLogin ? err.reason : undefined;
+      const reason = err instanceof NeedsQrLogin ? err.reason : err instanceof VaultError ? message : undefined;
       state.login = reason ? { status: "idle", error: reason } : { status: "idle" };
       console.log(reason ?? "沒有可用的憑證。開 enil 登入，或跑 cli.ts login。");
       if (err instanceof NeedsQrLogin && err.retryable) {

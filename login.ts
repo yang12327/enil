@@ -187,9 +187,10 @@ export async function login(
     if (!qrAllowed) throw new NeedsQrLogin(reason, retryable);
     return qrLogin(handlers);
   };
+  // 憑證檔解不開會在這裡丟錯，要在走到 QR 之前：掃完才發現存不進去，舊的又已經被登出。
+  const refreshToken = await storage.get("refreshToken");
   // E2EE 金鑰只在 QR 登入時更新，所以要強迫走那條路時用：LINE_FORCE_QR=1
   if (process.env.LINE_FORCE_QR) return needQr();
-  const refreshToken = await storage.get("refreshToken");
   if (typeof refreshToken !== "string") return needQr();
 
   const base = new BaseClient(init);

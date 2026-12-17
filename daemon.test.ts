@@ -41,6 +41,10 @@ export const keepAuthToken = async () => {};
 export async function login() {
   const { EventEmitter } = await import("node:events");
   const { appendFileSync, readFileSync } = await import("node:fs");
+  // 跟真的一樣先讀憑證，解不開就在這裡丟錯
+  const { SafeFileStorage } = await import("./storage.js");
+  const { STORAGE_FILE } = await import("./paths.js");
+  await new SafeFileStorage(STORAGE_FILE).get("refreshToken");
   let last: World = { messages: [] };
   const world = (): World => { try { last = JSON.parse(readFileSync(WORLD!, "utf8")); } catch { /* 正好在改寫 */ } return last; };
   const log = (s: string) => appendFileSync(`${WORLD}.log`, s + "\n");
@@ -681,6 +685,7 @@ async function test() {
         const r = await a.request({ cmd, query: "x", chat: c(1) });
         assert.deepEqual([r.ok, r.code], [false, "vault-missing"], cmd);
       }
+      assert.match((await a.request({ cmd: "unlock", passphrase: PASS })).error, /不用解鎖/);
       const follow = await a.request({ cmd: "archive", follow: true });
       assert.deepEqual([follow.ok, follow.code], [false, "vault-missing"]);
       assert.deepEqual(a.log(), [], "沒有鑰匙卻登入了");
@@ -710,6 +715,43 @@ async function test() {
       await a.until("重開後的狀態", () => a.state().vault?.status === expected && a.state().login?.status === (right.data.remembered ? "ok" : "idle"));
       assert(!a.out().includes(PASS));
       assert.deepEqual(a.leaks(PASS), []);
+    });
+  }
+
+  {
+    const had = msg(1, last);
+    const a = account({ messages: [had] }, [had], [], "keyring");
+    await check("憑證是別把鑰匙加密的：說出原因，按登入也一樣，原檔不變", a, async () => {
+      writeFileSync(a.at("storage.json"), vaultOf(newKey()).seal("storage", "{}"));
+      const before = readFileSync(a.at("storage.json"), "utf8");
+      const why = /storage\.json）打不開.*另一把鑰匙/;
+      a.start();
+      await a.until("說明原因", () => a.state().login?.status === "idle" && why.test(a.state().login.error ?? ""));
+      await a.ask({ cmd: "login" });
+      await a.until("按登入後", () => a.state().login?.status === "error" && why.test(a.state().login.error));
+      assert.deepEqual(a.log(), []);
+      assert.equal(readFileSync(a.at("storage.json"), "utf8"), before);
+      assert.match((await a.request({ cmd: "unlock", passphrase: PASS })).error, /不用解鎖/);
+    });
+  }
+  {
+    const all = [msg(1, last), msg(2, last)];
+    const a = account({ messages: all }, all, [2], "keyring");
+    await check("未讀提醒暫時讀不到：不蓋掉，讀得到後跟新的合在一起", a, async () => {
+      const old = a.vault.seal("state", JSON.stringify([{ id: all[0].id, chat: c(1), name: "群1", from: "人", text: "舊提醒", time: last }]));
+      mkdirSync(a.at("state.enc")); // 同名目錄：讀不了
+      a.start();
+      await a.until("登入", () => a.state().login?.status === "ok");
+      const fresh = msg(2, now);
+      a.put({ messages: [...all, fresh] });
+      await a.until("新提醒", () => a.ids().includes(fresh.id));
+      await a.rounds(2);
+      assert(lstatSync(a.at("state.enc")).isDirectory());
+      rmSync(a.at("state.enc"), { recursive: true });
+      writeFileSync(a.at("state.enc"), old);
+      const saved = () => { try { return JSON.parse(a.vault.open("state", readFileSync(a.at("state.enc"), "utf8"))).map((v: M) => v.id).join(); } catch { return ""; } };
+      await a.until("合在一起存回去", () => saved() === [all[0].id, fresh.id].join());
+      assert.deepEqual((await a.ask({ cmd: "state" })).vip.map((v: M) => v.id), [all[0].id, fresh.id]);
     });
   }
 

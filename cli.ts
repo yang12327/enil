@@ -185,7 +185,7 @@ if (onArchive) {
       if (locked?.code === "need-passphrase" && process.stdin.isTTY) {
         locked = await openVault({ passphrase: await askHuman("開機密碼：", true, process.stderr), remember: false });
       }
-      if (locked) throw new Error(`存檔已加密，讀不了：${locked.message}`);
+      if (locked) throw new Error(`存檔讀不了：${locked.message}`);
       return { ok: true, data: { ...local(), unreadable: unreadableLines() || undefined } };
     });
     if (!res.ok) throw new Error(res.error);

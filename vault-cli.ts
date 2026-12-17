@@ -101,8 +101,10 @@ async function runUnlock(remember: boolean) {
   const res = await new Promise<any>((resolve, reject) => {
     let buf = "";
     const sock = connect(SOCK, () => sock.write(JSON.stringify({ cmd: "unlock", passphrase, remember }) + "\n"));
-    sock.setEncoding("utf8").on("data", (s) => { buf += s; }).on("error", reject);
-    sock.on("data", () => { if (buf.includes("\n")) { sock.destroy(); resolve(JSON.parse(buf)); } });
+    sock.setEncoding("utf8").on("error", reject).on("data", (s) => {
+      buf += s;
+      if (buf.includes("\n")) { sock.destroy(); resolve(JSON.parse(buf)); }
+    });
     sock.on("close", () => reject(new Error("跟 daemon 的連線斷了，不知道有沒有解鎖")));
   });
   if (!res.ok) throw new Error(res.error);

@@ -23,13 +23,19 @@ try {
 }
 if (why) since = Date.now();
 
-/** 有沒有加密過的內容。檔案讀不了不算有：那是讀它的人要報的錯，跟鑰匙無關。 */
-function hasSealed(): boolean {
-  try {
-    return scanSealed().kids.size > 0;
-  } catch {
-    return false;
-  }
+/** 沒有 vault.json、而且讀不了，所以不知道有沒有加密過的檔案。寫之前要再看一次，不能直接當成沒有。 */
+let unsure = new Set<Purpose>();
+const noConfig = () => new VaultError("missing", "這裡有加密過的資料，但沒有 vault.json，不知道鑰匙在哪。請用 vault-cli.ts import-key 從金鑰備份檔救回");
+
+/** 沒開加密時，是不是還有加密過的內容。 */
+function stillSealed(now: VaultConfig | undefined): boolean {
+  const { kids, unread } = scanSealed();
+  if (kids.size) return true;
+  // 開過加密的：可能還有沒解回來的，等讀得到再說
+  if (now && unread.size) throw new VaultError("locked", `不確定還有沒有加密過的資料，有檔案讀不了：${[...unread.values()][0].message}`);
+  // 沒開過的：別的檔案照常用，只有讀不了的那個先不寫
+  unsure = new Set(unread.keys());
+  return false;
 }
 
 /**
@@ -41,12 +47,12 @@ export async function openVault({ passphrase, remember = true }: { passphrase?: 
   try {
     const now = readVault();
     // 關著也可能還有加密過的內容（例如只帶了存檔過來），有的話一樣要鑰匙
-    if (!now?.on && !hasSealed()) {
+    if (!now?.on && !stillSealed(now)) {
       cfg = now;
       why = since = undefined;
       return undefined;
     }
-    if (!now) throw new VaultError("missing", "這裡有加密過的資料，但沒有 vault.json，不知道鑰匙在哪。請用 vault-cli.ts import-key 從金鑰備份檔救回");
+    if (!now) throw noConfig();
     const key = passphrase === undefined && now.store === "passphrase" ? recall(now) ?? await loadKey(now) : await loadKey(now, { passphrase });
     if (passphrase !== undefined) keepInMemory(now, remember ? key : undefined);
     cfg = now;
@@ -71,6 +77,12 @@ export function requireVault(): void {
 /** 要寫進檔案的內容：開著就加密，沒開就原樣。 */
 export function seal(purpose: Purpose, text: string): string {
   requireVault();
+  if (unsure.has(purpose)) {
+    const { kids, unread } = scanSealed();
+    if (kids.size) throw noConfig();
+    if (unread.has(purpose)) throw new VaultError("locked", `原本的檔案讀不了，不確定有沒有加密，所以不寫：${unread.get(purpose)!.message}`);
+    unsure.delete(purpose);
+  }
   return cfg?.on ? vault!.seal(purpose, text) : text;
 }
 

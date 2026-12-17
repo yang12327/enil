@@ -7,6 +7,7 @@ import { readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "no
 import { join } from "node:path";
 import { replaceFile, STATE_DIR, STATE_FILE } from "./paths.js";
 import { memoryFile, openText, seal, vaultState } from "./vault.js";
+import { VaultError } from "./vault-store.js";
 
 const VIP_FILE = join(STATE_DIR, "state.enc");
 const HIDDEN = "內容已加密，請改用 cli.ts state";
@@ -62,14 +63,38 @@ export function saveVip(vip: object[]): void {
   savedVip = text;
 }
 
-/** 上一次還沒讀的提醒。拿到鑰匙之後才能叫。 */
-export function loadVip(): any[] {
-  const off = vaultState().status === "off";
+let warned = false;
+
+/**
+ * 上一次還沒讀的提醒。拿到鑰匙之後才能叫。undefined＝暫時讀不到，晚點再試，這之前不能 saveVip()，會蓋掉原檔。
+ * 內容壞掉、解不開的再試也一樣：原檔改名留著，當成沒有。
+ */
+export function loadVip(): any[] | undefined {
+  if (vaultState().status === "off") {
+    try {
+      const { vip } = JSON.parse(readFileSync(STATE_FILE, "utf8"));
+      return Array.isArray(vip) ? vip : [];
+    } catch {
+      return []; // 第一次跑，或檔案壞了
+    }
+  }
   try {
-    const vip = off ? JSON.parse(readFileSync(STATE_FILE, "utf8")).vip : JSON.parse(openText("state", readFileSync(VIP_FILE, "utf8")));
-    return Array.isArray(vip) ? vip : [];
+    const sealed = readFileSync(VIP_FILE, "utf8");
+    try {
+      const vip = JSON.parse(openText("state", sealed));
+      if (!Array.isArray(vip)) throw new Error("格式不對");
+      return vip;
+    } catch (err) {
+      if (err instanceof VaultError) throw err;
+      const aside = `${VIP_FILE}.bad-${Date.now()}`;
+      renameSync(VIP_FILE, aside);
+      console.warn(`⚠️  上次還沒讀的提醒打不開，原檔留在 ${aside}：`, (err as Error).message);
+      return [];
+    }
   } catch (err) {
-    if (!off && (err as NodeJS.ErrnoException).code !== "ENOENT") console.warn("⚠️  上次還沒讀的提醒讀不回來：", (err as Error).message);
-    return []; // 第一次跑，或檔案壞了
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    if (!warned) console.warn("⚠️  上次還沒讀的提醒暫時讀不到，會再試：", (err as Error).message);
+    warned = true;
+    return undefined;
   }
 }

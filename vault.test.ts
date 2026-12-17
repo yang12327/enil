@@ -2,7 +2,7 @@
 //
 // 只用假的鑰匙與假資料。系統保管處是假的，不碰真的那個。每個情境開一個新的 process：鑰匙只在載入時讀一次。
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,7 +20,7 @@ const snapshot = () => Object.fromEntries(readdirSync(dir, { recursive: true, wi
 const locked = (code: string) => (err: any) => { assert.equal(err.code, code, err.message); return true; };
 
 if (!scenario) {
-  for (const name of ["off", "on", "mixed", "missing", "nokey", "broken", "passphrase", "noremember", "cli"]) {
+  for (const name of ["off", "on", "mixed", "missing", "nokey", "broken", "passphrase", "noremember", "cli", "unsure", "badcred", "badvip"]) {
     const state = mkdtempSync(join(tmpdir(), "enil-vault-"));
     const env: NodeJS.ProcessEnv = { ...process.env, ENIL_STATE_DIR: state };
     const r = spawnSync(process.execPath, ["--import", "tsx", import.meta.filename, name], { env, encoding: "utf8", timeout: 120_000 });
@@ -44,7 +44,7 @@ if (!scenario) {
   const { saveKey, writeVault } = await import("./vault-store.js");
   const key = newKey();
   const mine = vaultOf(key);
-  if (!["off", "missing", "broken"].includes(scenario)) {
+  if (!["off", "missing", "broken", "unsure"].includes(scenario)) {
     const store = ["passphrase", "noremember", "cli"].includes(scenario) ? "passphrase" : "keyring";
     writeVault({ ...await saveKey(store, "test", key, { passphrase: PASS }), on: true });
   }
@@ -86,6 +86,11 @@ if (!scenario) {
     assert.throws(() => f.appendArchive(msg("1")), locked("locked"));
     assert.throws(() => f.saveVip([]), locked("locked"));
     assert(!existsSync(at("archive.jsonl")));
+    // 沒有存檔、或整份明文，也要先有鑰匙
+    assert.throws(() => f.readArchive(), locked("locked"));
+    writeFileSync(at("archive.jsonl"), JSON.stringify(msg("1")) + "\n");
+    assert.throws(() => f.readArchive(), locked("locked"));
+    rmSync(at("archive.jsonl"));
     assert.equal(await f.openVault(), undefined);
     assert.equal(f.vaultState().status, "ok");
     assert.equal(f.vaultState().backup, "none");
@@ -170,13 +175,76 @@ if (!scenario) {
     if (file) rmSync(file, { force: true });
     assert.equal(again(), "need-passphrase");
     assert(!Object.values(snapshot()).some((b) => Buffer.from(b, "base64").includes(key.toString("base64"))), "鑰匙寫到硬碟上了");
+  } else if (scenario === "unsure") {
+    // 用同名目錄模擬讀不了。沒有 vault.json：只有讀不了的那個不寫，其他照常
+    mkdirSync(at("catchup.json"));
+    const f = await files();
+    assert.equal(await f.openVault(), undefined);
+    assert.equal(f.vaultState().status, "off");
+    f.appendArchive(msg("1"));
+    assert.equal(readFileSync(at("archive.jsonl"), "utf8"), JSON.stringify(msg("1")) + "\n");
+    assert.throws(() => f.seal("catchup", "{}"), locked("locked"));
+    rmSync(at("catchup.json"), { recursive: true });
+    assert.equal(f.seal("catchup", "{}"), "{}", "讀得到、沒加密，就照常寫");
+    // 存檔先讀不了，後來發現是加密過的：不接明文上去
+    rmSync(at("archive.jsonl"));
+    mkdirSync(at("archive.jsonl"));
+    assert.equal(await f.openVault(), undefined);
+    rmSync(at("archive.jsonl"), { recursive: true });
+    const row = mine.seal("archive", JSON.stringify(msg("1"))) + "\n";
+    writeFileSync(at("archive.jsonl"), row);
+    assert.throws(() => f.appendArchive(msg("2")), locked("missing"));
+    assert.equal(readFileSync(at("archive.jsonl"), "utf8"), row);
+    // 一個讀不了，另一個已經找到加密過的：找到的要算數
+    mkdirSync(at("storage.json"));
+    assert.equal((await f.openVault())?.code, "missing");
+    // 有 vault.json（關掉過）：不確定就等
+    rmSync(at("archive.jsonl"));
+    writeVault({ ...await saveKey("keyring", "test", key), on: false });
+    assert.equal((await f.openVault())?.code, "locked");
+    rmSync(at("storage.json"), { recursive: true });
+    assert.equal(await f.openVault(), undefined);
+    assert.equal(f.vaultState().status, "off");
+  } else if (scenario === "badcred") {
+    // 憑證是別把鑰匙加密的：不管怎麼登入都不能走到 QR。連線換成假的，走到了也碰不到 LINE
+    let calls = 0;
+    globalThis.fetch = async () => { calls++; throw new Error("不該連線"); };
+    writeFileSync(at("storage.json"), vaultOf(newKey()).seal("storage", "{}"));
+    const f = await files();
+    assert.equal(await f.openVault(), undefined);
+    const { login, storage } = await import("./login.js");
+    const before = snapshot();
+    for (const force of ["", "1"]) {
+      process.env.LINE_FORCE_QR = force;
+      for (const qrAllowed of [false, true]) {
+        await assert.rejects(login({ onQr: () => assert.fail("產生了 QR") }, { qrAllowed }), /storage\.json）打不開.*另一把鑰匙/);
+      }
+    }
+    await assert.rejects(async () => storage.clear(), locked("locked"));
+    assert.equal(calls, 0);
+    assert.deepEqual(snapshot(), before);
+  } else if (scenario === "badvip") {
+    const f = await files();
+    assert.equal(await f.openVault(), undefined);
+    assert.deepEqual(f.loadVip(), [], "沒有檔案就是沒有");
+    mkdirSync(at("state.enc"));
+    assert.equal(f.loadVip(), undefined, "讀不到不能當成沒有");
+    rmSync(at("state.enc"), { recursive: true });
+    // 解不開的：原檔改名留著
+    const foreign = vaultOf(newKey()).seal("state", "[]");
+    writeFileSync(at("state.enc"), foreign);
+    assert.deepEqual(f.loadVip(), []);
+    f.saveVip(state().vip);
+    assert.deepEqual(f.loadVip(), state().vip);
+    const kept = readdirSync(dir).filter((n) => n.startsWith("state.enc.bad-"));
+    assert.deepEqual(kept.map((n) => readFileSync(at(n), "utf8")), [foreign]);
   } else if (scenario === "cli") {
     // daemon 沒開、又沒有鑰匙：不能印出空的
     writeFileSync(at("archive.jsonl"), mine.seal("archive", JSON.stringify(msg("1"))) + "\n");
     for (const args of [["archive"], ["search", "外洩"]]) {
       const r = spawnSync(process.execPath, ["--import", "tsx", "cli.ts", ...args], { encoding: "utf8", cwd: import.meta.dirname });
       assert.equal(r.status, 1);
-      assert.match(r.stdout + r.stderr, /存檔已加密，讀不了/);
+      assert.match(r.stdout + r.stderr, /存檔讀不了：/);
     }
     const r = spawnSync(process.execPath, ["--import", "tsx", "vault-cli.ts", "unlock"], { encoding: "utf8", cwd: import.meta.dirname });
     assert.equal(r.status, 1);

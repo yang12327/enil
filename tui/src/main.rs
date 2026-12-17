@@ -2675,7 +2675,10 @@ fn draw_overlays(f: &mut Frame, app: &mut App) {
     if let Some(ms) = &app.msg_search {
         let hits = &ms.found.hits;
         let searching = ms.shown != ms.query;
-        let count = if searching { "搜尋中…".to_string() } else { format!("{} 筆", ms.found.total) };
+        let mut count = if searching { "搜尋中…".to_string() } else { format!("{} 筆", ms.found.total) };
+        if !searching && ms.found.unreadable > 0 {
+            count += &format!(" · 另有 {} 行解不開，沒搜到", ms.found.unreadable);
+        }
         let area = centered(f.area(), 100, 26);
         f.render_widget(Clear, area);
         let block = pane(Line::from(Span::styled(" 搜尋訊息 ", bold)), true, accent).title_bottom(

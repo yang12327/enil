@@ -26,21 +26,15 @@ pub struct Found {
     pub total: usize,
     /// 存檔裡有文字的共幾則
     pub searched: usize,
+    /// 存檔裡加密過但解不開、所以沒搜到的行數
+    pub unreadable: usize,
     /// 搜不了的原因。有這個就不能說「沒有符合的訊息」。
     pub error: Option<String>,
 }
 
 pub fn search(query: &str, limit: usize) -> Found {
     let result = match client::search(query, limit) {
-        Ok(v) => {
-            let count = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0) as usize;
-            let rows = v.get("messages").and_then(Value::as_array);
-            let hits: Vec<Hit> = rows.into_iter().flatten().filter_map(hit).collect();
-            let bad = count("unreadable");
-            // 有找到就照常列出；一筆都沒有時，不能說成沒有符合的
-            let error = (bad > 0 && hits.is_empty()).then(|| format!("存檔有 {bad} 行加密過但解不開，其他的沒有符合"));
-            Ok(Found { hits, total: count("total"), searched: count("searched"), error })
-        }
+        Ok(v) => Ok(reply(&v)),
         Err(e) if e.starts_with("不認得的指令") || e.starts_with("daemon 沒在跑") => {
             search_file(&client::state_dir().join("archive.jsonl"), query)
         }
@@ -49,10 +43,21 @@ pub fn search(query: &str, limit: usize) -> Found {
     result.unwrap_or_else(|e| Found { error: Some(e), ..Found::default() })
 }
 
+/// daemon 的回應。
+fn reply(v: &Value) -> Found {
+    let count = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0) as usize;
+    let rows = v.get("messages").and_then(Value::as_array);
+    let hits: Vec<Hit> = rows.into_iter().flatten().filter_map(hit).collect();
+    let unreadable = count("unreadable");
+    // 一筆都沒有時，不能說成沒有符合的；有找到就照常列出，行數另外顯示
+    let error = (unreadable > 0 && hits.is_empty()).then(|| format!("存檔有 {unreadable} 行加密過但解不開，其他的沒有符合"));
+    Found { hits, total: count("total"), searched: count("searched"), unreadable, error }
+}
+
 fn search_file(path: &Path, query: &str) -> Result<Found, String> {
     let all = load(path)?;
     let hits: Vec<Hit> = find(&all, query).into_iter().cloned().collect();
-    Ok(Found { total: hits.len(), hits, searched: all.len(), error: None })
+    Ok(Found { total: hits.len(), hits, searched: all.len(), ..Found::default() })
 }
 
 /// 純文字訊息是 text；FLEX 的內容在 flexText，其次 altText。都沒有（圖片之類）就不收。
@@ -170,6 +175,18 @@ mod tests {
         assert_eq!(find(&all, "開會 出貨").len(), 0);
         assert_eq!(find(&all, "alice").len(), 1); // 發話者名字也算
         assert!(find(&all, "   ").is_empty());
+    }
+
+    #[test]
+    fn unreadable_lines() {
+        let hit = serde_json::json!({ "id": "1", "chat": "c", "fromName": "a", "text": "x", "time": 1 });
+        let some = reply(&serde_json::json!({ "total": 1, "searched": 5, "unreadable": 2, "messages": [hit] }));
+        assert_eq!((some.hits.len(), some.unreadable, some.error), (1, 2, None));
+        let none = reply(&serde_json::json!({ "total": 0, "searched": 5, "unreadable": 2, "messages": [] }));
+        assert!(none.error.is_some_and(|e| e.contains("2 行")));
+        // 舊 daemon 沒有這個欄位
+        let old = reply(&serde_json::json!({ "total": 0, "searched": 5, "messages": [] }));
+        assert_eq!((old.unreadable, old.error), (0, None));
     }
 
     #[test]

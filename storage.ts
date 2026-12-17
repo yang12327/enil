@@ -34,7 +34,7 @@ export class SafeFileStorage extends BaseStorage {
       try {
         this.#loaded = JSON.parse(openText("storage", this.#sealed));
       } catch (err) {
-        throw err instanceof VaultError ? err : new VaultError("locked", `登入憑證（storage.json）打不開：${(err as Error).message}`);
+        throw err instanceof VaultError ? err : new VaultError("locked", `登入憑證（storage.json）打不開：${(err as Error).message}。原檔沒有動；要改成重新登入，請先把它移走`);
       }
       this.#sealed = undefined;
     }
@@ -58,7 +58,7 @@ export class SafeFileStorage extends BaseStorage {
   async getAll() { return { ...this.#data }; }
   async set(key: Storage["Key"], value: Storage["Value"]) { this.#data[key] = value; this.#flush(); }
   async delete(key: Storage["Key"]) { delete this.#data[key]; this.#flush(); }
-  async clear() { this.#sealed = undefined; this.#loaded = {}; this.#flush(); }
+  async clear() { void this.#data; this.#loaded = {}; this.#flush(); } // 解不開的不能清掉
   async migrate(storage: BaseStorage) {
     for (const [k, v] of Object.entries(this.#data)) await storage.set(k, v);
   }
