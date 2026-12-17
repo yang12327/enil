@@ -252,17 +252,20 @@ npx tsx vault-cli.ts unlock              # 用開機密碼保管時，daemon 啟
 
 | 原本 | 改成 |
 |---|---|
-| TUI | 更新到這一版再開啟。舊版搜尋會顯示找不到，連進來時 daemon 會發通知 |
+| TUI | 更新到這一版再開啟。舊版搜尋會顯示找不到。連進來時 daemon 會提醒「可能太舊」；Windows 上只寫在 daemon 的 log |
 | `jq … archive.jsonl` | `npx tsx cli.ts archive \| jq …`，條件不用改 |
 | `tail -f archive.jsonl` | `npx tsx cli.ts archive --follow` |
-| 讀 `state.json` | Linux 不用改（內容在記憶體，硬碟上是捷徑）。其他平台只剩未讀數與登入狀態，內容改用 `npx tsx cli.ts state` |
+| 讀 `state.json` | Linux 有記憶體資料夾（`/run/user/<uid>`）就不用改，硬碟上是捷徑。沒有的話，以及其他平台，只剩未讀數與登入狀態，內容改用 `npx tsx cli.ts state` |
 | cc-mods-enil 的訊息搜尋 | 等它更新，之前會找不到 |
 
-**刪除不保證清除。** 轉換前的存檔會先留一份 `archive.jsonl.plain-backup`，重開機後確認存檔全部解得開才自動刪掉，
+**刪除不保證清除。** 轉換前的存檔與每一批匯入會先留一份 `.plain-backup`，重開機後確認現在的檔案全部解得開、備份的訊息都還在才自動刪掉，
 想提早就用 `clean`。但檔案刪掉後，硬碟（尤其是 SSD）、雲端同步、檔案歷程記錄、Time Machine、快照裡都可能還有舊的明文。
 要徹底擋住，請用全碟加密。
 
 要換回舊版 enil，先執行 `disable`。忘了的話舊版會報錯停住，不會弄壞檔案，換回新版就好。
+還有解不開的內容（別把鑰匙加密的、寫到一半斷掉的）時 `disable` 不會關，會說是哪個檔、哪幾行；不要了就把它移到別的資料夾再關。
+開啟或關閉被中斷時留下的暫存檔可能是明文，`status` 會列出來，再執行一次 `enable` 或重新啟動 daemon 會清掉。
+開關加密的指令與 daemon 不能同時跑，同一個資料夾一次只能有一個。
 
 ## 手機入口
 
