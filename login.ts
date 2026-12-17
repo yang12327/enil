@@ -4,6 +4,7 @@ import { BaseClient } from "@evex/linejs/base";
 import qrcode from "qrcode-terminal";
 import { STORAGE_FILE, prepareStorage } from "./paths.js";
 import { SafeFileStorage } from "./storage.js";
+import { requireVault } from "./vault.js";
 import nacl from "tweetnacl";
 import crypto from "node:crypto";
 
@@ -180,14 +181,16 @@ export async function login(
   handlers: LoginHandlers = {},
   opts: LoginOptions = {},
 ): Promise<Client> {
+  requireVault(); // 沒有鑰匙就讀不到憑證，不能當成「沒登入過」去開 QR
   const qrAllowed = opts.qrAllowed ?? false;
   const needQr = (reason?: string, retryable = false) => {
     if (!qrAllowed) throw new NeedsQrLogin(reason, retryable);
     return qrLogin(handlers);
   };
+  // 憑證檔解不開會在這裡丟錯，要在走到 QR 之前：掃完才發現存不進去，舊的又已經被登出。
+  const refreshToken = await storage.get("refreshToken");
   // E2EE 金鑰只在 QR 登入時更新，所以要強迫走那條路時用：LINE_FORCE_QR=1
   if (process.env.LINE_FORCE_QR) return needQr();
-  const refreshToken = await storage.get("refreshToken");
   if (typeof refreshToken !== "string") return needQr();
 
   const base = new BaseClient(init);

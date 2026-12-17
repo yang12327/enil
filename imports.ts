@@ -5,12 +5,14 @@
 import { createHash, randomBytes } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import { basename } from "node:path";
-import { batchFiles, byPlace, deleteBatch, moveBatch, readArchive, readBatch, readBatchHead, writeBatch } from "./archive.js";
+import { batchFiles, BrokenBatch, byPlace, deleteBatch, moveBatch, readArchive, readBatch, readBatchHead, writeBatch } from "./archive.js";
 import { ChatView, hoursOff, NO_MID } from "./import-merge.js";
 import type { Line, Msg } from "./line.js";
 import { type LineTxtResult, parseLineTxt } from "./line-txt.js";
 import { expandHome } from "./paths.js";
 import { latest } from "./search.js";
+import { requireVault } from "./vault.js";
+import { VaultError } from "./vault-store.js";
 
 const MAX_BYTES = 200 * 1024 * 1024;
 const HOUR = 3600_000;
@@ -75,12 +77,14 @@ let known: Map<string, Entry> | undefined;
 /** 有匯入訊息的聊天室，用到才建。 */
 const views = new Map<string, ChatView>();
 
-/** 讀不了的原因。錯誤原文可能帶著路徑或訊息內容，不能直接給出去。 */
-class Broken extends Error {}
-const reasonOf = (err: unknown) => err instanceof Broken ? err.message : `檔案讀不了（${(err as NodeJS.ErrnoException).code ?? "不明"}）`;
+/** 這一批讀不了的原因。錯誤原文可能帶著路徑或訊息內容，不能直接給出去。沒有鑰匙是全部都讀不了，照丟。 */
+const reasonOf = (err: unknown): string => {
+  if (err instanceof VaultError) throw err;
+  return err instanceof BrokenBatch ? err.message : `檔案讀不了（${(err as NodeJS.ErrnoException).code ?? "不明"}）`;
+};
 const parsed = <T>(line: string, what: string, ok: (x: T) => boolean): T => {
   try { const x = JSON.parse(line) as T; if (ok(x)) return x; } catch { /* 下面講 */ }
-  throw new Broken(`${what}壞了`);
+  throw new BrokenBatch(`${what}壞了`);
 };
 const headOf = (line: string) => parsed<Head>(line, "說明", (h) => typeof h.chat === "string" && typeof h.people === "object");
 const rowOf = (line: string, i: number) => parsed<Row>(line, `第 ${i + 1} 則`, (r) => typeof r.time === "number" && typeof r.text === "string" && typeof r.fromName === "string");
@@ -90,9 +94,9 @@ function load(id: string, removed: boolean): Entry {
   try {
     if (removed) e.head = headOf(readBatchHead(id, true)); // 撤回的還用不到內容
     else {
-      const [first, ...rows] = readBatch(id, false);
-      e.head = headOf(first ?? "");
-      if (e.head.total !== rows.length) throw new Broken(`應該有 ${e.head.total} 則，只有 ${rows.length} 則`);
+      const { head, total } = readBatch(id, false);
+      e.head = headOf(head);
+      if (e.head.total !== total) throw new BrokenBatch(`應該有 ${e.head.total} 則，只有 ${total} 則`);
     }
   } catch (err) {
     e.error = reasonOf(err);
@@ -100,8 +104,9 @@ function load(id: string, removed: boolean): Entry {
   return e;
 }
 
-/** 有哪些批次，先匯入的在前。 */
+/** 有哪些批次，先匯入的在前。該有鑰匙卻沒有就丟錯，不能當成沒匯入過。 */
 function entries(): Entry[] {
+  requireVault();
   known ??= new Map(batchFiles().map(({ id, removed }) => [id, load(id, removed)]));
   return [...known.values()].sort((a, b) => (a.head?.at ?? 0) - (b.head?.at ?? 0));
 }
@@ -131,7 +136,7 @@ const usable = () => entries().flatMap((e) => e.removed || e.error || !e.head ? 
 /** 某聊天室已經匯入的，後面可以再加一批還沒寫進去的。讀到壞掉的一批就記下來、略過。 */
 function viewWith(chat: string, extra?: { head: Head; rows: Row[] }): ChatView {
   const batches = usable().filter((head) => head.chat === chat).flatMap((head) => {
-    try { return [{ id: head.id, rows: messagesOf(head, readBatch(head.id, false).slice(1).map(rowOf)) }]; }
+    try { return [{ id: head.id, rows: messagesOf(head, readBatch(head.id, false).rows().map(rowOf)) }]; }
     catch (err) { known!.get(head.id)!.error = reasonOf(err); return []; }
   });
   if (extra) batches.push({ id: extra.head.id, rows: messagesOf(extra.head, extra.rows) });
@@ -220,9 +225,9 @@ export const editImport = (line: Account, req: { import: string; preview?: boole
   const e = entry(req.import, false);
   if (!e.head || e.error) throw new Error(`這一批讀不了：${e.error}`);
   const old = e.head;
-  const rows = readBatch(e.id, false).slice(1);
+  let rows: string[];
   const speakers = new Set<string>();
-  try { rows.forEach((l, i) => speakers.add(rowOf(l, i).fromName)); } catch (err) { throw new Error(`這一批讀不了：${reasonOf(err)}`); }
+  try { (rows = readBatch(e.id, false).rows()).forEach((l, i) => speakers.add(rowOf(l, i).fromName)); } catch (err) { throw new Error(`這一批讀不了：${reasonOf(err)}`); }
   speakers.delete("");
   const chat = req.separate ? SEPARATE + e.id : checkedChat(req.chat ?? old.chat);
   const me = req.me ?? old.me;

@@ -3,7 +3,7 @@
 import { randomUUID } from "node:crypto";
 import { closeSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { ARCHIVE_FILE, STATE_DIR, STORAGE_FILE } from "./paths.js";
+import { ARCHIVE_FILE, CATCHUP_FILE, STATE_DIR, STORAGE_FILE } from "./paths.js";
 import { checkWrapped, keyId, unwrapKey, vaultOf, wrapKey, type Purpose, type Wrapped } from "./vault-format.js";
 import { readVault, saveKey, whyNoKey, withVaultLock, writeVault, type StoreName, type StoreOpts, type VaultConfig } from "./vault-store.js";
 
@@ -98,28 +98,32 @@ export async function exportKey(file: string, passphrase: string, cfg: VaultConf
 export const backupState = (cfg: VaultConfig): "none" | "ok" | "outdated" =>
   !cfg.backup ? "none" : cfg.backup.kid === cfg.kid ? "ok" : "outdated";
 
-/** 狀態目錄裡加密過的資料：用到哪幾把鑰匙，以及最多 20 筆樣本。一次只讀一個檔，讀完就放掉。 */
-function scanSealed() {
+/** 狀態目錄裡加密過的資料：用到哪幾把鑰匙，以及最多 20 筆樣本。unread 是讀不了、不知道有沒有的。一次只讀一個檔，讀完就放掉。 */
+export function scanSealed() {
   const imports = join(STATE_DIR, "imports");
-  const unlessMissing = <T>(read: () => T, none: T): T => {
-    try { return read(); } catch (err) { if ((err as NodeJS.ErrnoException).code === "ENOENT") return none; throw err; }
+  const unread = new Map<Purpose, Error>();
+  const read = <T>(purpose: Purpose, get: () => T, none: T): T => {
+    try { return get(); } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") unread.set(purpose, err as Error);
+      return none;
+    }
   };
-  const batches = unlessMissing(() => readdirSync(imports), []).filter((f) => f.endsWith(".jsonl"));
+  const batches = ["", "removed"].flatMap((d) => read("import", () => readdirSync(join(imports, d)), []).filter((f) => f.endsWith(".jsonl")).map((f) => join(d, f)));
   const files: [Purpose, string][] = [
-    ["archive", ARCHIVE_FILE], ["storage", STORAGE_FILE], ["state", join(STATE_DIR, "state.enc")],
+    ["archive", ARCHIVE_FILE], ["storage", STORAGE_FILE], ["state", join(STATE_DIR, "state.enc")], ["catchup", CATCHUP_FILE],
     ...batches.map((f): [Purpose, string] => ["import", join(imports, f)]),
   ];
   const kids = new Set<string>();
   const samples: { purpose: Purpose; text: string }[] = [];
   for (const [purpose, file] of files) {
-    for (const text of unlessMissing(() => readFileSync(file, "utf8"), "").split("\n")) {
-      const kid = /^enil1\.([^.]*)\./.exec(text)?.[1];
+    for (const text of read(purpose, () => readFileSync(file, "utf8"), "").split("\n")) {
+      const kid = /^enil\d+\.([^.]*)\./.exec(text)?.[1];
       if (kid === undefined) continue;
       kids.add(kid);
       if (samples.length < 20) samples.push({ purpose, text });
     }
   }
-  return { kids, samples };
+  return { kids, samples, unread };
 }
 
 /**
@@ -128,7 +132,8 @@ function scanSealed() {
  */
 export function checkMatches(key: Buffer, cfg: VaultConfig | undefined): number {
   const vault = vaultOf(key);
-  const { kids, samples } = scanSealed();
+  const { kids, samples, unread } = scanSealed();
+  for (const err of unread.values()) throw err;
   if (cfg) kids.add(cfg.kid);
   if (!kids.size) throw new Error("這台沒有加密過的資料可以核對。請先把 archive.jsonl 和 imports 放進 enil 的資料夾");
   const list = [...kids].join("、");

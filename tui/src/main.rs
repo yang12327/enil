@@ -2675,7 +2675,10 @@ fn draw_overlays(f: &mut Frame, app: &mut App) {
     if let Some(ms) = &app.msg_search {
         let hits = &ms.found.hits;
         let searching = ms.shown != ms.query;
-        let count = if searching { "搜尋中…".to_string() } else { format!("{} 筆", ms.found.total) };
+        let mut count = if searching { "搜尋中…".to_string() } else { format!("{} 筆", ms.found.total) };
+        if !searching && ms.found.unreadable > 0 {
+            count += &format!(" · {} 行解不開沒搜到", ms.found.unreadable);
+        }
         let area = centered(f.area(), 100, 26);
         f.render_widget(Clear, area);
         let block = pane(Line::from(Span::styled(" 搜尋訊息 ", bold)), true, accent).title_bottom(
@@ -2715,6 +2718,10 @@ fn draw_overlays(f: &mut Frame, app: &mut App) {
                 _ if searching => "  搜尋中…".to_string(),
                 Some(e) => format!("  搜尋不了：{e}"),
                 None if ms.query.trim().is_empty() => "  打字開始搜尋（空白分開的詞都要出現）".to_string(),
+                // 解不開的那幾行可能有，不能說成完全沒有
+                None if ms.found.unreadable > 0 => {
+                    format!("  沒有符合的訊息，但存檔有 {} 行加密過解不開，沒搜到", ms.found.unreadable)
+                }
                 None => "  沒有符合的訊息".to_string(),
             };
             if lines.is_empty() {
@@ -3068,6 +3075,8 @@ fn login_screen(
         };
         let status = field("status");
         let png = field("qrPng");
+        // 加密的資料還沒有鑰匙：按 Enter 也登入不了，拿到之後 daemon 會自己登入
+        let locked = matches!(state.pointer("/vault/status").and_then(Value::as_str), Some("locked" | "missing" | "need-passphrase"));
         if status != "qr" || png.is_empty() {
             qr = None;
         } else if qr.as_ref().is_none_or(|(path, _)| *path != png) {
@@ -3090,6 +3099,10 @@ fn login_screen(
             ],
             "starting" => vec![Line::from("登入中…")],
             "" => vec![Line::from("連不上 daemon（systemctl --user start enil）")],
+            _ if locked => vec![
+                Line::from(Span::styled(field("error"), Style::new().fg(theme.warning))),
+                Line::from(Span::styled("拿到鑰匙後會自動登入", dim())),
+            ],
             // idle：沒有可用的憑證；error：上一次登入失敗。
             _ => vec![
                 Line::from(Span::styled(field("error"), Style::new().fg(theme.warning))),
@@ -3102,10 +3115,11 @@ fn login_screen(
             let h = f.area().height.saturating_sub(2).min(46);
             let area = centered(f.area(), h * 2, h);
             let block = pane(Line::from(Span::styled(" 登入 LINE ", bold)), true, theme.accent)
-                .title_bottom(Line::from(" Enter 登入   q 離開 ").right_aligned());
+                .title_bottom(Line::from(if locked { " q 離開 " } else { " Enter 登入   q 離開 " }).right_aligned());
             let inner = block.inner(area).inner(Margin::new(2, 1));
             f.render_widget(block, area);
-            let text_h = 4.min(inner.height);
+            // 沒有圖要放就整格都給文字，原因長的時候才不會被切掉
+            let text_h = if matches!(qr, Some((_, Some(_)))) { 4.min(inner.height) } else { inner.height };
             f.render_widget(
                 Paragraph::new(lines).wrap(Wrap { trim: false }),
                 Rect { height: text_h, ..inner },

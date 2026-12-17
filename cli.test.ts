@@ -42,6 +42,14 @@ try {
     }
   }
 
+  // 有幾行解不開：其他的照印，但要講出來，失敗代碼是 1
+  for (const cmd of [["archive"], ["search", "x"]]) {
+    const r = await withDaemon((s) => s.end('{"ok":true,"data":{"lines":["一行"],"messages":[],"unreadable":2}}\n'), () => cli(cmd));
+    assert.equal(r.code, 1, cmd[0]);
+    assert.match(r.err, /2 行加密過但解不開/);
+    if (cmd[0] === "archive") assert.equal(r.out, "一行\n");
+  }
+
   // 下游先關掉：一次性輸出、持續輸出都安靜結束
   writeFileSync(ARCHIVE_FILE, (line + "\n").repeat(20_000));
   const once = await cli(["archive"], true);

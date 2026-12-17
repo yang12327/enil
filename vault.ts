@@ -1,0 +1,159 @@
+// 執行中的鑰匙：拿到了沒、加密開著沒。讀寫資料檔的地方只用 seal() 與 openText()，不必知道鑰匙從哪來。
+//
+// 沒開加密：兩個都原樣交回，也不會去碰系統保管處。
+// 該有鑰匙卻沒有：兩個都丟 VaultError。絕不退回明文，也不能當成「沒有資料」。
+import { chmodSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { backupState, scanSealed } from "./vault-backup.js";
+import { keyId, vaultOf, type Purpose, type Vault } from "./vault-format.js";
+import { inMemory, loadKey, readVault, VaultError, type VaultConfig } from "./vault-store.js";
+
+let cfg: VaultConfig | undefined;
+let vault: Vault | undefined;
+/** 需要鑰匙卻還沒有的原因。 */
+let why: VaultError | undefined;
+let since: number | undefined;
+
+// 載入時先看設定：忘了叫 openVault() 的程式會讀寫失敗，不會默默寫成明文。
+try {
+  cfg = readVault();
+  if (cfg?.on) why = new VaultError("locked", "還在向保管處拿鑰匙");
+} catch (err) {
+  why = err as VaultError;
+}
+if (why) since = Date.now();
+
+/** 沒有 vault.json、而且讀不了，所以不知道有沒有加密過的檔案。寫之前要再看一次，不能直接當成沒有。 */
+let unsure = new Set<Purpose>();
+const noConfig = () => new VaultError("missing", "這裡有加密過的資料，但沒有 vault.json，不知道鑰匙在哪。請用 vault-cli.ts import-key 從金鑰備份檔救回");
+
+/** 沒開加密時，是不是還有加密過的內容。 */
+function stillSealed(now: VaultConfig | undefined): boolean {
+  const { kids, unread } = scanSealed();
+  // 開過加密的：可能還有沒解回來的，等讀得到再說
+  if (now && unread.size) throw new VaultError("locked", `不確定還有沒有加密過的資料，有檔案讀不了：${[...unread.values()][0].message}`);
+  if (kids.size) return true;
+  // 沒開過的：別的檔案照常用，只有讀不了的那個先不寫
+  unsure = new Set(unread.keys());
+  return false;
+}
+
+/**
+ * 拿鑰匙，拿不到就回原因。已經拿到就什麼都不做，所以可以一直重試。
+ * passphrase：store 是 passphrase 時由人輸入的。remember：解開後放一份在記憶體檔案，程式重開不用再輸入，重開機就沒了。
+ */
+export async function openVault({ passphrase, remember = true }: { passphrase?: string; remember?: boolean } = {}): Promise<VaultError | undefined> {
+  if (vault && passphrase === undefined) return undefined;
+  try {
+    const now = readVault();
+    // 關著也可能還有加密過的內容（例如只帶了存檔過來），有的話一樣要鑰匙
+    if (!now?.on && !stillSealed(now)) {
+      cfg = now;
+      why = since = undefined;
+      return undefined;
+    }
+    if (!now) throw noConfig();
+    const key = passphrase === undefined && now.store === "passphrase" ? recall(now) ?? await loadKey(now) : await loadKey(now, { passphrase });
+    if (passphrase !== undefined) keepInMemory(now, remember ? key : undefined);
+    cfg = now;
+    vault = vaultOf(key);
+    why = since = undefined;
+    return undefined;
+  } catch (err) {
+    const failed = err instanceof VaultError ? err : new VaultError("locked", `鑰匙拿不到：${(err as Error).message}`);
+    if (passphrase !== undefined) return failed; // 人打錯密碼，狀態還是原本那個
+    if (vault) return undefined; // 等的期間另一次已經拿到了
+    why = failed;
+    since ??= Date.now();
+    return failed;
+  }
+}
+
+/** 該有鑰匙卻沒有就丟錯。 */
+export function requireVault(): void {
+  if (why) throw why;
+}
+
+/** 要寫進檔案的內容：開著就加密，沒開就原樣。 */
+export function seal(purpose: Purpose, text: string): string {
+  requireVault();
+  if (unsure.has(purpose)) {
+    const { kids, unread } = scanSealed();
+    if (kids.size) throw noConfig();
+    if (unread.has(purpose)) throw new VaultError("locked", `原本的檔案讀不了，不確定有沒有加密，所以不寫：${unread.get(purpose)!.message}`);
+    unsure.delete(purpose);
+  }
+  return cfg?.on ? vault!.seal(purpose, text) : text;
+}
+
+export const isSealed = (text: string): boolean => /^enil\d+\./.test(text);
+
+/** 從檔案讀到的內容：加密過的解開，明文原樣（中途開過、關過的檔會混在一起）。 */
+export function openText(purpose: Purpose, text: string): string {
+  if (!isSealed(text)) return text;
+  requireVault();
+  if (!vault) throw new VaultError("locked", "有加密過的內容，但還沒有鑰匙");
+  return vault.open(purpose, text);
+}
+
+export interface VaultState {
+  status: "off" | "ok" | VaultError["code"];
+  /** 從什麼時候開始等鑰匙 */
+  since?: number;
+  error?: string;
+  backup?: ReturnType<typeof backupState>;
+}
+
+export function vaultState(): VaultState {
+  if (why) return { status: why.code, since, error: why.message + (why.code === "need-passphrase" ? "，請在這台電腦執行 npx tsx vault-cli.ts unlock" : "") };
+  return cfg?.on ? { status: "ok", backup: backupState(cfg) } : { status: "off" };
+}
+
+// ------------------------------------------------------------------ 記憶體檔案
+
+/** 記憶體檔案系統裡只有自己進得去的資料夾，關機就消失。沒有就是 undefined（Windows、macOS、沒掛 tmpfs 的容器）。 */
+function memoryDir(): string | undefined {
+  if (process.platform !== "linux") return undefined;
+  const uid = process.getuid!();
+  for (const base of [process.env.XDG_RUNTIME_DIR, `/run/user/${uid}`]) {
+    try {
+      const st = base ? statSync(base) : undefined;
+      if (!st || st.uid !== uid || (st.mode & 0o077) || !inMemory(base!)) continue;
+      const dir = join(base!, "enil");
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      chmodSync(dir, 0o700);
+      return dir;
+    } catch { /* 沒有這個資料夾，或不能用 */ }
+  }
+}
+
+/** 這個帳號在記憶體檔案系統裡的檔案。名稱用 vault.json 的 id，同一台有好幾個帳號也不會撞。 */
+export function memoryFile(name: string): string | undefined {
+  const dir = cfg && memoryDir();
+  return dir && join(dir, `${cfg!.id}-${name}`);
+}
+
+const keyFile = (c: VaultConfig) => {
+  const dir = memoryDir();
+  return dir && join(dir, `${c.id}-key`);
+};
+
+/** 留一份鑰匙在記憶體檔案，key 沒給就是不要留。 */
+function keepInMemory(c: VaultConfig, key?: Buffer): void {
+  const file = keyFile(c);
+  if (!file) return;
+  rmSync(file, { force: true });
+  if (key) writeFileSync(file, key.toString("base64"), { mode: 0o600, flag: "wx" });
+}
+
+function recall(c: VaultConfig): Buffer | undefined {
+  try {
+    const key = Buffer.from(readFileSync(keyFile(c)!, "utf8"), "base64");
+    return keyId(key) === c.kid ? key : undefined;
+  } catch {
+    return undefined; // 沒留過，或重開機了
+  }
+}
+
+/** 解鎖過的鑰匙有沒有留著：daemon 重開要不要再輸入密碼。 */
+export const remembered = (): boolean => Boolean(cfg && recall(cfg));

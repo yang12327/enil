@@ -10,7 +10,7 @@ for (const remote of [true, false]) {
   checkCommand("search", remote);
   checkCommand("importedChats", remote);
 }
-for (const cmd of ["login", "archive", "imports", "importPreview", "importRun", "importRemove"]) {
+for (const cmd of ["login", "archive", "unlock", "imports", "importPreview", "importRun", "importRemove"]) {
   assert.throws(() => checkCommand(cmd, true), /不能從遠端用/);
   checkCommand(cmd, false);
 }

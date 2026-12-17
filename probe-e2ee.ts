@@ -2,15 +2,17 @@
 // 只變「信封怎麼拆」的參數，密碼學本身直接用 linejs 的 V1/V2 函式。
 // 跑：npx tsx probe-e2ee.ts
 import { BaseClient } from "@evex/linejs/base";
-import { init, keepAuthToken, login } from "./login.js";
+import { init, keepAuthToken, login, storage } from "./login.js";
 import { existsSync, readFileSync } from "node:fs";
-import { STORAGE_FILE, daemonAlive } from "./paths.js";
+import { daemonAlive } from "./paths.js";
+import { openVault } from "./vault.js";
 
 // 跟 daemon 同一份 init：不走 LEGY /enc、用全域 fetch，否則這裡會照樣 404（issue #1）。
 const base = new BaseClient(init);
 const e2ee = base.e2ee as any;
 
-const raw = JSON.parse(readFileSync(STORAGE_FILE, "utf-8")) as Record<string, string>;
+await openVault();
+const raw = await storage.getAll() as Record<string, string>;
 const selfKeys = Object.entries(raw)
   .filter(([k]) => k.startsWith("e2eeKeys:"))
   .map(([k, v]) => ({ name: k, ...JSON.parse(v) as { keyId: string; privKey: string; pubKey: string } }));

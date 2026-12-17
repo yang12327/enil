@@ -6,6 +6,8 @@ import { open } from "node:fs/promises";
 import { join } from "node:path";
 import { ARCHIVE_FILE, IMPORTS_DIR, replaceFile } from "./paths.js";
 import type { Msg } from "./line.js";
+import { openText, requireVault, seal } from "./vault.js";
+import { VaultError } from "./vault-store.js";
 
 /**
  * 把存檔的一行併進去。同一個 id 可能有好幾筆（重連重寫、編輯後的新版）：內容用最後一個解得開的版本，
@@ -33,8 +35,8 @@ export function roomOf(lines: readonly string[], chat: string): Msg[] {
   return [...byId.values()].sort(byPlace);
 }
 
-/** 記憶體裡的存檔，與它對應的檔案大小（位元組）。 */
-let cache: { lines: string[]; size: number } | undefined;
+/** 記憶體裡的存檔（已經解開），與它對應的檔案大小（位元組）。bad：加密過但解不開的行數，那些不在 lines 裡。 */
+let cache: { lines: string[]; size: number; bad: number } | undefined;
 
 function linesOf(raw: Buffer): string[] {
   const lines = raw.toString("utf8").split("\n");
@@ -43,32 +45,46 @@ function linesOf(raw: Buffer): string[] {
 }
 
 /**
- * 整份存檔，一行一個元素。還沒有存檔是空的，有卻讀不了就丟錯。檔案大小跟快取記的一樣就不重讀。回傳的是快取本身，不能改。
+ * 整份存檔，一行一個元素。還沒有存檔是空的，有卻讀不了、或加密了但沒有鑰匙就丟錯。檔案大小跟快取記的一樣就不重讀。回傳的是快取本身，不能改。
+ * 個別幾行解不開（寫到一半斷電、別把鑰匙）不擋整份，行數在 unreadableLines()，給結果時要一起講。
  * 只看大小：只有 daemon 會寫這個檔，別人把它改成一樣大的內容看不出來，要重開 daemon。
  * ponytail: 每次仍整份掃過。大到有感再按聊天室建索引。
  */
 export function readArchive(): readonly string[] {
+  requireVault(); // 還沒有存檔、或整份是明文時也一樣，跟其他操作一致
   try {
     if (cache?.size !== statSync(ARCHIVE_FILE).size) {
       const raw = readFileSync(ARCHIVE_FILE);
-      cache = { lines: linesOf(raw), size: raw.length };
+      const rows = linesOf(raw);
+      const lines: string[] = [];
+      for (const row of rows) {
+        try { lines.push(openText("archive", row)); } catch (err) { if (err instanceof VaultError) throw err; }
+      }
+      const bad = rows.length - lines.length;
+      if (bad) console.warn(`⚠️  存檔有 ${bad} 行解不開（寫到一半中斷，或用別把鑰匙加密的），那幾行原樣留著`);
+      cache = { lines, size: raw.length, bad };
     }
     return cache.lines;
   } catch (err) {
     cache = undefined;
+    if (err instanceof VaultError) throw err;
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw new Error(`存檔讀不了：${(err as Error).message}`);
   }
 }
 
-/** 同上，但讀不了也當成空的：history 這些沒有存檔也要能動。 */
+/** 存檔裡解不開的行數。 */
+export const unreadableLines = (): number => cache?.bad ?? 0;
+
+/** 同 readArchive()，但讀不了也當成空的：history 這些沒有存檔也要能動。 */
 export function archiveLines(): readonly string[] {
   try { return readArchive(); } catch { return []; }
 }
 
-/** 存一則，同時加進記憶體，回傳寫進去的那一行。寫不進去就丟錯，記憶體不會多出硬碟沒有的東西。 */
+/** 存一則，同時加進記憶體，回傳那一行（沒加密的樣子）。寫不進去就丟錯，記憶體不會多出硬碟沒有的東西。 */
 export function appendArchive(m: Msg): string {
   const line = JSON.stringify(m);
+  const stored = seal("archive", line);
   const fd = openSync(ARCHIVE_FILE, "a+", 0o600); // 訊息內文是隱私，建檔就 0600
   try {
     // 上次寫到一半就斷電的話，檔尾是沒有換行的半行。直接接上去，這一則會跟它黏成一行壞掉。
@@ -76,7 +92,7 @@ export function appendArchive(m: Msg): string {
     if (cache?.size !== size) cache = undefined; // 檔案被換過，寫完可能剛好又一樣大，舊的要先丟掉
     const last = Buffer.alloc(1);
     const torn = size > 0 && readSync(fd, last, 0, 1, size - 1) === 1 && last[0] !== 0x0a;
-    const data = (torn ? "\n" : "") + line + "\n";
+    const data = (torn ? "\n" : "") + stored + "\n";
     appendFileSync(fd, data);
     // 大小用算的，不重新問檔案：中間有別人寫入的話，下次讀取大小對不上就會重讀。
     if (cache) {
@@ -91,7 +107,7 @@ export function appendArchive(m: Msg): string {
 
 // ------------------------------------------------------------------ 匯入的批次
 
-// 一批一個檔：第一行是說明，後面一則一行。撤回就是搬到 removed/。archive.jsonl 完全不動。
+// 一批一個檔：第一行是說明，後面一則一行；加密開著時每一行各自加密。撤回就是搬到 removed/。archive.jsonl 完全不動。
 const REMOVED_DIR = join(IMPORTS_DIR, "removed");
 const batchFile = (id: string, removed: boolean) => join(removed ? REMOVED_DIR : IMPORTS_DIR, `${id}.jsonl`);
 
@@ -104,7 +120,17 @@ export function batchFiles(): { id: string; removed: boolean }[] {
   });
 }
 
-export const readBatch = (id: string, removed: boolean): string[] => linesOf(readFileSync(batchFile(id, removed)));
+/** 某一批的檔案內容有問題。沒有鑰匙不算，那是 VaultError。 */
+export class BrokenBatch extends Error {}
+function openRow(row: string): string {
+  try { return openText("import", row); } catch (err) { throw err instanceof VaultError ? err : new BrokenBatch((err as Error).message); }
+}
+
+/** head：第一行的說明。total：後面有幾則。rows()：用到才解開。 */
+export function readBatch(id: string, removed: boolean): { head: string; total: number; rows(): string[] } {
+  const [head, ...rows] = linesOf(readFileSync(batchFile(id, removed)));
+  return { head: openRow(head ?? ""), total: rows.length, rows: () => rows.map(openRow) };
+}
 
 /** 只讀第一行的說明。 */
 export function readBatchHead(id: string, removed: boolean): string {
@@ -117,7 +143,7 @@ export function readBatchHead(id: string, removed: boolean): string {
       end = n ? part.subarray(0, n).indexOf(0x0a) : 0;
       parts.push(part.subarray(0, end < 0 ? n : end));
     }
-    return Buffer.concat(parts).toString("utf8");
+    return openRow(Buffer.concat(parts).toString("utf8"));
   } finally {
     closeSync(fd);
   }
@@ -128,6 +154,7 @@ export function readBatchHead(id: string, removed: boolean): string {
  * 分段寫，幾十萬則的時候 daemon 還收得到新訊息。
  */
 export async function writeBatch(id: string, rows: Iterable<string>): Promise<void> {
+  requireVault();
   mkdirSync(IMPORTS_DIR, { recursive: true });
   const tmp = batchFile(id, false) + ".tmp";
   try {
@@ -142,7 +169,7 @@ export async function writeBatch(id: string, rows: Iterable<string>): Promise<vo
         hash.update(data);
         await fh.appendFile(data);
       };
-      for (const row of rows) if (part.push(row + "\n") >= 5_000) await flush();
+      for (const row of rows) if (part.push(seal("import", row) + "\n") >= 5_000) await flush();
       await flush();
       await fh.sync();
       const buf = Buffer.alloc(1 << 20);

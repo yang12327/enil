@@ -53,10 +53,4 @@ const after = [row("c", 400, "編輯"), row("e", 120), row("f", 500)]; // 斷線
 assert.deepEqual(archiveFrom([...before, ...after], undefined, 400), [...before.slice(2), ...after]); // 收過最大的時間
 assert.deepEqual(archiveFrom([...before, ...after], undefined, 110), [...before.slice(1), ...after]); // 最後收到那則的時間
 
-// 有加密的行：丟錯講清楚，重問一次也一樣，不能變成「找不到」
-const mixed = [...lines, "enil1.abcd1234.xxxx"];
-for (const run of [() => searchArchive(latest(mixed), "meeting"), () => searchArchive(latest(mixed), "meeting"), () => archiveFrom(mixed)]) {
-  assert.throws(run, /已加密/);
-}
-
 console.log("ok");

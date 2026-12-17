@@ -117,6 +117,16 @@ linejs 3.4.2 會自己重連一般的斷線（記成 `LegyPusherError`，4 秒�
 讓 systemd 拉起來 —— 同一個 process 裡再 `listen()` 不可靠：推送迴圈還活著時 `islisten` 會擋住，
 卻又會換掉 stream，舊的 `for await` 就餓死了。
 
+## 加密（vault.ts）
+
+- 讀寫 `archive.jsonl`、`imports/`、`storage.json`、`catchup.json`、`state.enc` 一律走 `seal()`／`openText()`，不要自己開檔。
+  沒開加密時原樣交回；該有鑰匙卻沒有就丟 `VaultError`。**不能接住它當成「沒有資料」** ——
+  憑證讀不到會變成沒登入過而去產 QR，存檔讀不到會變成找不到。socket 的錯誤回應會帶 `code`（`vault-locked` 等）。
+- daemon 沒有鑰匙時 socket 與 `state` 照開，但不登入、不寫檔，一直重試；拿到才 `restore()`。
+  在那之前寫 `state.enc` 會把還沒讀的提醒蓋掉，所以有 `restored`。
+- 個別幾行解不開不擋整份，行數放在回應的 `unreadable`，CLI 會講出來並 exit 1。
+- 開著時 `state.json` 在 Linux 是指到記憶體檔案的捷徑；其他平台只剩外殼，畫彈窗的程式看不到內容，所以一定另外發系統通知。
+
 ## 不是新訊息的推送
 
 linejs 只把新訊息（`message`）和編輯（`message:edit`）包成事件，已讀、收回、表情要自己從

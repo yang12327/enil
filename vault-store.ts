@@ -93,7 +93,9 @@ function systemdCreds(args: string[], input?: string): Promise<string> {
     const p = execFile("systemd-creds", args, LIMIT, (err, stdout, stderr) => {
       if (!err) return resolve(stdout);
       const why = err.killed ? `${LIMIT.timeout / 1000} 秒沒有回應` : stderr.trim() || err.code;
-      reject(new VaultError("locked", `systemd-creds ${args[0]} 失敗：${why}`));
+      // 暫時的與永久的錯誤長得一樣，分不出來，所以兩種都講
+      const hint = args[0] === "decrypt" ? "。可能只是還沒準備好，晚點會好；如果換過主機板、清過 TPM、重灌或改過使用者名稱，就要用金鑰備份檔救回（vault-cli.ts import-key）" : "";
+      reject(new VaultError("locked", `systemd-creds ${args[0]} 失敗：${why}${hint}`));
     });
     p.stdin?.on("error", () => { /* 指令先結束了，原因在上面 */ });
     p.stdin?.end(input);
@@ -132,7 +134,7 @@ function disksOf(path: string): string[] {
   return (query("lsblk", "-nsro", "NAME,TYPE", source) ?? "").split("\n").filter((l) => l.endsWith(" disk")).map((l) => l.split(" ")[0]);
 }
 /** 記憶體檔案系統（tmpfs、ramfs），關機就沒了。 */
-const inMemory = (path: string) => process.platform === "linux" && [0x01021994, 0x858458f6].includes(statfsSync(path).type >>> 0);
+export const inMemory = (path: string) => process.platform === "linux" && [0x01021994, 0x858458f6].includes(statfsSync(path).type >>> 0);
 
 /** 兩個路徑是不是在同一顆硬碟。查不出來要講，不能當成不同顆。 */
 export function diskRelation(a: string, b: string): "same" | "different" | "unknown" {

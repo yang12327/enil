@@ -40,9 +40,14 @@ interface World {
 // ── 假的 login.js ──
 export class NeedsQrLogin extends Error {}
 export const keepAuthToken = async () => {};
+let credentials: any; // 真的也是整個 process 共用一個
 export async function login() {
   const { EventEmitter } = await import("node:events");
   const { appendFileSync, readFileSync } = await import("node:fs");
+  // 跟真的一樣先讀憑證，解不開就在這裡丟錯
+  const { SafeFileStorage } = await import("./storage.js");
+  const { STORAGE_FILE } = await import("./paths.js");
+  await (credentials ??= new SafeFileStorage(STORAGE_FILE)).get("refreshToken");
   let last: World = { messages: [] };
   const world = (): World => { try { last = JSON.parse(readFileSync(WORLD!, "utf8")); } catch { /* 正好在改寫 */ } return last; };
   const log = (s: string) => appendFileSync(`${WORLD}.log`, s + "\n");
@@ -137,16 +142,23 @@ export async function login() {
 
 if (WORLD) {
   if (!import.meta.url.includes("?")) {
+    // 假的系統保管處：ring.json 是 { id: 鑰匙 }，沒有這個檔就是裡面沒有鑰匙
+    const RING = "data:text/javascript," + encodeURIComponent(`import { readFileSync } from "node:fs";
+      export class AsyncEntry {
+        constructor(service, id) { this.id = id; }
+        async getPassword() { try { return JSON.parse(readFileSync(process.env.ENIL_TEST_WORLD + ".ring", "utf8"))[this.id]; } catch { return null; } }
+      }`);
     registerHooks({
-      resolve: (spec, ctx, next) => spec === "./login.js" ? { url: `${SELF}?fake`, shortCircuit: true, format: "module" } : next(spec, ctx),
+      resolve: (spec, ctx, next) => spec === "./login.js" ? { url: `${SELF}?fake`, shortCircuit: true, format: "module" }
+        : spec === "@napi-rs/keyring" ? { url: RING, shortCircuit: true, format: "module" } : next(spec, ctx),
     });
     // 大頭貼的 CDN
     const { appendFileSync } = await import("node:fs");
     globalThis.fetch = async () => { appendFileSync(`${WORLD}.log`, "cdn\n"); return new Response("圖"); };
-    // 一分鐘一次的對帳、十秒一次的社群、兩頁之間的一秒，都縮短
+    // 一分鐘一次的對帳、十秒一次的社群、兩頁之間的一秒、等鑰匙的重試，都縮短
     const { setInterval: every, setTimeout: after } = globalThis;
     globalThis.setInterval = ((f: () => void, ms: number) => every(f, ms === 60_000 ? 250 : ms === 10_000 ? 1_000 : ms)) as typeof setInterval;
-    globalThis.setTimeout = ((f: () => void, ms: number) => after(f, ms === 1_000 ? 5 : ms)) as typeof setTimeout;
+    globalThis.setTimeout = ((f: () => void, ms: number) => after(f, ms === 1_000 ? 5 : ms >= 10_000 && ms <= 5 * 60_000 ? 200 : ms)) as typeof setTimeout;
   }
 } else {
   await test();
@@ -156,8 +168,9 @@ if (WORLD) {
 async function test() {
   const assert = (await import("node:assert")).default;
   const { spawn } = await import("node:child_process");
-  const { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } = await import("node:fs");
+  const { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } = await import("node:fs");
   const { connect } = await import("node:net");
+  const { newKey, vaultOf, wrapKey, keyId } = await import("./vault-format.js");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
   const HOUR = 3600_000;
@@ -172,7 +185,7 @@ async function test() {
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
   /** 一個假帳號：伺服器上有什麼、關機前收到過什麼、誰是 VIP。 */
-  function account(world: World, received: M[], vip: number[] = []) {
+  function account(world: World, received: M[], vip: number[] = [], store?: "keyring") {
     const dir = mkdtempSync(join(tmpdir(), "enil-daemon-"));
     const at = (f: string) => join(dir, f);
     const put = (w: World) => {
@@ -180,16 +193,35 @@ async function test() {
       for (let i = 0; ; i++) try { return renameSync(at("w.tmp"), at("world.json")); } catch (err) { if (i > 50) throw err; } // Windows：正被讀著
     };
     put(world);
-    writeFileSync(at("archive.jsonl"), received.map((m) => JSON.stringify({ id: m.id, chat: m.chat, from: "u", fromName: "人", text: m.text, time: m.time, contentType: "NONE" }) + "\n").join(""));
+    const key = newKey();
+    const vault = vaultOf(key);
+    const id = `test-${keyId(key)}`;
+    const ring = (on: boolean) => on ? writeFileSync(at("world.json.ring"), JSON.stringify({ [id]: key.toString("base64") })) : rmSync(at("world.json.ring"), { force: true });
+    const config = (x: object) => writeFileSync(at("vault.json"), JSON.stringify({ v: 1, id, kid: keyId(key), on: true, ...x }));
+    if (store) { config({ store }); ring(true); }
+    const sealed = (s: string) => store ? vault.seal("archive", s) : s;
+    writeFileSync(at("archive.jsonl"), received.map((m) => sealed(JSON.stringify({ id: m.id, chat: m.chat, from: "u", fromName: "人", text: m.text, time: m.time, contentType: "NONE" })) + "\n").join(""));
+    // 系統通知換成假的：記下內容，不要真的跳出來
+    const tools = at("tools");
+    mkdirSync(tools);
+    for (const name of ["notify-send", "osascript"]) writeFileSync(join(tools, name), `#!/bin/sh\necho "$@" >> "${at("world.json.alerts")}"\n`, { mode: 0o755 });
     writeFileSync(at("vip"), vip.map(c).join("\n") + "\n");
     writeFileSync(at("overlay-ok"), ""); // 當成有彈窗在畫，不要真的跳系統通知
     let p: ReturnType<typeof spawn> | undefined;
     let out = "";
     const a = {
-      dir, at, put,
+      dir, at, put, ring, vault,
+      /** 改成用開機密碼保管鑰匙。 */
+      usePassphrase: async () => config({ store: "passphrase", wrapped: await wrapKey(PASS, key, `enil-vault 1 ${id} ${keyId(key)}`) }),
+      /** 資料檔的內容，用來證明沒被動過。 */
+      files: () => ["archive.jsonl", "storage.json", "state.enc", "catchup.json"].map((f) => existsSync(at(f)) ? readFileSync(at(f), "utf8") : undefined),
+      out: () => out,
+      alerts: () => existsSync(at("world.json.alerts")) ? readFileSync(at("world.json.alerts"), "utf8") : "",
+      /** 狀態目錄裡含有這段文字的檔案（不算假伺服器自己的）。 */
+      leaks: (text: string) => (readdirSync(dir, { recursive: true }) as string[]).filter((f) => !f.startsWith("world.json") && lstatSync(at(f)).isFile() && readFileSync(at(f)).includes(text)),
       start() {
         p = spawn(process.execPath, ["--import", "tsx", "--import", SELF, "daemon.ts"], {
-          cwd: import.meta.dirname, env: { ...process.env, ENIL_STATE_DIR: dir, ENIL_TEST_WORLD: at("world.json"), NODE_NO_WARNINGS: "1" },
+          cwd: import.meta.dirname, env: { ...process.env, ENIL_STATE_DIR: dir, ENIL_TEST_WORLD: at("world.json"), NODE_NO_WARNINGS: "1", PATH: tools, Path: undefined },
         });
         for (const s of [p.stdout!, p.stderr!]) s.on("data", (d) => out += d);
       },
@@ -200,21 +232,26 @@ async function test() {
         p.kill("SIGKILL");
         await gone;
       },
-      archive: () => readFileSync(at("archive.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as M),
+      archive: () => readFileSync(at("archive.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(store ? vault.open("archive", l) : l) as M),
       ids: () => a.archive().map((m) => m.id),
       log: () => existsSync(at("world.json.log")) ? readFileSync(at("world.json.log"), "utf8").split("\n").filter(Boolean) : [],
-      /** 照 socket 的契約問一次。 */
-      ask: (req: object, whole = false) => new Promise<any>((resolve, reject) => {
+      /** 照 socket 的契約問一次，回整個回應。 */
+      request: (req: object) => new Promise<any>((resolve, reject) => {
         let buf = "";
         const s = connect(/👂 (.+)/.exec(out)![1].trim(), () => s.write(JSON.stringify(req) + "\n"));
         s.on("error", reject).on("data", (d) => {
           buf += d;
           if (!buf.includes("\n")) return;
           s.destroy();
-          const r = JSON.parse(buf);
-          if (r.ok) resolve(whole ? r : r.data); else reject(new Error(r.error));
+          resolve(JSON.parse(buf));
         });
       }),
+      /** 只要內容，失敗就丟錯。 */
+      async ask(req: object) {
+        const r = await a.request(req);
+        if (!r.ok) throw new Error(r.error);
+        return r.data;
+      },
       /** 開一條訂閱，收到的事件都放進回傳的陣列。 */
       subscribe() {
         const events: { event: string; data: any }[] = [];
@@ -235,6 +272,7 @@ async function test() {
     };
     return a;
   }
+  const PASS = "開機用的 假密碼 甲乙丙丁";
   type Account = ReturnType<typeof account>;
   const failed: string[] = [];
   async function check(name: string, a: Account, run: () => Promise<void>) {
@@ -708,17 +746,45 @@ async function test() {
       writeFileSync(f, readFileSync(f, "utf8").replace('"text":"舊7"', '"text":舊7'));
       await up(a);
       const missing = [{ import: done.id, error: "第 8 則壞了" }];
-      const page = await a.ask({ cmd: "history", chat: u, count: 50 }, true);
+      const page = await a.request({ cmd: "history", chat: u, count: 50 });
       assert.deepEqual([page.data.map((m: any) => m.text), page.missingImports], [["伺服器0", "伺服器1", "伺服器2"], missing]);
-      const hit = await a.ask({ cmd: "search", query: "伺服器1" }, true);
+      const hit = await a.request({ cmd: "search", query: "伺服器1" });
       assert.deepEqual([hit.data.total, hit.missingImports], [1, missing]);
-      assert.equal((await a.ask({ cmd: "search", query: "伺服器1", chat: c(9) }, true)).missingImports, undefined);
-      assert.equal((await a.ask({ cmd: "squareRead", chat: "m1" }, true)).missingImports, undefined);
+      assert.equal((await a.request({ cmd: "search", query: "伺服器1", chat: c(9) })).missingImports, undefined);
+      assert.equal((await a.request({ cmd: "squareRead", chat: "m1" })).missingImports, undefined);
       writeFileSync(f, readFileSync(f, "utf8").replace('"text":舊7', '"text":"舊7"'));
       await a.ask({ cmd: "importRemove", import: done.id });
       await a.ask({ cmd: "importRestore", import: done.id });
       assert.equal((await pages()).length, whole.length);
       assert.deepEqual(readFileSync(a.at("archive.jsonl")), saved);
+    });
+  }
+  {
+    const u = people(3);
+    const had = msg(1, now - HOUR, { chat: u });
+    const a = account({ messages: [had] }, [had], [], "keyring");
+    const texts = Array.from({ length: 12 }, (_, i) => `匯入的假話${i}`);
+    const path = a.at("世界.txt");
+    await check("加密開著時匯入：搜尋、翻頁、撤回、放回、重開都正常，搜不到內容、人名、聊天室", a, async () => {
+      writeFileSync(path, exported(texts.map((text, i) => ({ time: now - 30 * HOUR + i * 60_000, name: i % 2 ? "秘密人" : "我", text }))).replace("與人的", "秘密群的"));
+      await up(a);
+      const done = await a.ask({ cmd: "importRun", path, chat: u, me: "我" });
+      rmSync(path);
+      const total = async () => (await a.ask({ cmd: "search", query: "匯入的假話" })).total;
+      const page = async () => (await a.ask({ cmd: "history", chat: u, count: 20 })).map((m: M) => m.text);
+      const all = [...texts, had.text];
+      const clean = () => { for (const text of ["匯入的假話", "秘密人", "秘密群", "世界.txt"]) assert.deepEqual(a.leaks(text), [], text); };
+      assert.deepEqual([await total(), await page()], [12, all]);
+      clean();
+      await a.ask({ cmd: "importRemove", import: done.id });
+      assert.deepEqual([await total(), await page()], [0, [had.text]]);
+      clean();
+      await a.ask({ cmd: "importRestore", import: done.id });
+      await a.stop();
+      await up(a);
+      assert.deepEqual([await total(), await page()], [12, all]);
+      assert.deepEqual((await a.ask({ cmd: "imports" })).map((x: any) => [x.id, x.chatName]), [[done.id, "秘密群"]]);
+      clean();
     });
   }
   {
@@ -774,6 +840,143 @@ async function test() {
         for (const x of now_) { await a.ask({ cmd: "importRemove", import: x.id }); await a.ask({ cmd: "importDelete", import: x.id }); }
       }
       console.log("　　　強制結束後：", kept.has(0) ? "有沒匯入的" : "", kept.has(1) ? "有全部匯入的" : "");
+    });
+  }
+
+  // ── 加密開著 ──
+  {
+    const had = msg(1, last);
+    const gone = span(1, last + HOUR, now - HOUR, 30);
+    const fresh = msg(1, now);
+    const square = { ...msg(1, last), chat: "m" + "1".repeat(32) };
+    const world = { messages: [had, ...gone] };
+    const plain = account(world, [had, square], [1]);
+    const a = account(world, [had, square], [1], "keyring");
+    await check("加密開著：每個指令的結果跟沒開時一樣，狀態目錄搜不到內容", a, async () => {
+      try {
+        const results = [];
+        for (const x of [plain, a]) {
+          x.start();
+          await x.until("補齊", () => x.ids().length >= 32);
+          x.put({ messages: [had, ...gone, fresh] });
+          await x.until("推送來的那則", () => x.ids().includes(fresh.id));
+          await x.rounds(2);
+          const replies: any = {};
+          for (const req of [{ cmd: "state" }, { cmd: "chats" }, { cmd: "search", query: "假訊息" }, { cmd: "archive" }, { cmd: "history", chat: c(1), count: 60 }, { cmd: "squareChats" }, { cmd: "squareRead", chat: square.chat }, { cmd: "vip" }]) {
+            const r = await x.request(req);
+            assert(r.ok, JSON.stringify(r));
+            replies[req.cmd] = r.data;
+          }
+          replies.archive.lines.sort(); // 補抓與推送的先後每次不同
+          results.push({ ...replies, state: { ...replies.state, updatedAt: 0, vault: 0 } });
+        }
+        assert.deepEqual(results[1], results[0]);
+        assert((await a.request({ cmd: "state" })).data.vault.status === "ok");
+        for (const text of ["假訊息", "群1"]) {
+          assert.deepEqual(a.leaks(text), []);
+          assert(plain.leaks(text).length > 0); // 證明上面那行真的找得到東西
+        }
+        // 沒有記憶體檔案系統：畫彈窗的程式看不到內容，所以一定發系統通知，內容完整
+        if (!lstatSync(a.at("state.json")).isSymbolicLink()) {
+          if (process.platform === "win32") assert.match(a.out(), /VIP 提醒發不出去/);
+          else await a.until("通知", () => a.alerts().includes(fresh.text));
+        } else assert.equal(a.alerts(), "");
+      } finally { await plain.stop(); rmSync(plain.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+    });
+  }
+  {
+    const had = msg(1, last);
+    const gone = span(1, last + HOUR, now - HOUR, 20);
+    const a = account({ messages: [had, ...gone] }, [had], [], "keyring");
+    await check("拿不到鑰匙：不登入、檔案不變、指令說明原因；拿到後自動登入並補抓，提醒還在", a, async () => {
+      writeFileSync(a.at("state.enc"), a.vault.seal("state", JSON.stringify([{ id: had.id, chat: c(1), name: "群1", from: "人", text: had.text, time: had.time }])));
+      writeFileSync(a.at("storage.json"), a.vault.seal("storage", "{}"));
+      const before = a.files();
+      a.ring(false);
+      a.start();
+      await a.until("說明原因", () => /再試/.test(a.out()) && /沒有 enil 的鑰匙/.test(a.state().login?.error ?? ""));
+      await sleep(1_000); // 重試過幾次
+      const s = (await a.request({ cmd: "state" })).data;
+      assert.deepEqual([s.login.status, s.vault.status, s.login.qrPng], ["idle", "missing", undefined]);
+      for (const cmd of ["search", "archive", "history", "login", "send", "importPreview", "importRun", "imports", "importRemove", "importRestore", "importDelete", "importEdit", "importedChats"]) {
+        const r = await a.request({ cmd, query: "x", chat: c(1) });
+        assert.deepEqual([r.ok, r.code], [false, "vault-missing"], cmd);
+      }
+      assert.match((await a.request({ cmd: "unlock", passphrase: PASS })).error, /不用解鎖/);
+      const follow = await a.request({ cmd: "archive", follow: true });
+      assert.deepEqual([follow.ok, follow.code], [false, "vault-missing"]);
+      assert.deepEqual(a.log(), [], "沒有鑰匙卻登入了");
+      assert.deepEqual(a.files(), before);
+      a.ring(true);
+      await a.until("補齊", () => a.ids().length >= 21);
+      assert.equal((await a.request({ cmd: "state" })).data.vip[0].id, had.id);
+    });
+  }
+  {
+    const all = span(1, last, now - HOUR, 3);
+    const a = account({ messages: all }, all, [], "keyring");
+    await check("用開機密碼：打錯不解鎖，打對就登入；重開要不要再輸入看有沒有記憶體檔案系統", a, async () => {
+      await a.usePassphrase();
+      a.start();
+      await a.until("要密碼", () => a.state().vault?.status === "need-passphrase");
+      assert.match(a.state().login.error, /unlock/);
+      const wrong = await a.request({ cmd: "unlock", passphrase: "打錯的密碼" });
+      assert.equal(wrong.ok, false);
+      assert.deepEqual(a.log(), []);
+      const right = await a.request({ cmd: "unlock", passphrase: PASS });
+      assert(right.ok, right.error);
+      await a.until("登入", () => a.state().login?.status === "ok");
+      await a.stop();
+      a.start();
+      const expected = right.data.remembered ? "ok" : "need-passphrase";
+      await a.until("重開後的狀態", () => a.state().vault?.status === expected && a.state().login?.status === (right.data.remembered ? "ok" : "idle"));
+      assert(!a.out().includes(PASS));
+      assert.deepEqual(a.leaks(PASS), []);
+    });
+  }
+
+  {
+    const had = msg(1, last);
+    const a = account({ messages: [had] }, [had], [], "keyring");
+    await check("憑證是別把鑰匙加密的：說出原因，按登入也一樣，原檔不變", a, async () => {
+      writeFileSync(a.at("storage.json"), vaultOf(newKey()).seal("storage", "{}"));
+      const before = readFileSync(a.at("storage.json"), "utf8");
+      const why = /storage\.json）打不開.*另一把鑰匙/;
+      a.start();
+      await a.until("說明原因", () => a.state().login?.status === "idle" && why.test(a.state().login.error ?? ""));
+      await a.ask({ cmd: "login" });
+      await a.until("按登入後", () => a.state().login?.status === "error" && why.test(a.state().login.error));
+      assert.deepEqual(a.log(), []);
+      assert.equal(readFileSync(a.at("storage.json"), "utf8"), before);
+      assert.match((await a.request({ cmd: "unlock", passphrase: PASS })).error, /不用解鎖/);
+      // 照提示走：停掉、移走、重新啟動、按登入
+      assert.match(a.state().login.error, /停掉 daemon、把這個檔移走、重新啟動，再按登入$/);
+      await a.stop();
+      renameSync(a.at("storage.json"), a.at("storage.json.old"));
+      a.start();
+      await a.until("重新啟動", () => a.out().split("👂").length > 2);
+      await a.ask({ cmd: "login" });
+      await a.until("登入", () => a.state().login?.status === "ok");
+    });
+  }
+  {
+    const all = [msg(1, last), msg(2, last)];
+    const a = account({ messages: all }, all, [2], "keyring");
+    await check("未讀提醒暫時讀不到：不蓋掉，讀得到後跟新的合在一起", a, async () => {
+      const old = a.vault.seal("state", JSON.stringify([{ id: all[0].id, chat: c(1), name: "群1", from: "人", text: "舊提醒", time: last }]));
+      mkdirSync(a.at("state.enc")); // 同名目錄：讀不了
+      a.start();
+      await a.until("登入", () => a.state().login?.status === "ok");
+      const fresh = msg(2, now);
+      a.put({ messages: [...all, fresh] });
+      await a.until("新提醒", () => a.ids().includes(fresh.id));
+      await a.rounds(2);
+      assert(lstatSync(a.at("state.enc")).isDirectory());
+      rmSync(a.at("state.enc"), { recursive: true });
+      writeFileSync(a.at("state.enc"), old);
+      const saved = () => { try { return JSON.parse(a.vault.open("state", readFileSync(a.at("state.enc"), "utf8"))).map((v: M) => v.id).join(); } catch { return ""; } };
+      await a.until("合在一起存回去", () => saved() === [all[0].id, fresh.id].join());
+      assert.deepEqual((await a.ask({ cmd: "state" })).vip.map((v: M) => v.id), [all[0].id, fresh.id]);
     });
   }
 
