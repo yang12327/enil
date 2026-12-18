@@ -11,7 +11,7 @@ import { batchLeftovers } from "./archive.js";
 import { ARCHIVE_FILE, IS_WINDOWS, replaceFile, STATE_DIR, STATE_FILE } from "./paths.js";
 import { movableVip, plainState, putFile, VIP_FILE } from "./state-file.js";
 import { anySealed, backupState, DATA_FILES, IMPORT_DIRS, importFiles, scanSealed, sealedRows, stillNeeded } from "./vault-backup.js";
-import { keyId, newKey, vaultOf, type Purpose, type Vault } from "./vault-format.js";
+import { keyId, newKey, tornSeal, vaultOf, type Purpose, type Vault } from "./vault-format.js";
 import { forget, holding, isSealed, memoryFile, memoryKey, openVault, refetch } from "./vault.js";
 import { dropKey, loadKey, oldOf, readKeyFile, readVault, saveKey, updateVault, VaultError, withVaultLock, writeVault, type StoreName, type StoreOpts, type VaultConfig } from "./vault-store.js";
 
@@ -69,7 +69,7 @@ async function convert(purpose: Purpose, path: string, on: Mode, count: boolean)
     const after = before.map((row) => {
       const next = turn(vault, purpose, row, on);
       if (next !== undefined) result.changed++;
-      else if (typeof on === "object" ? row && kidOf(row) !== vault.kid : row && (isSealed(row) !== on || (count && !opens(vault, purpose, row)))) result.kept++;
+      else if (typeof on === "object" ? row && (kidOf(row) !== vault.kid || tornSeal(row)) : row && (isSealed(row) !== on || (count && !opens(vault, purpose, row)))) result.kept++;
       return next ?? row;
     });
     if (!result.changed) return result;
