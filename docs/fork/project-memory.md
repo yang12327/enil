@@ -136,6 +136,7 @@
 
 ## 沒有桌面的 Linux（2026-12-18，D4L）
 
+- #18 已合進 develop（7c3174d），Linux 的 enable 不再標「測試中」。
 - `enable`、`move`、`import-key` 接受 `--store systemd`，先看 systemd 256 以上且 `/run/systemd/io.systemd.Credentials` 在；不夠就說明原因與替代做法並停住（`vault-cli.ts` 的 `systemdOrSay()`）。原本的「測試中」擋法（`notReady`）已拿掉。
 - 250～255 用 `enil-system.service`（`User=`＋`LoadCredentialEncrypted`＋`RuntimeDirectory=enil`），鑰匙走 `--store file`。資料還在那個人的 `~/.local/state/enil`。
   `enable` 遇到 250～255 指定 systemd、或還沒有鑰匙檔就選 file 時，依序印出要 sudo 的步驟並停住（`systemServiceSteps()`），開啟成功後印剩下的；enil 不提權。
