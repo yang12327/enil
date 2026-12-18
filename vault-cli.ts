@@ -187,10 +187,13 @@ const TUTORIAL_KEY = "/dev/shm/enil-key";
  * from：已經做完前幾步時從第幾步開始印（enable 成功後從加密交付開始）。
  * key：實際的鑰匙檔。不是教學暫存檔時用它交付，不叫人刪（那是使用者自己的檔）。
  */
+/** 變成 shell 的一個參數：整個用單引號包起來，裡面的單引號寫成 '\''。 */
+const shellArg = (s: string) => `'${s.replaceAll("'", `'\\''`)}'`;
+
 function systemServiceSteps(from = 1, key = TUTORIAL_KEY): string {
   const repo = import.meta.dirname, user = userInfo().username;
   const tutorial = key === TUTORIAL_KEY;
-  const encrypt = `sudo mkdir -p -m 700 /etc/credstore.encrypted && sudo systemd-creds encrypt --name=enil-key ${key} /etc/credstore.encrypted/enil-key`;
+  const encrypt = `sudo mkdir -p -m 700 /etc/credstore.encrypted && sudo systemd-creds encrypt --name=enil-key ${tutorial ? key : shellArg(key)} /etc/credstore.encrypted/enil-key`;
   const steps = [
     ["準備鑰匙（放在關機就消失的地方；已經有這個檔會失敗，可能是上次還沒交付，先確認做到第幾步，不要刪掉重來）", `(set -o noclobber; umask 077; head -c 32 /dev/urandom | base64 > ${TUTORIAL_KEY})`],
     ["開啟加密（先停掉 daemon）", `ENIL_KEY_FILE=${TUTORIAL_KEY} npx tsx vault-cli.ts enable --store file`],
@@ -366,7 +369,7 @@ async function runEnable(flag?: string, acceptSameDisk = false) {
     if (keyPath && !existsSync(keyPath)) throw new Error(`ENIL_KEY_FILE 指到的檔不存在：${keyPath}。沒有更動任何檔案`);
     if (systemServiceRange(host) && !host.keyFile) throw new Error(`還沒有鑰匙檔，沒有更動任何檔案。\n${systemServiceSteps()}`);
   };
-  if (store === "systemd") systemdOrSay(host, true);
+  if (store === "systemd") systemdOrSay(host, !old); // 已經有設定的只是補轉，不給第一次的教學
   fileNotReady();
 
   console.log(AFFECTED);

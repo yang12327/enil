@@ -5,7 +5,7 @@
 import fs from "node:fs";
 import { registerHooks, syncBuiltinESMExports } from "node:module";
 import assert from "node:assert";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
@@ -1185,7 +1185,10 @@ async function test() {
           inOrder(on.text, 2);
           assert.doesNotMatch(on.text, /1\. 準備鑰匙/);
           const deliver = /3\. .*\n(.*)/.exec(on.text)![1];
-          assert.match(deliver, new RegExp(`systemd-creds encrypt --name=enil-key ${key} /etc/credstore\\.encrypted/enil-key`));
+          // 交給真的 sh 解析：sudo 換成印出參數的函式，來源要是一個參數、而且等於原路徑
+          const run = deliver.slice(deliver.indexOf("sudo systemd-creds")).replace(/ && rm .*$/, "");
+          const args = execFileSync("sh", ["-c", `sudo() { printf '%s\\0' "$@"; }; ${run}`], { encoding: "utf8" }).split("\0").slice(0, -1);
+          assert.deepEqual(args, ["systemd-creds", "encrypt", "--name=enil-key", key, "/etc/credstore.encrypted/enil-key"], deliver);
           return { b, deliver };
         } finally { rmSync(key, { force: true }); }
       };
@@ -1194,6 +1197,12 @@ async function test() {
         const { deliver } = await enableWith("/dev/shm/enil-key");
         assert.match(deliver, /&& rm \/dev\/shm\/enil-key$/);
       });
+      for (const [what, name] of [["含空格", "enil test key"], ["含單引號", "enil's key"]]) {
+        await check(`systemd 255：自訂鑰匙檔的路徑${what}，交付指令還是同一個參數`, async () => {
+          const { deliver } = await enableWith(join("/dev/shm", `${name}-${process.pid}`));
+          assert.doesNotMatch(deliver, /rm /);
+        });
+      }
       await check("systemd 255：用自訂的鑰匙檔開啟，交付那個檔、不叫人刪；之後 move、import-key 到 systemd 不給六步", async () => {
         const key = join("/dev/shm", `enil-test-key-${process.pid}`);
         const { b, deliver } = await enableWith(key);
