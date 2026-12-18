@@ -252,7 +252,8 @@ async function test() {
       /** 照 socket 的契約問一次，回整個回應。 */
       request: (req: object) => new Promise<any>((resolve, reject) => {
         let buf = "";
-        dial(JSON.stringify(req)).then((s) => s.on("error", reject).on("data", (d) => {
+        // daemon 沒回就關掉（例如當掉）：馬上失敗並附上它的輸出，不要一直等到 CI 逾時
+        dial(JSON.stringify(req)).then((s) => s.on("error", reject).on("close", () => reject(new Error(`連線斷了，沒有回應：${JSON.stringify(req).slice(0, 80)}\n${out}`))).on("data", (d) => {
           buf += d;
           if (!buf.includes("\n")) return;
           s.destroy();
