@@ -107,10 +107,9 @@
 - 會改檔案的指令都占住 daemon 的 socket（`withoutDaemon()`）。
 - D4 分三個 PR：一、讀寫與解鎖；二、開啟、關閉、狀態、清理與遷移；三、換鑰匙、換保管處、上鎖、重設（都已做）。
 - `vault.json` 新欄位：`old`（換鑰匙還沒做完時舊的那把）、`retired`、`drop`（保管處裡等著刪的舊鑰匙）。沒用到這幾個指令的不會出現。
-- `move` 不提供 `file`（鑰匙檔由外面給，enil 寫不了）與 `systemd`（D4L）。`rotate` 不提供 `file`：要先 `move` 走。
+- `move` 不提供 `file`（鑰匙檔由外面給，enil 寫不了）。`rotate` 不提供 `file`：要先 `move` 走。
 - `reset` 只改名、不建新鑰匙，之後由人執行 `enable`。規劃書寫的是「新鑰匙重新開始」，拆成兩步是為了重用 `enable` 的確認與備份流程。
 - `lock` 只對 `passphrase` 有用；daemon 清掉鑰匙後 `exit(1)`，靠 systemd 重開。Windows 沒有服務管理員時它就停了。
-- `enable` 不提供 systemd（不管哪一版），沒有桌面的 Linux 沒指定 `--store` 就停住。D4L 做完要改 `vault-cli.ts` 的 `notReady`。
 - 匯入的批次也留明文備份（規劃第 2 節共用規則 0）。只比訊息行，撤回的到 removed/ 找。使用者真正刪掉一批時，它的備份要一起刪，等 #11 合併時接上。
 - 中斷留下的暫存檔只認自己取的名字（`vault-migrate.ts` 的 `OWN_TMP`、`IMPORT_TMP`），完全相符才刪。
 - 互斥：Unix 的舊 socket 要在 `sock.lock` 裡確認沒人聽才刪，不然兩個程式會各刪各的。
@@ -120,7 +119,7 @@
 - 掃描時有檔案讀不了：沒有 `vault.json` 就只擋那一個檔的寫入（寫之前再看一次），其他照常；有 `vault.json` 就停住等。
 - 執行中的鑰匙在 `vault.ts`，載入時先看 `vault.json`：忘了叫 `openVault()` 的程式會報錯，不會寫成明文。
   關著但有加密過的內容時一樣會去拿鑰匙，寫入用明文（關閉做到一半就是這個狀態）。
-- 記憶體檔案只在 Linux 的 `/run/user/<uid>` 底下，確認是 tmpfs 且只有自己進得去才用。systemd 系統服務沒有這個資料夾，D4L 再處理。
+- 記憶體檔案只在 Linux 的 `/run/user/<uid>` 底下，確認是 tmpfs 且只有自己進得去才用。systemd 系統服務（250～255 的做法）通常沒有這個資料夾，`state.json` 只剩外殼，靠系統通知。
 - daemon 等鑰匙最多擋住啟動 5 秒，之後邊等邊服務，10 秒到 5 分鐘重試一次。
 - 同意「同一顆硬碟」存在 `vault.json` 的 `acceptSameDisk`，只對 `file` 有效。
 
@@ -134,6 +133,15 @@
   - 「沒換、原樣留著」要算所有沒換到的行，包括截斷的密文（含新鑰匙編號的）與明文殘行。
   - 測試：CLI 被強制結束會在 POSIX 留 `sock.lock`，比對資料夾要用全名排除鎖檔。
 - 只在 Windows 實測；systemd 自動重開、Linux／macOS 的上鎖沒有人實際操作過。
+
+## 沒有桌面的 Linux（2026-12-18，D4L）
+
+- `enable`、`move`、`import-key` 接受 `--store systemd`，先看 systemd 256 以上且 `/run/systemd/io.systemd.Credentials` 在；不夠就說明原因與替代做法並停住（`vault-cli.ts` 的 `systemdOrSay()`）。原本的「測試中」擋法（`notReady`）已拿掉。
+- 250～255 用 `enil-system.service`（`User=`＋`LoadCredentialEncrypted`），鑰匙走 `--store file`。資料還在那個人的 `~/.local/state/enil`。
+- `moveKey` 搬到 systemd 時，上次存好沒寫設定的同 id 憑證讀得出同一把就沿用，不會因為同名卡住。
+- CI（只在 fork）：`.github/linux/` 的 `inside.sh` 是情境步驟，`container.sh`（docker 裡跑完整 systemd，重開機＝整個容器重啟）、`host.sh`（runner 本機）、`vm.sh`（UEFI＋swtpm 的雲端映像 VM，真的重開機與換 TPM）、`vault.exp` 替指令回答提問。
+- 踩過的坑：docker 裡的 systemd 交不進 `/run/credentials`（255 是空的、252 權限不對），系統服務只能在主機或 VM 測；SeaBIOS 的 VM 看 TPM 是 partial，要 UEFI；systemd 256 起 linger 的 user manager 在 `loginctl` 算一個 manager 類 session；服務的 PATH 會被 `bash -l` 重設，模擬 systemd 沒準備好要換掉指令本身；qemu 結束會刪 pid 檔。
+- 沒測到：Debian 12（252）的系統服務（容器不行，沒另開 VM）；「systemd 還沒準備好」是用換掉的指令模擬，沒有真的停掉 systemd 的服務。
 
 ## 網頁匯出金鑰備份（2026-12-18）
 

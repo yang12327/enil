@@ -2,6 +2,12 @@
 
 新的放上面。
 
+## 2026-12-18　沒有桌面的 Linux
+
+- 程式 commit 可送回主倉庫（`.github/` 底下的不送）。`vault-cli.ts` 的 `enable`、`move`、`import-key` 接受 `--store systemd`；新增 `enil-system.service`；README 加完整步驟（含 linger）。
+- 有桌面、Windows、macOS、沒開加密的人沒有變化；原本 `--store systemd` 一律停住，現在 systemd 夠新才放行，不夠一樣停住並說明。
+- 驗證：GitHub Actions 上的 Ubuntu 26.04／24.04／22.04、Debian 13 容器、沒有 systemd 的容器，以及有模擬 TPM 的 VM（真的重開機、換 TPM 後用備份救回）。沒有登入 LINE，資料都是假的。
+
 ## 2026-12-18　網頁匯出金鑰備份
 
 - 審查與 QA 後合進 develop（#17，cbd3862）：確認時直接比對截止時間；回報順序顛倒時留較新的備份日期。
