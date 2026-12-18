@@ -623,7 +623,9 @@ async function test() {
           rmSync(t.at("vault.json"));
           writeFileSync(`${t.dir}.ring`, "{}");
         }
-        const before = Object.values(snapshot(t)).sort();
+        // 用原名對內容；vault.lock 與被強制結束時 SQLite 留下的 journal 不算
+        const named = (b: Box) => Object.fromEntries(Object.entries(snapshot(b)).filter(([g]) => !basename(g).startsWith("vault.lock")).map(([g, d]) => [g.slice(b.dir.length).replace(/\.locked-[\d-]+$/, ""), d]));
+        const before = named(t);
         let killedAfterSave = false;
         await eachStep(() => copy(t), async (b, at) => (await cli(b, ["reset"], [[/輸入 reset 繼續/, "reset"]], { ENIL_TEST_KILL_AT: String(at) })).code !== 0, async (b, killed) => {
           if (killed) {
@@ -636,7 +638,7 @@ async function test() {
           assert(!existsSync(b.at("reset.json")), "進度沒清掉");
           const names = all(b).map((f) => basename(f));
           assert.deepEqual(names.filter((n) => /\.locked-[\d-]+-\d+$/.test(n) && !/\.locked-\d{4}-\d\d-\d\d$/.test(n)), [], "同一個檔改名兩次");
-          assert.deepEqual(Object.values(snapshot(b)).sort(), before, "內容不一樣");
+          assert.deepEqual(named(b), before, "內容不一樣");
           for (const f of FILES) assert(!existsSync(b.at(f)), `${f} 沒改名`);
           const later = await cli(b, ["reset"]);
           assert.equal(later.code, 1, later.text);
