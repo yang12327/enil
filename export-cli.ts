@@ -2,7 +2,7 @@
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve as absolute } from "node:path";
 import { parseArgs } from "node:util";
-import { backupFile, backupHeadOf, fileNameOf, readBackup, toLineTxt } from "./export.js";
+import { backupHeadOf, fileNameOf, makeBackup, readBackup, toLineTxt } from "./export.js";
 import type { Msg } from "./line.js";
 import { expandHome } from "./paths.js";
 import { checkPassphrase } from "./vault-format.js";
@@ -115,7 +115,7 @@ export async function runExportCommand(cmd: "export" | "backup" | "restore", res
       checkPassphrase(passphrase, await prompt("再輸入一次：", true));
     }
     const { meta, content } = await data(ask, { cmd: "exportBackup", chat });
-    const text = await backupFile(meta, content, passphrase); // 跟網頁下載的是同一段
+    const text = await makeBackup(meta, content, passphrase); // 跟網頁下載的是同一段
     if (!passphrase) console.error(PLAIN);
     writeNew(target, text);
     try {

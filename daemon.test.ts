@@ -1022,10 +1022,12 @@ async function test() {
       const { readBackup } = await import("./export.js");
       const { runExportCommand } = await import("./export-cli.js");
       const back = await readBackup(file.toString("utf8"), PASS);
-      (await import("./vault-format.js")).setRandomForTest(seeded("web"));
+      const { setRandomForTest } = await import("./vault-format.js");
       const cliFile = join(a.dir, "..", `${Math.random()}.enilbackup`);
-      const code = await runExportCommand("backup", ["--all", cliFile], async () => ({ ok: true, data: { meta: back.meta, content: back.content } }), async () => PASS);
-      (await import("./vault-format.js")).setRandomForTest();
+      let code: number;
+      setRandomForTest(seeded("web"));
+      try { code = await runExportCommand("backup", ["--all", cliFile], async () => ({ ok: true, data: { meta: back.meta, content: back.content } }), async () => PASS); }
+      finally { setRandomForTest(); }
       assert.equal(code, 0);
       assert.ok(readFileSync(cliFile).equals(file), "網頁下載的跟 CLI 寫的檔一樣");
       rmSync(cliFile);
