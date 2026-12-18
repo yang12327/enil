@@ -174,6 +174,8 @@ linejs 只把新訊息（`message`）和編輯（`message:edit`）包成事件�
   備份前與還原前共用 `checkContent()`：備份得出來就要還原得了，所以有讀不了的就停下，大小上限也是同一個。
 - 網頁傳來的檔（`import-upload.ts`）只放記憶體，不寫暫存檔：那是明文的對話。收齊後跟指令走同一個 `plan()`。
   不能拿 `sendData` 那條：它收完一定會傳給某個聊天室。
+- 網頁要下載的匯出檔（`export-download.ts`）也只放記憶體。格式只在 `export.ts` 一份（`makeBackup()`），CLI 寫檔和網頁下載共用，
+  網頁與 gateway 不另外做格式。後開始的匯出取代先開始的（號碼），備份一次只做一份、排隊在讀內容之前。測試要比對兩邊逐位元組相同時，用 `vault-format.ts` 的 `setRandomForTest()` 換掉亂數。
 
 ## 自動化的邊界
 

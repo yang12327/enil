@@ -115,7 +115,7 @@ export async function runExportCommand(cmd: "export" | "backup" | "restore", res
       checkPassphrase(passphrase, await prompt("再輸入一次：", true));
     }
     const { meta, content } = await data(ask, { cmd: "exportBackup", chat });
-    const text = await makeBackup(meta, content, passphrase);
+    const text = await makeBackup(meta, content, passphrase); // 跟網頁下載的是同一段
     if (!passphrase) console.error(PLAIN);
     writeNew(target, text);
     try {

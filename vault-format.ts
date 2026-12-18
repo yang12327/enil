@@ -12,13 +12,18 @@ export type Purpose = (typeof PURPOSES)[number];
 const NONCE = 12;
 const TAG = 16;
 
-export const newKey = (): Buffer => randomBytes(32);
+/** 亂數從這裡拿。只有測試會換掉它，好讓同一份內容做出位元組完全一樣的檔來比對。 */
+let random: (n: number) => Buffer = randomBytes;
+/** 只給測試用：換掉亂數來源，不給就換回來。 */
+export const setRandomForTest = (f?: (n: number) => Buffer) => { random = f ?? randomBytes; };
+
+export const newKey = (): Buffer => random(32);
 
 /** 鑰匙編號：認得出是哪一把，但推不回鑰匙。 */
 export const keyId = (key: Buffer): string => createHash("sha256").update(key).digest("hex").slice(0, 8);
 
 function lock(key: Buffer, aad: string, plain: Buffer): string {
-  const nonce = randomBytes(NONCE);
+  const nonce = random(NONCE);
   const c = createCipheriv("aes-256-gcm", key, nonce, { authTagLength: TAG }).setAAD(Buffer.from(aad));
   return Buffer.concat([nonce, c.update(plain), c.final(), c.getAuthTag()]).toString("base64url");
 }
@@ -129,7 +134,7 @@ const wrapAad = (bind: string, k: Wrapped["kdf"]) => JSON.stringify([bind, k.nam
 /** bind 是要一起綁住的其他欄位，解開時要給一樣的。 */
 export async function wrapKey(passphrase: string, key: Buffer, bind: string): Promise<Wrapped> {
   checkPassphrase(passphrase);
-  const kdf: Wrapped["kdf"] = { name: "scrypt", ...SCRYPT, salt: randomBytes(16).toString("base64url") };
+  const kdf: Wrapped["kdf"] = { name: "scrypt", ...SCRYPT, salt: random(16).toString("base64url") };
   return { kdf, box: lock(await derive(passphrase, kdf), wrapAad(bind, kdf), key) };
 }
 
