@@ -19,8 +19,8 @@ const isMissing = (err: unknown) => (err as NodeJS.ErrnoException).code === "ENO
 const messageOf = (err: unknown) => (err as Error).message;
 
 /** 一個檔轉換的結果。kept：看不懂、原樣留著的行數。error：沒轉成，原檔沒動。 */
-/** undecryptable：有解不開的密文，不是讀寫出錯。 */
-export interface Converted { file: string; changed: number; kept: number; error?: string; undecryptable?: true }
+/** undecryptable：有解不開的密文，不是讀寫出錯。cleanup：設定已經關了，只是最後清理失敗。 */
+export interface Converted { file: string; changed: number; kept: number; error?: string; undecryptable?: true; cleanup?: true }
 const failed = (file: string, error: string): Converted => ({ file, changed: 0, kept: 0, error });
 
 // ------------------------------------------------------------------ 轉一個檔
@@ -216,7 +216,7 @@ export async function turnOff(passphrase?: string): Promise<Converted[]> {
     return [...results, failed(step, messageOf(err))];
   }
   for (const f of [VIP_FILE, memoryFile("state.json")]) {
-    try { if (f) rmSync(f, { force: true }); } catch (err) { results.push(failed(f!, `清理沒完成：${messageOf(err)}`)); }
+    try { if (f) rmSync(f, { force: true }); } catch (err) { results.push({ ...failed(f!, `清理沒完成：${messageOf(err)}`), cleanup: true }); }
   }
   return results;
 }

@@ -265,13 +265,16 @@ async function runDisable() {
   const results = await turnOff(await askBoot(cfg));
   report(results, "解回");
   const errors = results.filter((r) => r.error);
-  if (errors.length && readVault()?.on === false) throw new Error(`加密已經關閉，舊版也讀得到，但清理沒完成：${errors.map((r) => basename(r.file)).join("、")}。可以自己刪掉，或再執行一次 disable`);
+  const rescue = "要救的話：先把移出來的內容放進另一個資料夾，用 ENIL_STATE_DIR 指到那裡，再用那把鑰匙的備份執行 import-key";
+  if (errors.length && errors.every((r) => r.cleanup)) throw new Error(`加密已經關閉，舊版也讀得到，但清理沒完成：${errors.map((r) => basename(r.file)).join("、")}。可以自己刪掉，或再執行一次 disable`);
+  if (errors.length && readVault()?.on === false) throw new Error(`設定已關閉，但以下資料還沒解回：${errors.map((r) => basename(r.file)).join("、")}（行號見上面），原檔都留著。\n` +
+    `排除上面的原因後再執行一次 disable。解不開的可能是別把鑰匙加密的，或是寫到一半斷掉的。\n${rescue}`);
   const done = results.filter((r) => !r.error && r.changed).map((r) => basename(r.file));
   if (done.length && errors.length) throw new Error(`關閉沒做完，加密還開著。已解回：${done.join("、")}；沒完成：${errors.map((r) => basename(r.file)).join("、")}。\n` +
     "排除上面的原因（例如硬碟空間不夠、檔案被占用）後再執行一次 disable。不關了的話，重新啟動 daemon 會把已解回的再加密");
   if (errors.some((r) => r.undecryptable)) throw new Error("有內容解不開，所以加密還開著，什麼都沒有改。\n" +
     "解不開的可能是別把鑰匙加密的，或是寫到一半斷掉的。不要了的話，把那個檔（或那幾行）移到別的資料夾，再執行一次 disable。\n" +
-    "要救的話：先把移出來的內容放進另一個資料夾，用 ENIL_STATE_DIR 指到那裡，再用那把鑰匙的備份執行 import-key");
+    rescue);
   if (errors.length) throw new Error("有檔案沒解回來，所以加密還開著，什麼都沒有改。排除上面的原因後再執行一次 disable");
   console.log("加密已經關閉，舊版也讀得到。鑰匙還留著，之後再開會用同一把。");
 }
