@@ -28,7 +28,7 @@ import { deleteImport, editImport, importedChats, importedLines, importedView, i
 import { archiveFrom, latest, searchArchive } from "./search.js";
 import { checkCommand } from "./request.js";
 import { loadVip, saveVip, stateHidden, writeStateFile } from "./state-file.js";
-import { exportHeld, limitRefetch, openVault, remembered, requireVault, vaultState } from "./vault.js";
+import { exportHeld, limitRefetch, lockVault, openVault, remembered, requireVault, vaultState } from "./vault.js";
 import { finishMigration } from "./vault-migrate.js";
 import { readVault, VaultError } from "./vault-store.js";
 import { squareChats, squarePage } from "./square.js";
@@ -204,6 +204,12 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
     if (failed) throw failed;
     wake?.();
     return { remembered: remembered() };
+  },
+  /** 清掉手上的鑰匙，結束並交給 systemd 重開：重開後停在等待解鎖。登入中的連線與記憶體裡的內容一起放掉。 */
+  async lock() {
+    lockVault();
+    setTimeout(() => stop(1), 200); // 先把回應送出去
+    return { locked: true };
   },
   /** 把金鑰備份到檔案。path 是這台電腦上的完整路徑。 */
   async "export-key"(_line, req) {
@@ -998,7 +1004,7 @@ const sha = (s: string) => createHash("sha256").update(s).digest();
 // 先雜湊再比：timingSafeEqual 要兩邊等長，而且長度本身也不該漏出去。
 const tokenOk = (t: unknown) => typeof t === "string" && timingSafeEqual(sha(t), sha(REMOTE_TOKEN));
 
-const NO_SESSION = new Set(["state", "login", "unlock", "export-key", "file", "push-register", "vip", "search", "archive", "imports", "importRemove", "importRestore", "importDelete", "importedChats", "importUploadStart", "importUploadChunk", "importUploadCancel"]);
+const NO_SESSION = new Set(["state", "login", "unlock", "lock", "export-key", "file", "push-register", "vip", "search", "archive", "imports", "importRemove", "importRestore", "importDelete", "importedChats", "importUploadStart", "importUploadChunk", "importUploadCancel"]);
 
 /** 回應裡有匯入訊息的指令。 */
 const WITH_IMPORTS = new Set(["history", "squareRead", "search"]);
@@ -1289,12 +1295,11 @@ process.on("unhandledRejection", (err) => {
   process.exit(1);
 });
 
-for (const sig of ["SIGINT", "SIGTERM"] as const) {
-  process.on(sig, () => {
-    flushOpStats(); // systemd 重啟時別把最後十分鐘的統計丟掉
-    server.close();
-    clearQr();
-    try { unlinkSync(SOCK); } catch { /* 已經沒了 */ }
-    process.exit(0);
-  });
+function stop(code: number) {
+  flushOpStats(); // systemd 重啟時別把最後十分鐘的統計丟掉
+  server.close();
+  clearQr();
+  try { unlinkSync(SOCK); } catch { /* 已經沒了 */ }
+  process.exit(code);
 }
+for (const sig of ["SIGINT", "SIGTERM"] as const) process.on(sig, () => stop(0));

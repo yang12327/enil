@@ -150,6 +150,9 @@ export function checkMatches(key: Buffer, cfg: VaultConfig | undefined): number 
   if (cfg) kids.add(cfg.kid);
   if (!kids.size) throw new Error("這台沒有加密過的資料可以核對。請先把 archive.jsonl 和 imports 放進 enil 的資料夾");
   const list = [...kids].join("、");
+  if (!kids.has(vault.kid) && cfg?.retired?.includes(vault.kid)) {
+    throw new Error(`這份備份是換鑰匙（rotate）之前的那把（${vault.kid}）：打得開換鑰匙之前留下的檔案副本，打不開現在的資料（現在用的是 ${list}）。請用換鑰匙之後匯出的備份`);
+  }
   if (!kids.has(vault.kid)) throw new Error(`這份備份是別把鑰匙（備份是 ${vault.kid}，這台用的是 ${list}）`);
   if (kids.size > 1) throw new Error(`這台的資料或設定混了不只一把鑰匙（${list}），這份備份只有 ${vault.kid}。可能是合併過別台的檔案，請只留同一台的再試`);
   const opened = samples.filter((d) => { try { vault.open(d.purpose, d.text); return true; } catch { return false; } }).length;

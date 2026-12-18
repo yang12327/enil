@@ -30,6 +30,12 @@ export interface VaultConfig {
   acceptSameDisk?: true;
   /** 明文備份是哪次開機留的（vault-migrate.ts） */
   plainBoot?: string;
+  /** 換鑰匙（rotate）還沒做完：舊的那把，跟目前這把放在同一種保管處 */
+  old?: { id: string; kid: string; wrapped?: Wrapped };
+  /** 換掉的鑰匙編號，舊的金鑰備份拿來時才說得出原因 */
+  retired?: string[];
+  /** 保管處裡等著刪的舊鑰匙（換保管方式、換鑰匙之後）。刪掉才拿掉 */
+  drop?: { store: StoreName; id: string }[];
 }
 
 export interface StoreOpts {
@@ -226,6 +232,20 @@ export const updateVault = (change: (now: VaultConfig) => VaultConfig): Promise<
 });
 
 const bindOf = (id: string, kid: string) => `enil-vault 1 ${id} ${kid}`;
+
+/** 換鑰匙做到一半時，舊的那把的設定。 */
+export const oldOf = (cfg: VaultConfig): VaultConfig | undefined => cfg.old && { ...cfg, ...cfg.old, wrapped: cfg.old.wrapped };
+
+/** 刪掉保管處裡的一把。本來就沒有不算錯。開機密碼與鑰匙檔不在保管處，沒有東西要刪。 */
+export async function dropKey(store: StoreName, id: string): Promise<void> {
+  if (store === "keyring") {
+    try {
+      await (await keyringEntry(id)).deletePassword();
+    } catch (err) {
+      throw new VaultError("locked", `系統保管處裡的舊鑰匙刪不掉：${reason(err)}`);
+    }
+  } else if (store === "systemd") rmSync(credFile(id), { force: true });
+}
 
 /** 向選定的來源拿鑰匙，並核對編號。 */
 export async function loadKey(cfg: VaultConfig, opts: StoreOpts = {}): Promise<Buffer> {

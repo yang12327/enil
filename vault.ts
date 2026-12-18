@@ -5,8 +5,8 @@
 import { chmodSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { backupState, exportKey, scanSealed } from "./vault-backup.js";
-import { keyId, vaultOf, type Purpose, type Vault } from "./vault-format.js";
-import { inMemory, loadKey, readVault, VaultError, type VaultConfig } from "./vault-store.js";
+import { keyId, vaultOf, vaultsOf, type Purpose, type Vault } from "./vault-format.js";
+import { inMemory, loadKey, oldOf, readVault, VaultError, type VaultConfig } from "./vault-store.js";
 
 let cfg: VaultConfig | undefined;
 let vault: Vault | undefined;
@@ -59,11 +59,13 @@ export async function openVault({ passphrase, remember = true }: { passphrase?: 
       why ??= new VaultError("locked", "還在向保管處拿鑰匙");
       since ??= Date.now();
     }
-    const got = passphrase === undefined && now.store === "passphrase" ? recall(now) ?? await loadKey(now) : await loadKey(now, { passphrase });
-    if (passphrase !== undefined) keepInMemory(now, remember ? got : undefined);
+    const fetch = async (c: VaultConfig) => passphrase === undefined && c.store === "passphrase" ? recall(now, c.kid) ?? await loadKey(c) : await loadKey(c, { passphrase });
+    const got = await fetch(now);
+    const old = oldOf(now) && await fetch(oldOf(now)!); // 換鑰匙還沒做完，兩把都要
+    if (passphrase !== undefined) keepInMemory(now, remember ? [got, ...(old ? [old] : [])] : []);
     cfg = now;
     key = got;
-    vault = vaultOf(got);
+    vault = vaultsOf(vaultOf(got), old && vaultOf(old));
     why = since = undefined;
     return undefined;
   } catch (err) {
@@ -171,22 +173,36 @@ const keyFile = (c: VaultConfig) => {
   return dir && join(dir, `${c.id}-key`);
 };
 
-/** 留一份鑰匙在記憶體檔案，key 沒給就是不要留。 */
-function keepInMemory(c: VaultConfig, key?: Buffer): void {
+/** 留一份鑰匙在記憶體檔案（換鑰匙做到一半時兩把），keys 是空的就是不要留。 */
+function keepInMemory(c: VaultConfig, keys: Buffer[]): void {
   const file = keyFile(c);
   if (!file) return;
   rmSync(file, { force: true });
-  if (key) writeFileSync(file, key.toString("base64"), { mode: 0o600, flag: "wx" });
+  if (keys.length) writeFileSync(file, keys.map((k) => k.toString("base64")).join("\n"), { mode: 0o600, flag: "wx" });
 }
 
-function recall(c: VaultConfig): Buffer | undefined {
+function recall(c: VaultConfig, kid: string): Buffer | undefined {
   try {
-    const key = Buffer.from(readFileSync(keyFile(c)!, "utf8"), "base64");
-    return keyId(key) === c.kid ? key : undefined;
+    return readFileSync(keyFile(c)!, "utf8").split("\n").map((t) => Buffer.from(t, "base64")).find((k) => keyId(k) === kid);
   } catch {
     return undefined; // 沒留過，或重開機了
   }
 }
 
+/** 刪掉這個 id 留在記憶體檔案系統的鑰匙與 state.json（上鎖、換鑰匙之後）。 */
+export function forget(id: string): void {
+  const dir = memoryDir();
+  for (const name of ["key", "state.json"]) if (dir) rmSync(join(dir, `${id}-${name}`), { force: true });
+}
+
+/** 清掉手上的鑰匙，之後要再 unlock。只有開機密碼保管的才有意義：別的保管方式 daemon 會自己再拿回來。 */
+export function lockVault(): void {
+  if (cfg?.store !== "passphrase") throw new Error("這台不是用開機密碼保管鑰匙，daemon 會自己再拿回來，lock 沒有用");
+  forget(cfg.id);
+  vault = key = undefined;
+  why = new VaultError("need-passphrase", "已經鎖上");
+  since = Date.now();
+}
+
 /** 解鎖過的鑰匙有沒有留著：daemon 重開要不要再輸入密碼。 */
-export const remembered = (): boolean => Boolean(cfg && recall(cfg));
+export const remembered = (): boolean => Boolean(cfg && recall(cfg, cfg.kid));
