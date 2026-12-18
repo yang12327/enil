@@ -432,12 +432,12 @@ function planMismatch(plan: ResetPlan): string | undefined {
  * fresh：剛確認的，第一個改名前把清單存進 reset.json；中斷後重跑只續這份，做完才刪。回傳每個新名。
  */
 export function resetVault(plan: ResetPlan, fresh: boolean): string[] {
+  // 確認提示期間也可能有人改檔：動任何東西（含清暫存檔）之前再對一次
+  const why = fresh && planMismatch(plan);
+  if (why) throw new Error(`${why}，沒有更動任何檔案。請重新執行 reset 確認`);
   clearLeftovers();
   const cfg = readVault();
   for (const id of [cfg?.id, cfg?.old?.id]) if (id) forget(id);
-  // 確認提示期間也可能有人改檔：開始改名前再對一次
-  const why = fresh && planMismatch(plan);
-  if (why) throw new Error(`${why}，沒有更動任何檔案。請重新執行 reset 確認`);
   if (fresh) {
     writeFileSync(RESET_FILE + ".tmp", JSON.stringify(plan), { mode: 0o600 });
     replaceFile(RESET_FILE + ".tmp", RESET_FILE);
