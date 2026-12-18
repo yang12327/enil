@@ -697,7 +697,7 @@ async function test() {
     for (let at = 0; at < bytes.length; at += s.chunk) {
       await a.ask({ cmd: "importUploadChunk", upload: s.upload, offset: at, b64: bytes.subarray(at, at + s.chunk).toString("base64") });
     }
-    assert.deepEqual(files(), before, "傳的時候不寫檔");
+    { const now = files(); assert.deepEqual(now, before, "傳的時候不寫檔：" + JSON.stringify([now.filter((f) => !before.includes(f)), before.filter((f) => !now.includes(f))])); }
     return s.upload as string;
   };
   {
