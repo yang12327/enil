@@ -4,9 +4,9 @@
 // 所以哪一步斷掉都可以重跑。看不懂的行（半行、別把鑰匙、未來的版本）一個位元組都不動。
 // 呼叫的人要占住 daemon 的 socket，或自己就是 daemon。
 import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, relative } from "node:path";
 import { batchLeftovers } from "./archive.js";
 import { ARCHIVE_FILE, IS_WINDOWS, replaceFile, STATE_DIR, STATE_FILE } from "./paths.js";
 import { movableVip, plainState, putFile, VIP_FILE } from "./state-file.js";
@@ -349,7 +349,11 @@ export async function keyTrouble(cfg: VaultConfig, passphrase?: string): Promise
   const now = await why(cfg);
   if (now || !cfg.old) return now;
   const old = await why(oldOf(cfg)!);
-  return old && (old.code === "locked" || stillNeeded(cfg.old.kid) !== 0) ? old : undefined;
+  if (!old || old.code === "locked") return old;
+  // 確定拿不到：已知沒有資料靠它才略過；讀不到檔就不知道，要等
+  const left = stillNeeded(cfg.old.kid);
+  if (left === undefined) return new VaultError("locked", "有檔案暫時讀不了，不確定還有沒有資料要靠舊鑰匙，請稍後再試");
+  return left ? old : undefined;
 }
 
 /** 鑰匙真的找不回來才能 reset。可以就回 undefined，不行回原因。開機密碼保管的，人沒輸入（說忘了）才放行。 */
@@ -375,35 +379,64 @@ export function lockedFiles(): string[] {
   return readVault() ? [...list, join(STATE_DIR, "vault.json")] : list;
 }
 
-/** 改名成「原名.locked-日期」，同一天做過就加編號。不刪任何東西。記憶體裡留的鑰匙在設定改名前清掉。 */
 const RESET_FILE = join(STATE_DIR, "reset.json");
 
-/** 確認過、還沒做完的 reset：中斷後重跑只續這份清單，不重問、不看別的。 */
-export function resetPending(): string[] | undefined {
-  if (!existsSync(RESET_FILE)) return undefined;
-  const files = JSON.parse(readFileSync(RESET_FILE, "utf8")).files;
-  if (!Array.isArray(files) || files.some((f) => typeof f !== "string")) throw new Error(`${RESET_FILE} 看不懂，請自己移走再重跑`);
-  return files;
+/** 確認過的 reset：資料夾的識別碼（複製出去的副本不一樣），每個檔的原名、唯一的新名（都相對資料夾）與確認時的內容。 */
+export interface ResetPlan { dir: string; items: { from: string; to: string; sha: string }[] }
+
+const folderId = () => { const st = statSync(STATE_DIR, { bigint: true }); return `${st.dev}:${st.ino}`; };
+const digest = (file: string) => createHash("sha256").update(readFileSync(file)).digest("hex");
+
+/** 確認前算好：每個檔改成「原名.locked-日期」，已經有的或彼此撞名的加編號。 */
+export function resetPlan(files: string[]): ResetPlan {
+  const day = new Date(Date.now() - new Date().getTimezoneOffset() * 60_000).toISOString().slice(0, 10);
+  const taken = new Set<string>();
+  const items = files.map((file) => {
+    let to = `${file}.locked-${day}`;
+    for (let n = 2; taken.has(to) || listOf(dirname(file)).includes(basename(to)); n++) to = `${file}.locked-${day}-${n}`;
+    taken.add(to);
+    return { from: relative(STATE_DIR, file), to: relative(STATE_DIR, to), sha: digest(file) };
+  });
+  return { dir: folderId(), items };
 }
 
 /**
- * 改名成「原名.locked-日期」，同一天做過就加編號。不刪任何東西。記憶體裡留的鑰匙在設定改名前清掉。
- * 第一個改名前把清單存進 reset.json，中斷後重跑只續這份，做完才刪。
+ * 上次確認過、還沒做完的 reset。對得上就回清單，只續這份；對不上回原因，要重新確認：
+ * 不是同一個資料夾、做完的那個原名又有檔、還沒做的換過內容、兩邊都不見。
  */
-export function resetVault(files = lockedFiles()): string[] {
+export function resetPending(): { plan: ResetPlan } | { stale: string } | undefined {
+  if (!existsSync(RESET_FILE)) return undefined;
+  let plan: ResetPlan;
+  try {
+    plan = JSON.parse(readFileSync(RESET_FILE, "utf8"));
+    if (typeof plan.dir !== "string" || !Array.isArray(plan.items) || plan.items.some((i) => [i.from, i.to, i.sha].some((s) => typeof s !== "string"))) throw 0;
+  } catch { return { stale: "上次留下的 reset 進度看不懂" }; }
+  if (plan.dir !== folderId()) return { stale: "上次的 reset 進度是在別的資料夾確認的（可能是複製過來的）" };
+  for (const { from, to, sha } of plan.items) {
+    const [f, t] = [existsSync(join(STATE_DIR, from)), existsSync(join(STATE_DIR, to))];
+    if (f && t) return { stale: `${from} 已經改名過，原名又出現了新的檔` };
+    if (!f && !t) return { stale: `${from} 和它改名後的檔都不見了` };
+    if (f && digest(join(STATE_DIR, from)) !== sha) return { stale: `${from} 在確認之後換過內容` };
+  }
+  return { plan };
+}
+
+/**
+ * 照確認過的清單改名，不刪任何東西。記憶體裡留的鑰匙在設定改名前清掉。
+ * fresh：剛確認的，第一個改名前把清單存進 reset.json；中斷後重跑只續這份，做完才刪。回傳每個新名。
+ */
+export function resetVault(plan: ResetPlan, fresh: boolean): string[] {
   clearLeftovers();
   const cfg = readVault();
   for (const id of [cfg?.id, cfg?.old?.id]) if (id) forget(id);
-  if (!existsSync(RESET_FILE)) {
-    writeFileSync(RESET_FILE + ".tmp", JSON.stringify({ files }), { mode: 0o600 });
+  if (fresh) {
+    writeFileSync(RESET_FILE + ".tmp", JSON.stringify(plan), { mode: 0o600 });
     replaceFile(RESET_FILE + ".tmp", RESET_FILE);
   }
-  const day = new Date(Date.now() - new Date().getTimezoneOffset() * 60_000).toISOString().slice(0, 10);
-  const done = files.filter((f) => existsSync(f)).map((file) => {
-    let to = `${file}.locked-${day}`;
-    for (let n = 2; listOf(dirname(file)).includes(basename(to)); n++) to = `${file}.locked-${day}-${n}`;
-    renameSync(file, to);
-    return to;
+  const done = plan.items.map(({ from, to }) => {
+    const [f, t] = [join(STATE_DIR, from), join(STATE_DIR, to)];
+    if (!existsSync(t)) renameSync(f, t); // 已經改好的不再碰原名
+    return t;
   });
   rmSync(RESET_FILE);
   return done;

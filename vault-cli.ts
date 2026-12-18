@@ -23,7 +23,7 @@ import { checkPassphrase, suggestPassphrase } from "./vault-format.js";
 import { ARCHIVE_FILE, daemonAlive, expandHome, listenAlone, SOCK, sockPaths, STATE_DIR } from "./paths.js";
 import { ask, CANCELLED } from "./prompt.js";
 import { lockVault, openVault } from "./vault.js";
-import { beginRotate, countRows, createVault, dropPending, dropPlain, finishRotate, leftovers, lockedFiles, moveKey, NOT_WIPED, plainBackups, resetBlocked, resetPending, resetVault, rotateFiles, turnOff, turnOn, type Converted } from "./vault-migrate.js";
+import { beginRotate, countRows, createVault, dropPending, dropPlain, finishRotate, leftovers, lockedFiles, moveKey, NOT_WIPED, plainBackups, resetBlocked, resetPending, resetPlan, resetVault, type ResetPlan, rotateFiles, turnOff, turnOn, type Converted } from "./vault-migrate.js";
 import { plainState } from "./state-file.js";
 import { loadKey, probeHost, readVault, recommend, storeFrom, whyNoKey, type StoreName, type VaultConfig } from "./vault-store.js";
 
@@ -207,12 +207,18 @@ async function runRotate() {
 
 async function runReset() {
   const pending = resetPending();
-  if (pending) {
-    console.log("上次確認過的 reset 沒做完，接著把那幾個檔改名：");
-    for (const f of resetVault(pending)) console.log(`  已改名：${f}`);
-    console.log(AFTER_RESET);
-    return;
+  let plan = pending && "plan" in pending ? pending.plan : undefined;
+  if (plan) console.log("上次確認過的 reset 沒做完，接著把那幾個檔改名：");
+  else {
+    if (pending && "stale" in pending) console.log(`${pending.stale}，不能直接接著做，要重新確認一次。`);
+    plan = await confirmReset();
   }
+  for (const f of resetVault(plan, !pending || "stale" in pending)) console.log(`  已改名：${f}`);
+  console.log(AFTER_RESET);
+}
+
+/** 第一次（或進度對不上時）：查准不准、列出清單、要人輸入 reset。 */
+async function confirmReset(): Promise<ResetPlan> {
   let cfg = readVault();
   // 開機密碼保管的要問：沒輸入不能當成遺失。忘了就直接按 Enter
   const typed = cfg?.store === "passphrase" ? await ask("開機密碼（真的忘了就直接按 Enter）：", true) : "";
@@ -224,10 +230,9 @@ async function runReset() {
     (cfg?.backup ? `\n你在 ${new Date(cfg.backup.at).toLocaleDateString()} 匯出過金鑰備份，先找找看。` : "") +
     `\n以下的檔案會改名保留（加上 .locked-日期），不會刪：\n${files.join("\n")}\n` +
     "LINE 的登入憑證也在裡面，之後要重新掃 QR。日後找到這把鑰匙的金鑰備份和密碼，加密過的部分仍可解開；明文的部分原樣在改名的檔案裡。");
+  const plan = resetPlan(files);
   if ((await ask("確定鑰匙找不回來，輸入 reset 繼續，其他的會取消：")).trim().toLowerCase() !== "reset") throw new Error("已取消，沒有更動任何檔案");
-  const renamed = resetVault(files);
-  for (const f of renamed) console.log(`  已改名：${f}`);
-  console.log(AFTER_RESET);
+  return plan;
 }
 
 const AFTER_RESET = "要用新鑰匙重新開始，請先執行 enable，做完再啟動 daemon 掃 QR。在那之前不要啟動 daemon：它會用明文從頭開始寫。\n" +
