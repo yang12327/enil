@@ -169,6 +169,12 @@ export async function makeBackup(meta: BackupMeta, content: BackupContent, passp
   return text;
 }
 
+/** 備份檔的建議檔名。 */
+export const backupNameOf = (created: number) => {
+  const d = new Date(created);
+  return `enil-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}.enilbackup`;
+};
+
 /** 只看第一行：認不認得、有沒有密碼。 */
 export function backupHeadOf(text: string): BackupHead {
   const end = text.indexOf("\n");
