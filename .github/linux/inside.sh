@@ -65,13 +65,13 @@ case "$1" in
   # 保管處暫時拿不到（systemd-creds 還沒準備好）：要一直重試，不能當成沒有鑰匙
   user-not-ready)
     before=$(fingerprint)
-    mkdir -p /opt/ci-down
-    printf '#!/bin/sh\n[ -e /tmp/ci-creds-down ] && { echo "Failed to connect to io.systemd.Credentials: No such file or directory" >&2; exit 1; }\nexec /usr/bin/systemd-creds "$@"\n' > /opt/ci-down/systemd-creds
-    chmod 755 /opt/ci-down/systemd-creds
+    # 換掉指令本身（服務的 PATH 會被 login profile 重設，用 PATH 蓋不住），旗標在就回 systemd 還沒準備好時的錯誤
+    real=$(command -v systemd-creds)
+    mv "$real" "$real.ci-real"
+    printf '#!/bin/sh\n[ -e /tmp/ci-creds-down ] && { echo "Failed to connect to io.systemd.Credentials: No such file or directory" >&2; exit 1; }\nexec %s.ci-real "$@"\n' "$real" > "$real"
+    chmod 755 "$real"
+    trap 'mv -f "$real.ci-real" "$real"' EXIT
     touch /tmp/ci-creds-down
-    as mkdir -p $H/.config/systemd/user/enil.service.d
-    printf '[Service]\nEnvironment=PATH=/opt/ci-down:/usr/local/bin:/usr/bin:/bin\n' | as tee $H/.config/systemd/user/enil.service.d/ci.conf >/dev/null
-    user_ctl daemon-reload
     user_ctl restart enil
     wait_for locked 60
     sleep 15 # 至少重試過一輪
@@ -79,11 +79,7 @@ case "$1" in
     journalctl --no-pager _UID=$UID_ | grep -q '會自動再試' || { echo "::error::log 沒說會再試"; exit 1; }
     [ "$(fingerprint)" = "$before" ] || { echo "::error::拿不到鑰匙時改了設定或鑰匙"; exit 1; }
     rm /tmp/ci-creds-down
-    wait_for ok 120
-    rm -r $H/.config/systemd/user/enil.service.d
-    user_ctl daemon-reload
-    user_ctl restart enil
-    wait_for ok ;;
+    wait_for ok 120 ;;
 
   user-after-reboot)
     wait_for ok 120
