@@ -1184,6 +1184,13 @@ async function test() {
         const at = JSON.parse(readFileSync(a.at("vault.json"), "utf8")).backup;
         assert.deepEqual(at, { kid: a.vault.kid, at: parseBackup(got.content).created });
         assert.match((await a.request({ cmd: "export-key-confirm", confirm: got.confirm })).error, /已經用過/, "同一個編號只能用一次");
+        // 先後下載兩份、回報順序顛倒：留較新的日期
+        const first = await a.ask({ cmd: "export-key", download: true, passphrase: PASS });
+        await new Promise((r) => setTimeout(r, 20));
+        const second = await a.ask({ cmd: "export-key", download: true, passphrase: PASS });
+        await a.ask({ cmd: "export-key-confirm", confirm: second.confirm });
+        await a.ask({ cmd: "export-key-confirm", confirm: first.confirm });
+        assert.equal(JSON.parse(readFileSync(a.at("vault.json"), "utf8")).backup.at, parseBackup(second.content).created);
         assert.equal((await a.request({ cmd: "export-key", download: true, passphrase: "" })).ok, false, "密碼是空的");
 
         await a.ask({ cmd: "export-key", path: backup, passphrase: PASS });
