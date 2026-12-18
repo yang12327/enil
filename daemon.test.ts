@@ -691,7 +691,8 @@ async function test() {
   /** 像網頁一樣分段傳上去，回傳 upload 的 id。傳的時候狀態目錄不能多出任何檔。 */
   const upload = async (a: Account, path: string) => {
     const bytes = readFileSync(path);
-    const files = () => (readdirSync(a.dir, { recursive: true }) as string[]).filter((f) => !f.startsWith("world.json")).sort();
+    // state.json.tmp 是 daemon 自己定時寫狀態時一閃而過的，跟上傳無關
+    const files = () => (readdirSync(a.dir, { recursive: true }) as string[]).filter((f) => !f.startsWith("world.json") && f !== "state.json.tmp").sort();
     const before = files();
     const s = await a.ask({ cmd: "importUploadStart", name: "聊天.txt", size: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") });
     for (let at = 0; at < bytes.length; at += s.chunk) {
