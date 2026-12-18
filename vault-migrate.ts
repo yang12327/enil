@@ -412,13 +412,19 @@ export function resetPending(): { plan: ResetPlan } | { stale: string } | undefi
     if (typeof plan.dir !== "string" || !Array.isArray(plan.items) || plan.items.some((i) => [i.from, i.to, i.sha].some((s) => typeof s !== "string"))) throw 0;
   } catch { return { stale: "上次留下的 reset 進度看不懂" }; }
   if (plan.dir !== folderId()) return { stale: "上次的 reset 進度是在別的資料夾確認的（可能是複製過來的）" };
+  const why = planMismatch(plan);
+  return why ? { stale: why } : { plan };
+}
+
+/** 清單跟現在的檔對不對得上：每一項只能剩原名或新名其中一個，而且內容跟確認時一樣。 */
+function planMismatch(plan: ResetPlan): string | undefined {
   for (const { from, to, sha } of plan.items) {
     const [f, t] = [existsSync(join(STATE_DIR, from)), existsSync(join(STATE_DIR, to))];
-    if (f && t) return { stale: `${from} 已經改名過，原名又出現了新的檔` };
-    if (!f && !t) return { stale: `${from} 和它改名後的檔都不見了` };
-    if (f && digest(join(STATE_DIR, from)) !== sha) return { stale: `${from} 在確認之後換過內容` };
+    if (f && t) return `${from} 已經改名過，原名又出現了新的檔`;
+    if (!f && !t) return `${from} 和它改名後的檔都不見了`;
+    if (digest(join(STATE_DIR, f ? from : to)) !== sha) return f ? `${from} 在確認之後換過內容` : `${from} 改名後的 ${to} 換過內容`;
   }
-  return { plan };
+  return undefined;
 }
 
 /**
@@ -429,6 +435,9 @@ export function resetVault(plan: ResetPlan, fresh: boolean): string[] {
   clearLeftovers();
   const cfg = readVault();
   for (const id of [cfg?.id, cfg?.old?.id]) if (id) forget(id);
+  // 確認提示期間也可能有人改檔：開始改名前再對一次
+  const why = fresh && planMismatch(plan);
+  if (why) throw new Error(`${why}，沒有更動任何檔案。請重新執行 reset 確認`);
   if (fresh) {
     writeFileSync(RESET_FILE + ".tmp", JSON.stringify(plan), { mode: 0o600 });
     replaceFile(RESET_FILE + ".tmp", RESET_FILE);

@@ -207,13 +207,11 @@ async function runRotate() {
 
 async function runReset() {
   const pending = resetPending();
-  let plan = pending && "plan" in pending ? pending.plan : undefined;
-  if (plan) console.log("上次確認過的 reset 沒做完，接著把那幾個檔改名：");
-  else {
-    if (pending && "stale" in pending) console.log(`${pending.stale}，不能直接接著做，要重新確認一次。`);
-    plan = await confirmReset();
-  }
-  for (const f of resetVault(plan, !pending || "stale" in pending)) console.log(`  已改名：${f}`);
+  const resume = pending && "plan" in pending ? pending.plan : undefined;
+  if (resume) console.log("上次確認過的 reset 沒做完，接著把那幾個檔改名：");
+  else if (pending && "stale" in pending) console.log(`${pending.stale}，不能直接接著做，要重新確認一次。`);
+  const plan = resume ?? await confirmReset();
+  for (const f of resetVault(plan, !resume)) console.log(`  已改名：${f}`);
   console.log(AFTER_RESET);
 }
 
