@@ -1049,8 +1049,12 @@ async function test() {
       await a.until("新提醒", () => a.ids().includes(fresh.id));
       await a.rounds(2);
       assert(lstatSync(a.at("state.enc")).isDirectory());
-      rmSync(a.at("state.enc"), { recursive: true });
-      writeFileSync(a.at("state.enc"), old);
+      // 先寫好再一次換上去。刪掉目錄再寫檔的話，daemon 剛好在中間存檔會讀到「沒有這個檔」，
+      // 那是第一次跑的意思，就不會再等舊的提醒了；寫到一半被讀到則會當成壞檔搬走
+      writeFileSync(a.at("state.enc.next"), old);
+      renameSync(a.at("state.enc"), a.at("state.enc.gone"));
+      renameSync(a.at("state.enc.next"), a.at("state.enc"));
+      rmSync(a.at("state.enc.gone"), { recursive: true });
       const saved = () => { try { return JSON.parse(a.vault.open("state", readFileSync(a.at("state.enc"), "utf8"))).map((v: M) => v.id).join(); } catch { return ""; } };
       await a.until("合在一起存回去", () => saved() === [all[0].id, fresh.id].join());
       assert.deepEqual((await a.ask({ cmd: "state" })).vip.map((v: M) => v.id), [all[0].id, fresh.id]);
