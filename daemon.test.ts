@@ -709,13 +709,16 @@ async function test() {
       }
     };
     const before = new Set(files());
+    const hadBefore = [...before].filter(has).sort(); // 傳之前就算好：之後再讀，寫進既有檔的內容兩邊都看得到
+    const hadImports = existsSync(a.at("imports"));
     const s = await a.ask({ cmd: "importUploadStart", name: "聊天.txt", size: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") });
     for (let at = 0; at < bytes.length; at += s.chunk) {
       await a.ask({ cmd: "importUploadChunk", upload: s.upload, offset: at, b64: bytes.subarray(at, at + s.chunk).toString("base64") });
     }
     const after = files();
     assert.deepEqual(after.filter((f) => !before.has(f) && !BACKGROUND.test(f)), [], "傳的時候不寫檔：沒有多出別的檔");
-    assert.deepEqual(after.filter(has), [...before].filter(has), "傳的時候不寫檔：傳的內容不在任何檔裡");
+    assert.deepEqual(after.filter(has).sort(), hadBefore, "傳的時候不寫檔：傳的內容不在任何檔裡");
+    assert.equal(existsSync(a.at("imports")), hadImports, "傳的時候不寫檔：沒有建 imports");
     return s.upload as string;
   };
   {
