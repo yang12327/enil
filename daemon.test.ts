@@ -174,7 +174,7 @@ async function test() {
   const { once } = await import("node:events");
   const { newKey, vaultOf, wrapKey, keyId } = await import("./vault-format.js");
   const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
+  const { join, relative } = await import("node:path");
   const HOUR = 3600_000;
   const now = Date.now();
   const c = (n: number) => "c" + String(n).padStart(32, "0");
@@ -257,7 +257,8 @@ async function test() {
       /** 照 socket 的契約問一次，回整個回應。 */
       request: (req: object) => new Promise<any>((resolve, reject) => {
         let buf = "";
-        dial(JSON.stringify(req)).then((s) => s.on("error", reject).on("data", (d) => {
+        // daemon 沒回就關掉（例如當掉）：馬上失敗並附上它的輸出，不要一直等到 CI 逾時
+        dial(JSON.stringify(req)).then((s) => s.on("error", reject).on("close", () => reject(new Error(`連線斷了，沒有回應：${JSON.stringify(req).slice(0, 80)}\n${out}`))).on("data", (d) => {
           buf += d;
           if (!buf.includes("\n")) return;
           s.destroy();
@@ -695,17 +696,36 @@ async function test() {
     await a.until("登入", () => a.state().login?.status === "ok" && listed() > n);
   };
   const minute = (t: number) => Math.floor(t / 60_000) * 60_000;
-  /** 像網頁一樣分段傳上去，回傳 upload 的 id。傳的時候狀態目錄不能多出任何檔。 */
+  /**
+   * 像網頁一樣分段傳上去，回傳 upload 的 id。傳的時候不能多出檔案，傳的內容也不能寫進任何檔。
+   * 登入後 daemon 自己還會在背景寫事件統計、補抓紀錄、狀態，什麼時候寫完看機器快慢，所以那幾個名字新出現不算。
+   */
+  const BACKGROUND = /^(state\.json|state\.enc|op-stats\.json|catchup\.json|archive\.jsonl|storage\.json|overlay-ok)(\.tmp)?$|^media[\\/]/;
   const upload = async (a: Account, path: string) => {
     const bytes = readFileSync(path);
-    // state.json.tmp 是 daemon 自己定時寫狀態時一閃而過的，跟上傳無關
-    const files = () => (readdirSync(a.dir, { recursive: true }) as string[]).filter((f) => !f.startsWith("world.json") && f !== "state.json.tmp").sort();
-    const before = files();
+    // 開頭、中間、最後一則的內容：只會出現在這個檔裡的字
+    const texts = bytes.toString("utf8").split(/\r?\n/).filter((l) => l.split("\t").length >= 3).map((l) => l.split("\t").slice(2).join("\t"));
+    const marks = [texts[0], texts[texts.length >> 1], texts.at(-1)!].map((t) => Buffer.from(t));
+    const files = () => (readdirSync(a.dir, { recursive: true, withFileTypes: true }))
+      .filter((e) => e.isFile()).map((e) => relative(a.dir, join(e.parentPath, e.name))).filter((f) => !f.startsWith("world.json"));
+    /** 讀檔。只有「列出來之後就換名了」可以略過，其他讀不到的照丟。 */
+    const has = (f: string) => {
+      try { const b = readFileSync(join(a.dir, f)); return marks.some((m) => b.includes(m)); } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+        throw err;
+      }
+    };
+    const before = new Set(files());
+    const hadBefore = [...before].filter(has).sort(); // 傳之前就算好：之後再讀，寫進既有檔的內容兩邊都看得到
+    const hadImports = existsSync(a.at("imports"));
     const s = await a.ask({ cmd: "importUploadStart", name: "聊天.txt", size: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") });
     for (let at = 0; at < bytes.length; at += s.chunk) {
       await a.ask({ cmd: "importUploadChunk", upload: s.upload, offset: at, b64: bytes.subarray(at, at + s.chunk).toString("base64") });
     }
-    { const now = files(); assert.deepEqual(now, before, "傳的時候不寫檔：" + JSON.stringify([now.filter((f) => !before.includes(f)), before.filter((f) => !now.includes(f))])); }
+    const after = files();
+    assert.deepEqual(after.filter((f) => !before.has(f) && !BACKGROUND.test(f)), [], "傳的時候不寫檔：沒有多出別的檔");
+    assert.deepEqual(after.filter(has).sort(), hadBefore, "傳的時候不寫檔：傳的內容不在任何檔裡");
+    assert.equal(existsSync(a.at("imports")), hadImports, "傳的時候不寫檔：沒有建 imports");
     return s.upload as string;
   };
   {
@@ -975,7 +995,7 @@ async function test() {
       await sleep(1_000); // 重試過幾次
       const s = (await a.request({ cmd: "state" })).data;
       assert.deepEqual([s.login.status, s.vault.status, s.login.qrPng], ["idle", "missing", undefined]);
-      for (const cmd of ["search", "archive", "history", "login", "send", "importPreview", "importRun", "imports", "importRemove", "importRestore", "importDelete", "importEdit", "importedChats", "importUploadStart", "importUploadChunk"]) {
+      for (const cmd of ["search", "archive", "history", "login", "send", "importPreview", "importRun", "imports", "importRemove", "importRestore", "importDelete", "importEdit", "importedChats", "importUploadStart", "importUploadChunk", "exportTxt", "exportBackup", "importBackup"]) {
         const r = await a.request({ cmd, query: "x", chat: c(1) });
         assert.deepEqual([r.ok, r.code], [false, "vault-missing"], cmd);
       }
@@ -987,6 +1007,16 @@ async function test() {
       a.ring(true);
       await a.until("補齊", () => a.ids().length >= 21);
       assert.equal((await a.request({ cmd: "state" })).data.vip[0].id, had.id);
+      // 拿到鑰匙後，經過 socket 備份再還原：帳號對得上，存檔裡都有，所以全部是重複
+      const { makeBackup } = await import("./export.js");
+      const got = await a.request({ cmd: "exportBackup" });
+      assert(got.ok, got.error);
+      const bk = join(a.dir, "..", `${Math.random()}.enilbackup`);
+      writeFileSync(bk, await makeBackup(got.data.meta, got.data.content));
+      const back = await a.request({ cmd: "importBackup", path: bk, preview: true });
+      assert(back.ok, back.error);
+      assert.deepEqual([back.data.archive.added, back.data.archive.duplicates > 0], [0, true]);
+      rmSync(bk);
     });
   }
   {

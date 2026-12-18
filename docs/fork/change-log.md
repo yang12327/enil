@@ -6,8 +6,16 @@
 
 - 程式 commit 可送回主倉庫。`vault-cli.ts` 多 `rotate`、`move --store`、`lock`、`reset`；daemon 多 `lock`（遠端不能用）。
 - 沒開加密、只用 enable／disable 的人沒有變化。`vault.json` 多三個可省略的欄位：`old`、`retired`、`drop`。
-- `reset` 只把加密過的檔與 `vault.json` 改名保留，之後由人執行 `enable`；`lock` 讓 daemon 清掉鑰匙後結束，由 systemd 重開。
+- `reset` 把資料檔（含沒轉完的明文憑證、批次）與 `vault.json` 改名保留，之後由人執行 `enable`；`lock` 讓 daemon 清掉鑰匙後結束，由 systemd 重開，Windows 直接執行的要手動再開。
+- 審查後修正：寫到一半的殘行用同一個判斷，不讓新備份匯不回去；只少舊鑰匙時照樣做得完；上鎖清新舊兩份、之後不收請求；刪舊鑰匙失敗先講。
 - 驗證：Windows 11、Node 24 的自動測試，換鑰匙每一步（32 步）都強制結束過再重跑，換保管方式與重新開始也中斷過；三個平台的 CI。沒有登入 LINE，沒有碰真的保管處。
+
+## 2026-12-18　匯出聊天記錄與完整備份
+
+- feat 與 test commit 可送回主倉庫。新增 `export.ts`、`export-cli.ts` 與測試；CLI 的 `export`、`backup`、`restore`，daemon 的 `exportTxt`、`exportBackup`、`importBackup`。
+- 還原的放進 `imports/`，可以預覽、撤回；`archive.jsonl` 不動。沒用這些指令的人，存檔、搜尋、匯入照舊。
+- 修正測試：daemon 測試裡「傳的時候不寫檔」在 Windows 上偶爾不過，原因是登入後 daemon 背景寫的檔，不是上傳寫了檔。
+- 驗證：Windows 11、Node 24，用編造的對話與暫存的狀態目錄。沒有登入 LINE。
 
 ## 2026-12-18　網頁傳檔匯入
 
