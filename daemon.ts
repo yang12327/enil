@@ -24,7 +24,7 @@ import { APNS_FILE, CATCHUP_FILE, expandHome, IS_WINDOWS, MEDIA_DIR, PUSH_DEVICE
 import { appendArchive, archiveLines, cleanBatches, readArchive, roomOf, unreadableLines } from "./archive.js";
 import { historyPage } from "./import-merge.js";
 import { uploadCancel, uploadChunk, uploadStart } from "./import-upload.js";
-import { backupContent, deleteImport, editImport, exportMessages, importedChats, importedLines, importedView, isImportedChat, listImports, missingImports, moveImport, previewImport, restoreBackup, runImport, withImports, withRestored } from "./imports.js";
+import { backupContent, deleteImport, editImport, exportMessages, importedChats, importedLines, importedView, isImportedChat, hasRestored, listImports, missingImports, moveImport, previewImport, restoreBackup, runImport, withImports, withRestored } from "./imports.js";
 import { archiveFrom, latest, searchArchive } from "./search.js";
 import { checkCommand } from "./request.js";
 import { loadVip, saveVip, stateHidden, writeStateFile } from "./state-file.js";
@@ -221,7 +221,7 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
     return await line.squares();
   },
   async squareChats(line) {
-    return sure(squareChats(readArchive(), line.squareChats())).map(({ last, ...c }) =>
+    return sure(squareChats(withRestored(readArchive()), line.squareChats())).map(({ last, ...c }) =>
       last ? { ...c, lastTime: last.time, lastText: previewOf(last), lastFrom: last.fromName } : c);
   },
   async squareRead(line, req) {
@@ -251,7 +251,8 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
     // 伺服器給不滿（只留約兩週、或翻到底了）：從自己存的 archive 補更舊的。
     // 有匯入的聊天室，落在這一頁期間的也要一起給。
     const view = importedView(chat);
-    if (msgs.length >= count && !view) return msgs;
+    // 從備份還原的訊息可能落在 LINE 給的這一頁中間，那時也要合在一起排
+    if (msgs.length >= count && !view && !(() => { try { return hasRestored(chat); } catch { return false; } })()) return msgs;
     view?.serve(msgs);
     const before = req.before === undefined ? undefined : String(req.before);
     let lines = archiveLines();
@@ -287,14 +288,19 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
       ...importedChats().map((c) => [c.mid, c.name] as [string, string]),
       ...(line?.squareChats() ?? []).map((c) => [c.mid, c.name] as [string, string]),
     ]);
-    return [...exportMessages(chat)].map(([mid, messages]) => ({ mid, name: names.get(mid) || mid, direct: mid.startsWith("u"), messages }));
+    const { chats, unreadable } = exportMessages(chat);
+    return { chats: [...chats].map(([mid, messages]) => ({ mid, name: names.get(mid) || mid, direct: mid.startsWith("u"), messages })), unreadable: unreadable || undefined };
   },
+  // 等鑰匙時 state.me 還是空的：先講加密鎖著，不要說成沒登入過
   async exportBackup(_line, req) {
-    if (!state.me) throw new Error("還沒登入過，不知道是哪個帳號的資料");
-    return { account: state.me.mid, chat: req.chat === undefined ? null : String(req.chat), content: backupContent(req.chat === undefined ? undefined : String(req.chat)) };
+    requireVault();
+    if (!state.me) throw new Error("這台還沒登入過 LINE，不知道是哪個帳號的資料。請先登入");
+    const chat = req.chat === undefined ? undefined : String(req.chat);
+    return { meta: { account: state.me.mid, chat: chat ?? null, created: Date.now() }, content: backupContent(chat) };
   },
   async importBackup(_line, req) {
-    if (!state.me) throw new Error("還沒登入過，不知道要還原到哪個帳號");
+    requireVault();
+    if (!state.me) throw new Error("這台還沒登入過 LINE，不知道要還原到哪個帳號。請先登入同一個帳號再還原");
     return restoreBackup(state.me.mid, { path: req.path, passphrase: req.passphrase === undefined ? undefined : String(req.passphrase), preview: Boolean(req.preview) });
   },
   async download(line, req) {

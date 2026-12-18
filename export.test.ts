@@ -80,6 +80,9 @@ const fails = async (work: () => Promise<unknown>, re: RegExp, what: string) => 
   // 聊天室名字當檔名
   assert.equal(E.fileNameOf("a/b:c*?"), "a_b_c__.txt");
   assert.equal(E.fileNameOf(" . "), "chat.txt");
+  assert.equal(E.fileNameOf("CON"), "_CON.txt", "Windows 不給的名字");
+  const long = "長".repeat(100);
+  assert.ok(E.fileNameOf(long, 2).endsWith(" (2).txt") && E.fileNameOf(long, 2) !== E.fileNameOf(long), "名字很長也加得上序號");
   // 群組的檔頭沒有「與」
   assert.match(E.toLineTxt("讀書會", false, []), /^\ufeff\[LINE\] 讀書會的聊天記錄\r\n/);
   await empty();
@@ -88,6 +91,7 @@ const fails = async (work: () => Promise<unknown>, re: RegExp, what: string) => 
 
 // ---- 2. 完整備份在空的狀態目錄還原
 const PASS = "綠色的山 下雨的早上 7 隻貓";
+const meta = (chat: string | null = null) => ({ account: ME, chat, created: 1 });
 {
   const first = real(U, U, "小明", at(3, 10, 0), "原本的一則");
   const edited = real(U, ME, "我自己", at(3, 10, 1), "編輯前");
@@ -97,7 +101,7 @@ const PASS = "綠色的山 下雨的早上 7 隻貓";
     path: file("[LINE] 與小明的聊天記錄\r\n儲存日期：2026/05/09 12:00\r\n\r\n2026/05/01（五）\r\n09:00\t小明\t舊的一則\r\n09:01\t我自己\t\"兩行\n的回覆\"\r\n"),
     chat: U, me: "我自己",
   });
-  // 撤回的那批不放進備份
+  // 撤回的那批也放進備份，還原後一樣是撤回的
   const gone = await I.runImport(line, { path: file("[LINE] 與小明的聊天記錄\r\n儲存日期：2026/05/09 12:00\r\n\r\n2026/05/02（六）\r\n09:00\t小明\t撤回的\r\n"), chat: U, me: "" });
   await I.moveImport(gone.id, true);
   const want = all();
@@ -107,9 +111,11 @@ const PASS = "綠色的山 下雨的早上 7 隻貓";
   writeFileSync(join(dir, "storage.json"), JSON.stringify({ refreshToken: "假的憑證-RT-123", e2eeKey: "假的私鑰-E2EE-456" }));
   writeFileSync(join(dir, "vault.json"), JSON.stringify({ wrapped: "假的鑰匙-KEY-789" }));
 
-  const plain = await E.makeBackup(ME, null, I.backupContent());
-  const locked = await E.makeBackup(ME, null, I.backupContent(), PASS);
-  const one = await E.makeBackup(ME, G, I.backupContent(G), PASS);
+  const plain = await E.makeBackup(meta(), I.backupContent());
+  const locked = await E.makeBackup(meta(), I.backupContent(), PASS);
+  const one = await E.makeBackup(meta(G), I.backupContent(G), PASS);
+  // 太大的不寫：寫得出來就要還原得了
+  await assert.rejects(() => E.makeBackup(meta(), I.backupContent(), PASS, 1000), /一個聊天室一個備份/);
 
   // 4. 沒有憑證、私鑰、鑰匙、本機路徑
   for (const b of [plain, locked]) {
@@ -117,9 +123,11 @@ const PASS = "綠色的山 下雨的早上 7 隻貓";
   }
   assert.ok(plain.includes("原本的一則"), "沒密碼的是明文");
   // 3. 有密碼的搜不到明文
-  for (const t of ["原本的一則", "編輯", "群組裡的", "舊的一則", "小明", "我自己", G, U]) assert.ok(!locked.includes(t), `有密碼的搜不到 ${t}`);
-  assert.ok(!plain.includes("撤回的"), "撤回的那批不在備份裡");
-  assert.equal((await E.readBackup(plain)).total, 6, "總數：存檔 4 行（編輯過的兩版都在）＋匯入 2 則");
+  for (const [b, what] of [[locked, "全部"], [one, "單一聊天室"]]) {
+    for (const t of ["原本的一則", "編輯", "群組裡的", "舊的一則", "小明", "我自己", G, U, ME]) assert.ok(!b.includes(t), `有密碼的（${what}）搜不到 ${t}`);
+  }
+  assert.ok(plain.includes("撤回的"), "撤回的那批也在備份裡");
+  assert.equal((await E.readBackup(plain)).total, 7, "總數：存檔 4 行（編輯過的兩版都在）＋匯入 3 則");
 
   rmSync(join(dir, "storage.json")); rmSync(join(dir, "vault.json"));
   await empty();
@@ -136,9 +144,8 @@ const PASS = "綠色的山 下雨的早上 7 隻貓";
   const flip = (s: string, i: number) => s.slice(0, i) + (s[i] === "A" ? "B" : "A") + s.slice(i + 1);
   await fails(() => I.restoreBackup(ME, { path: file([lines[0], flip(lines[1], 30), ...lines.slice(2)].join("\n"), "enilbackup"), passphrase: PASS }), /改過/, "內容改了一個字");
   await fails(() => I.restoreBackup(ME, { path: file([lines[0], lines[2], lines[1], ...lines.slice(3)].join("\n"), "enilbackup"), passphrase: PASS }), /改過/, "換了順序");
-  await fails(() => I.restoreBackup(ME, { path: file(locked.replace(`"created":`, `"created":1`), "enilbackup"), passphrase: PASS }), /密碼不對|改過/, "說明改過");
-  const pl = plain.split("\n");
-  await fails(() => I.restoreBackup(ME, { path: file([pl[0], pl[1].replace("原本的一則", "改過的一則"), ...pl.slice(2)].join("\n"), "enilbackup") }), /檢查碼/, "沒密碼的被改過");
+  await fails(() => I.restoreBackup(ME, { path: file(locked.replace(`"v":1`, `"v":1,"x":0`), "enilbackup"), passphrase: PASS }), /密碼不對|改過/, "說明改過");
+  await fails(() => I.restoreBackup(ME, { path: file(plain.replace("原本的一則", "改過的一則"), "enilbackup") }), /檢查碼/, "沒密碼的被改過");
   await fails(() => I.restoreBackup(ME, { path: file("隨便一個檔\n") }), /不是 enil 的備份/, "不是備份檔");
 
   // 5. 別的帳號
@@ -146,17 +153,30 @@ const PASS = "綠色的山 下雨的早上 7 隻貓";
 
   // 預覽不寫
   const p = await I.restoreBackup(ME, { path: lockedFile, passphrase: PASS, preview: true });
-  assert.deepEqual([p.archive.added, p.archive.duplicates, p.imports.added.length], [3, 0, 1]);
+  assert.deepEqual([p.archive.added, p.archive.duplicates, p.imports.added.length], [3, 0, 2]);
   assert.deepEqual(disk(), [], "預覽不寫檔");
 
   const r1 = await I.restoreBackup(ME, { path: lockedFile, passphrase: PASS });
   assert.deepEqual(all(), want, "每一則的編號、時間、發話者、內容都一樣");
   assert.equal(all().find((m) => m.id === edited.id)?.text, "編輯後", "編輯過的用最後的版本");
   assert.equal(I.listImports().find((x) => x.id === imp.id)?.me, "我自己", "匯入的對應結果也回來了");
+  assert.equal(I.listImports().find((x) => x.id === gone.id)?.removed, true, "撤回的還原後也是撤回的");
+  await I.moveImport(gone.id, false);
+  assert.ok(all().some((m) => m.text === "撤回的"), "可以放回來");
+  await I.moveImport(gone.id, true);
+  assert.deepEqual([I.hasRestored(U), I.hasRestored(G), I.hasRestored(OTHER)], [true, true, false], "翻頁時知道哪些聊天室有還原的");
+  // LINE 給滿一頁、還原的那則落在中間：daemon 的 history 這時也走 historyPage，那則要在這一頁
+  {
+    const { historyPage } = await import("./import-merge.js");
+    const { roomOf } = await import("./archive.js");
+    const server = [{ ...want[0], id: "s1", time: first.time - 60_000 }, { ...want[0], id: "s2", time: edited.time + 60_000 }] as any[];
+    const page = historyPage(roomOf(I.withRestored(readArchive()), U), server, 2);
+    assert.ok(page.some((m) => m.id === edited.id), "還原的那則在這一頁，不會被跳過");
+  }
 
   // 6. 同一份再還原：數量不變
   const r2 = await I.restoreBackup(ME, { path: lockedFile, passphrase: PASS });
-  assert.deepEqual([r2.archive.added, r2.archive.duplicates, r2.imports.added.length, r2.imports.duplicates], [0, 3, 0, [imp.id]]);
+  assert.deepEqual([r2.archive.added, r2.archive.duplicates, r2.imports.added.length, r2.imports.duplicates], [0, 3, 0, [imp.id, gone.id]]);
   assert.deepEqual(all(), want, "還原兩次，數量不變");
   // 只備份一個聊天室的，也是重複
   const r3 = await I.restoreBackup(ME, { path: file(one, "enilbackup"), passphrase: PASS });
@@ -179,13 +199,46 @@ const PASS = "綠色的山 下雨的早上 7 隻貓";
   console.log("過　 完整備份：空的狀態目錄還原每一則都一樣；錯密碼、截斷、改過、別的帳號都報錯不寫；還原兩次數量不變");
 }
 
+// ---- 來源有讀不了的：不做出缺東西的備份
+{
+  await empty();
+  real(U, U, "小明", at(5, 9, 0), "好好的一則");
+  const fresh = async () => await import(`./imports.js?${Math.random()}`) as typeof I; // 重新看 imports/
+  // 存檔有壞掉的一行
+  writeFileSync(join(dir, "archive.jsonl"), readFileSync(join(dir, "archive.jsonl"), "utf8") + "壞掉的一行\n");
+  assert.throws(() => I.backupContent(), /存檔有 1 行壞了/);
+  rmSync(join(dir, "archive.jsonl"));
+  real(U, U, "小明", at(5, 9, 0), "好好的一則");
+  // 一批的說明壞了
+  writeFileSync(join(dir, "imports", "badhead.jsonl"), "不是 JSON\n{}\n");
+  let J = await fresh();
+  assert.throws(() => J.backupContent(), (e: Error) => /badhead/.test(e.message) && !e.message.includes("不是 JSON"));
+  rmSync(join(dir, "imports", "badhead.jsonl"));
+  // 說明是好的，內容有一則壞了，而且之前沒讀過這一批
+  const head = { id: "badrow", at: 1, file: "x.txt", hash: "h", chat: U, chatName: "小明", me: "", people: {}, given: [], timezone: "UTC", shiftHours: 0, total: 1, from: 1, to: 1, unknown: [] };
+  writeFileSync(join(dir, "imports", "badrow.jsonl"), JSON.stringify(head) + "\n{壞掉的一則\n");
+  J = await fresh();
+  assert.throws(() => J.backupContent(), (e: Error) => /badrow/.test(e.message) && !e.message.includes("壞掉的一則"));
+  await assert.rejects(() => E.makeBackup(meta(), { archive: [], batches: [{ head: JSON.stringify(head), rows: ["{壞掉的一則"] }] }), /badrow 有 1 則壞了/);
+  rmSync(join(dir, "imports", "badrow.jsonl"));
+  // 還原的存檔有一行壞了：整批不算，不會只出現前面幾則
+  const good = JSON.stringify({ id: "9001", chat: U, from: U, fromName: "小明", text: "壞行前面的", time: at(5, 8, 0), contentType: "NONE" });
+  writeFileSync(join(dir, "imports", "halfrest.jsonl"), JSON.stringify({ ...head, id: "halfrest", total: 2, restored: "archive" }) + "\n" + good + "\n{壞\n");
+  J = await fresh();
+  assert.ok(![...J.withImports(readArchive())].some((m) => m.id === "9001"), "整批讀得了才算進來");
+  assert.deepEqual(J.missingImports().map((m) => m.import), ["halfrest"]);
+  rmSync(join(dir, "imports", "halfrest.jsonl"));
+  console.log("過　 來源有壞掉的行或批次：停下來說是哪一批、幾行，不做出缺東西的備份");
+}
+
 // ---- CLI：export／backup／restore 的流程（daemon 換成直接叫同一組函式）
 {
   const { runExportCommand } = await import("./export-cli.js");
+  let unread: number | undefined;
   const ask = async (req: any) => {
     try {
-      const data = req.cmd === "exportTxt" ? [...I.exportMessages(req.chat)].map(([mid, messages]) => ({ mid, name: mid === U ? "小明" : "讀書會", direct: mid.startsWith("u"), messages }))
-        : req.cmd === "exportBackup" ? { account: ME, chat: req.chat ?? null, content: I.backupContent(req.chat) }
+      const data = req.cmd === "exportTxt" ? { chats: [...I.exportMessages(req.chat).chats].map(([mid, messages]) => ({ mid, name: mid === U ? "小明" : "讀書會", direct: mid.startsWith("u"), messages })), unreadable: unread }
+        : req.cmd === "exportBackup" ? { meta: meta(req.chat ?? null), content: I.backupContent(req.chat) }
         : await I.restoreBackup(ME, req);
       return { ok: true, data };
     } catch (err) { return { ok: false, error: (err as Error).message }; }
@@ -210,6 +263,13 @@ const PASS = "綠色的山 下雨的早上 7 隻貓";
   assert.deepEqual(readdirSync(folder).sort(), ["小明.txt", "讀書會.txt"], "一個聊天室一個檔");
   r = await quiet(() => runExportCommand("export", ["--all", folder], ask, answers()));
   assert.match(r.said, /已經有東西/, "不蓋掉別的檔");
+  assert.ok(r.said.indexOf("沒有加密") < r.said.indexOf("已經有東西"), "寫檔前就提醒");
+  unread = 2;
+  r = await quiet(() => runExportCommand("export", [U, join(out, "部分.txt")], ask, answers()));
+  assert.equal(r.code, 1, "有幾行讀不到：照樣匯出，但要講");
+  assert.match(r.said, /2 行/);
+  assert.ok(existsSync(join(out, "部分.txt")));
+  unread = undefined;
 
   const locked = join(out, "有密碼.enilbackup");
   r = await quiet(() => runExportCommand("backup", ["--all", locked], ask, answers(PASS, PASS)));
@@ -225,6 +285,8 @@ const PASS = "綠色的山 下雨的早上 7 隻貓";
   r = await quiet(() => runExportCommand("backup", [U, join(out, "沒密碼.enilbackup"), "--no-password"], ask, answers("yes")));
   assert.equal(r.code, 0);
   assert.ok(readFileSync(join(out, "沒密碼.enilbackup"), "utf8").includes("給 CLI"));
+  r = await quiet(() => runExportCommand("backup", [U, join(out, "沒密碼2.enilbackup"), "--no-password", "--yes"], ask, answers()));
+  assert.equal(r.code, 0, "參數給齊了就不用問");
 
   await empty();
   r = await quiet(() => runExportCommand("restore", [locked], ask, answers(PASS)));

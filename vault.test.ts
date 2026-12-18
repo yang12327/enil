@@ -120,6 +120,10 @@ if (!scenario) {
     assert.equal(await f.openVault(), undefined);
     assert.equal(f.searchArchive(f.latest(f.readArchive()), SECRET).total, 2);
     assert.equal(f.unreadableLines(), 3);
+    // 有解不開的行：完整備份停下來講幾行，txt 匯出照給但講出來
+    const I = await import("./imports.js");
+    assert.throws(() => I.backupContent(), /3 行解不開/);
+    assert.equal(I.exportMessages().unreadable, 3);
     // 再存一則：原本的每一行都還在，不動它
     f.appendArchive(msg("4"));
     assert.deepEqual(readFileSync(at("archive.jsonl"), "utf8").split("\n").slice(0, 6), rows);
@@ -169,7 +173,7 @@ if (!scenario) {
         await I.editImport(people, { import: one.id, chat: U });
         // 從備份還原的也照加密的規則存
         const bk = join(tmpdir(), `enil-${process.pid}.enilbackup`);
-        writeFileSync(bk, await (await import("./export.js")).makeBackup("ume", null, { archive: [JSON.stringify(msg("77"))], batches: [] }));
+        writeFileSync(bk, await (await import("./export.js")).makeBackup({ account: "ume", chat: null, created: 1 }, { archive: [JSON.stringify(msg("77"))], batches: [] }));
         const restored = (await I.restoreBackup("ume", { path: bk })).archive.id!;
         rmSync(bk);
         assert.equal(texts().length, 3); // 撤回的那批不算

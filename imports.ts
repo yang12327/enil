@@ -5,10 +5,10 @@
 import { createHash, randomBytes } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import { basename } from "node:path";
-import { batchFiles, BrokenBatch, byPlace, deleteBatch, discardBatch, moveBatch, readArchive, readBatch, readBatchHead, writeBatch } from "./archive.js";
+import { batchFiles, BrokenBatch, byPlace, deleteBatch, discardBatch, moveBatch, readArchive, readBatch, readBatchHead, unreadableLines, writeBatch } from "./archive.js";
 import { ChatView, hoursOff, NO_MID } from "./import-merge.js";
 import { borrow } from "./import-upload.js";
-import { BackupError, readBackup } from "./export.js";
+import { BACKUP_MAX_BYTES, type BackupBatch, type BackupContent, BackupError, checkContent, readBackup } from "./export.js";
 import type { Line, Msg } from "./line.js";
 import { type LineTxtResult, parseLineTxt } from "./line-txt.js";
 import { expandHome } from "./paths.js";
@@ -141,26 +141,40 @@ const messagesOf = (head: Head, rows: Row[]): Msg[] => rows.map((r, i) => ({
 const live = () => entries().flatMap((e) => e.removed || e.error || !e.head ? [] : [e.head]);
 const usable = () => live().filter((h) => !h.restored);
 
-let restoredMemo: { lines: readonly string[]; key: string; base: number; all: string[] } | undefined;
+let restoredMemo: { lines: readonly string[]; key: string; base: number; all: string[]; chats: Set<string> } | undefined;
 /**
  * 存檔加上從備份還原的那幾批，格式一樣。還原的放前面：同一則兩邊都有時，以存檔的為準。
  * 沒有還原過就是 lines 本身。存檔只會往後加，所以這份也只往後加，接的人才能接著讀。
+ * 一批要整批讀得了才算進來，壞掉的整批略過、記在 missingImports()。
  */
-export function withRestored(lines: readonly string[]): readonly string[] {
-  const heads = live().filter((h) => h.restored);
-  if (!heads.length) return lines;
-  const key = heads.map((h) => h.id).join();
+export function withRestored(lines: readonly string[], heads = live()): readonly string[] {
+  const restored = heads.filter((h) => h.restored);
+  if (!restored.length) { restoredMemo = undefined; return lines; }
+  const key = restored.map((h) => h.id).join();
   if (restoredMemo?.lines !== lines || restoredMemo.key !== key) {
     const mine: string[] = [];
-    for (const h of heads) {
-      try { for (const l of readBatch(h.id, false).rows()) mine.push(JSON.stringify({ ...JSON.parse(l), imported: h.id })); }
-      catch (err) { known!.get(h.id)!.error = reasonOf(err); }
+    const chats = new Set<string>();
+    for (const h of restored) {
+      try {
+        const batch = readBatch(h.id, false).rows().map((l, i) => {
+          const m = parsed<Msg>(l, `第 ${i + 1} 則`, (x) => typeof x?.id === "string" && typeof x.chat === "string" && typeof x.time === "number");
+          return m;
+        });
+        for (const m of batch) { mine.push(JSON.stringify({ ...m, imported: h.id })); chats.add(m.chat); }
+      } catch (err) { known!.get(h.id)!.error = reasonOf(err); }
     }
-    restoredMemo = { lines, key, base: mine.length, all: mine };
+    restoredMemo = { lines, key, base: mine.length, all: mine, chats };
   }
   const m = restoredMemo;
   for (let i = m.all.length - m.base; i < lines.length; i++) m.all.push(lines[i]);
   return m.all;
+}
+
+/** 這個聊天室有沒有從備份還原的訊息。沒還原過的人只多看一次批次清單。 */
+export function hasRestored(chat: string): boolean {
+  if (!live().some((h) => h.restored)) return false;
+  withRestored(readArchive());
+  return restoredMemo?.chats.has(chat) ?? false;
 }
 
 /** 某聊天室已經匯入的，後面可以再加一批還沒寫進去的。讀到壞掉的一批就記下來、略過。 */
@@ -183,8 +197,9 @@ export function importedView(chat: string): ChatView | undefined {
 
 /** 存檔加上匯入的，去掉重複，沒有順序。給 chat 就只保證那個聊天室的齊全。讀不了的那幾批要另外問 missingImports()。 */
 export function withImports(lines: readonly string[], chat?: string): Iterable<Msg> {
-  const chats = new Set(usable().map((head) => head.chat).filter((c) => chat === undefined || c === chat));
-  lines = withRestored(lines);
+  const heads = live();
+  const chats = new Set(heads.filter((h) => !h.restored).map((head) => head.chat).filter((c) => chat === undefined || c === chat));
+  lines = withRestored(lines, heads);
   if (!chats.size) return latest(lines);
   return function* () {
     for (const m of latest(lines)) if (!chats.has(m.chat)) yield m;
@@ -320,7 +335,7 @@ async function namesIn(line: Account, chat: string): Promise<Map<string, Set<str
   };
   if (chat.startsWith("u")) add(await line.nameOf(chat), chat);
   if (chat.startsWith("c")) for (const m of await membersOf(line, chat)) add(m.name, m.mid);
-  if (!isImportedChat(chat)) for (const m of latest(readArchive())) if (m.chat === chat && m.from && m.fromName) add(m.fromName, m.from);
+  if (!isImportedChat(chat)) for (const m of latest(withRestored(readArchive()))) if (m.chat === chat && m.from && m.fromName) add(m.fromName, m.from);
   return names;
 }
 
@@ -504,21 +519,22 @@ export interface RestoreRequest {
 }
 
 /**
- * 把 .enilbackup 還原成匯入的批次：存檔的部分一批（只放這裡還沒有的訊息編號），匯入的每批照原本的編號放回去
- * （已經有的略過）。整份核對過才開始寫，寫到一半出錯就把這次寫的收回。所以同一份還原兩次，第二次什麼都不多。
+ * 把 .enilbackup 還原成匯入的批次：存檔的部分一批（只放這裡還沒有的訊息編號），匯入的每批照原本的編號放回去，
+ * 撤回的照樣是撤回的（這裡已經有同一個編號的就略過，撤回的也不會被放回來）。整份核對過才開始寫，寫到一半出錯就把這次寫的收回。
+ * 所以同一份還原兩次，第二次什麼都不多。程式在兩批之間被強制結束的話會留下前面幾批，再還原一次就會補齊。
  */
 export const restoreBackup = (me: string, req: RestoreRequest) => alone(async () => {
   requireVault(); // 沒有鑰匙就先講，不用等讀完整份
   const path = expandHome(String(req.path ?? ""));
-  if ((await stat(path)).size > MAX_BYTES * 2) throw new Error("檔案超過 400 MB");
+  if ((await stat(path)).size > BACKUP_MAX_BYTES) throw new BackupError(`檔案超過 ${BACKUP_MAX_BYTES / 1024 / 1024} MB，不是 enil 寫得出來的備份`);
   const raw = await readFile(path);
   const hash = createHash("sha256").update(raw).digest("hex");
   let backup: Awaited<ReturnType<typeof readBackup>>;
   try { backup = await readBackup(raw.toString("utf8"), req.passphrase); } catch (err) {
     throw err instanceof BackupError ? err : new Error("備份檔讀不了");
   }
-  const { head: bh, content } = backup;
-  if (bh.account !== me) throw new Error("這是別的 LINE 帳號的備份，不能還原到這個帳號。要還原的話，先用備份時的帳號登入");
+  const { meta, content } = backup;
+  if (meta.account !== me) throw new Error("這是別的 LINE 帳號的備份，不能還原到這個帳號。要還原的話，先用備份時的帳號登入");
   await breathe();
 
   // 存檔：這裡已經有的訊息編號整個略過（同一則的每個版本一起）
@@ -528,9 +544,7 @@ export const restoreBackup = (me: string, req: RestoreRequest) => alone(async ()
   const fresh = new Set<string>(), dup = new Set<string>();
   let from = Infinity, to = -Infinity;
   for (const l of content.archive) {
-    let m: Msg;
-    try { m = JSON.parse(l); } catch { throw new BackupError("備份檔裡有一則壞了"); }
-    if (typeof m?.id !== "string" || typeof m.chat !== "string" || typeof m.time !== "number") throw new BackupError("備份檔裡有一則壞了");
+    const m = JSON.parse(l) as Msg; // readBackup 核對過
     if (have.has(m.id)) { dup.add(m.id); continue; }
     fresh.add(m.id);
     rows.push(l);
@@ -539,71 +553,105 @@ export const restoreBackup = (me: string, req: RestoreRequest) => alone(async ()
 
   // 匯入的批次：照原本的編號，已經有的（含撤回的）略過
   entries();
-  const batches: { id: string; head: Head; rows: string[] }[] = [];
+  const batches: { head: Head; rows: string[]; removed: boolean }[] = [];
   const skipped: string[] = [];
   for (const b of content.batches) {
-    const head = (() => { try { return headOf(b.head); } catch { throw new BackupError("備份檔裡有一批的說明壞了"); } })();
-    if (typeof head.id !== "string" || !/^[\w-]+$/.test(head.id) || head.total !== b.rows.length) throw new BackupError("備份檔裡有一批的說明壞了");
-    b.rows.forEach((r, i) => { try { rowOf(r, i); } catch { throw new BackupError("備份檔裡有一批的內容壞了"); } });
-    if (known!.has(head.id) || batches.some((x) => x.id === head.id)) skipped.push(head.id);
-    else batches.push({ id: head.id, head, rows: b.rows });
+    const head = headOf(b.head);
+    if (known!.has(head.id) || batches.some((x) => x.head.id === head.id)) skipped.push(head.id);
+    else batches.push({ head, rows: b.rows, removed: Boolean(b.removed) });
   }
 
   const id = Date.now().toString(36) + randomBytes(3).toString("hex");
   const archiveHead: Head | undefined = rows.length ? {
-    id, at: Date.now(), file: basename(path), hash, chat: bh.chat ?? "", chatName: "從備份還原的存檔", me: "", people: {}, given: [],
+    id, at: Date.now(), file: basename(path), hash, chat: meta.chat ?? "", chatName: "從備份還原的存檔", me: "", people: {}, given: [],
     timezone: Intl.DateTimeFormat().resolvedOptions().timeZone, shiftHours: 0, total: rows.length, from, to, unknown: [], restored: "archive",
   } : undefined;
   const result = {
-    file: basename(path), created: bh.created, chat: bh.chat, total: backup.total,
+    file: basename(path), created: meta.created, chat: meta.chat, total: backup.total,
     archive: { added: fresh.size, duplicates: dup.size, id: archiveHead?.id },
-    imports: { added: batches.map((b) => ({ id: b.id, chat: b.head.chat, chatName: b.head.chatName, total: b.head.total })), duplicates: skipped },
+    imports: {
+      added: batches.map((b) => ({ id: b.head.id, chat: b.head.chat, chatName: b.head.chatName, total: b.head.total, ...(b.removed && { removed: true }) })),
+      duplicates: skipped,
+    },
   };
   if (req.preview) return result;
 
+  if (archiveHead) batches.push({ head: archiveHead, rows, removed: false });
   const written: string[] = [];
   try {
     for (const b of batches) {
-      await writeBatch(b.id, function* () { yield JSON.stringify(b.head); yield* b.rows; }());
-      written.push(b.id);
-    }
-    if (archiveHead) {
-      await writeBatch(archiveHead.id, function* () { yield JSON.stringify(archiveHead); yield* rows; }());
-      written.push(archiveHead.id);
+      await writeBatch(b.head.id, function* () { yield JSON.stringify(b.head); yield* b.rows; }());
+      written.push(b.head.id);
     }
   } catch (err) {
     for (const w of written) discardBatch(w);
     throw err;
   }
-  for (const b of batches) { known!.set(b.id, { id: b.id, removed: false, head: b.head }); views.delete(b.head.chat); }
-  if (archiveHead) known!.set(archiveHead.id, { id: archiveHead.id, removed: false, head: archiveHead });
+  for (const b of batches) {
+    if (b.removed) moveBatch(b.head.id, true); // 撤回的照樣是撤回的
+    known!.set(b.head.id, { id: b.head.id, removed: b.removed, head: b.head });
+    views.delete(b.head.chat);
+  }
   return result;
 });
 
-/** 要放進完整備份的：存檔的原始資料（含還原過的）與沒撤回的每一批匯入。chat 沒給是全部。 */
-export function backupContent(chat?: string): { archive: string[]; batches: { head: string; rows: string[] }[] } {
+/**
+ * 要放進完整備份的：存檔的原始資料（含還原過的）與每一批匯入（含撤回的）。chat 沒給是全部。
+ * 有讀不了的就丟 BackupError、講是哪一批或幾行：備份成功要代表資料是齊的。
+ */
+export function backupContent(chat?: string): BackupContent {
+  const lines = readArchive();
+  const unreadable = unreadableLines();
+  if (unreadable) throw new BackupError(`存檔有 ${unreadable} 行解不開，備份會少東西。先找回解得開的鑰匙再備份`);
+  const all = entries();
+  const broken = all.filter((e) => e.error && (chat === undefined || !e.head || e.head.chat === chat || e.head.restored));
+  if (broken.length) throw new BackupError(`有 ${broken.length} 批匯入讀不了（${broken.map((e) => e.id).join("、")}），備份會少東西。先撤回並刪掉，或修好再備份`);
+
   const archive: string[] = [];
-  for (const l of withRestored(readArchive())) {
-    let m: Msg & { imported?: string };
-    try { m = JSON.parse(l); } catch { continue; } // 壞掉的一行，存檔本來就略過
-    if (chat !== undefined && m.chat !== chat) continue;
-    if (m.imported) { const { imported: _, ...rest } = m; archive.push(JSON.stringify(rest)); } else archive.push(l);
+  let bad = 0;
+  const add = (l: string) => {
+    let m: Msg;
+    try { m = JSON.parse(l); } catch { bad++; return; }
+    if (chat === undefined || m.chat === chat) archive.push(l);
+  };
+  lines.forEach(add);
+  if (bad) throw new BackupError(`存檔有 ${bad} 行壞了，看不出是哪個聊天室的，備份會少東西`);
+
+  const rowsOf = (e: Entry) => {
+    try {
+      const { head, total, rows } = readBatch(e.id, e.removed);
+      const list = rows();
+      if (total !== e.head!.total) throw new BrokenBatch(`應該有 ${e.head!.total} 則，只有 ${total} 則`);
+      return { head, rows: list };
+    } catch (err) { throw new BackupError(`匯入的 ${e.id} 讀不了：${reasonOf(err)}`); }
+  };
+  const batches: BackupBatch[] = [];
+  for (const e of all) {
+    if (!e.head) continue;
+    if (e.head.restored) {
+      // 還原過的存檔：沒撤回的併回存檔那部分；撤回的保留成一批，只留這個聊天室的
+      const { head, rows } = rowsOf(e);
+      const mine = rows.filter((l) => chat === undefined || (JSON.parse(l) as Msg).chat === chat);
+      if (!e.removed) mine.forEach((l) => archive.push(l));
+      else if (mine.length) batches.push({ head: JSON.stringify({ ...JSON.parse(head), total: mine.length }), rows: mine, removed: true });
+    } else if (chat === undefined || e.head.chat === chat) {
+      const { head, rows } = rowsOf(e);
+      batches.push({ head, rows, ...(e.removed && { removed: true }) });
+    }
   }
-  const batches = usable().filter((h) => chat === undefined || h.chat === chat).map((h) => {
-    const { head, rows } = readBatch(h.id, false);
-    return { head, rows: rows() };
-  });
-  return { archive, batches };
+  const content = { archive, batches };
+  checkContent(content); // 跟還原前同一套檢查：備份得出來就還原得了
+  return content;
 }
 
-/** 要匯出成 txt 的：每個聊天室去掉重複、舊到新。聊天室名字由呼叫的人補。 */
-export function exportMessages(chat?: string): Map<string, Msg[]> {
-  const out = new Map<string, Msg[]>();
+/** 要匯出成 txt 的：每個聊天室去掉重複、舊到新。unreadable：存檔有幾行解不開、沒算進去。 */
+export function exportMessages(chat?: string): { chats: Map<string, Msg[]>; unreadable: number } {
+  const chats = new Map<string, Msg[]>();
   for (const m of withImports(readArchive(), chat)) {
     if (chat !== undefined && m.chat !== chat) continue;
-    const list = out.get(m.chat);
-    if (list) list.push(m); else out.set(m.chat, [m]);
+    const list = chats.get(m.chat);
+    if (list) list.push(m); else chats.set(m.chat, [m]);
   }
-  for (const list of out.values()) list.sort(byPlace);
-  return out;
+  for (const list of chats.values()) list.sort(byPlace);
+  return { chats, unreadable: unreadableLines() };
 }

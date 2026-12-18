@@ -58,32 +58,42 @@ export function toLineTxt(chatName: string, direct: boolean, messages: readonly 
   return "\ufeff" + out.join("\r\n") + "\r\n";
 }
 
-/** 拿聊天室名稱當檔名：拿掉各系統不收的字，太長的截掉。同名的由呼叫的人加編號。 */
-export const fileNameOf = (name: string): string =>
-  (name.replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_").replace(/^[.\s]+|[.\s]+$/g, "").slice(0, 80) || "chat") + ".txt";
+
+const RESERVED = /^(con|prn|aux|nul|com\d|lpt\d)$/i; // Windows 不給這些名字
+/** 拿聊天室名稱當檔名：拿掉各系統不收的字，先截短再加序號（n 從 2 開始），後綴一定放得下。 */
+export function fileNameOf(name: string, n = 1): string {
+  let base = name.replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_").replace(/^[.\s]+|[.\s]+$/g, "").slice(0, 80) || "chat";
+  if (RESERVED.test(base)) base = `_${base}`;
+  return `${base}${n > 1 ? ` (${n})` : ""}.txt`;
+}
 
 // ------------------------------------------------------------------ 完整備份
 
 export const BACKUP_FORMAT = "enil-backup";
 const VERSION = 1;
+/** 備份檔最大多大。寫的時候跟還原的時候是同一個數字，寫得出來就一定還原得了。 */
+export const BACKUP_MAX_BYTES = 400 * 1024 * 1024;
 /** 只放在本機的路徑，到了別台電腦也沒用。 */
 const LOCAL_ONLY = ["mediaPath", "thumbPath", "fromAvatar"] as const;
 
-/** 備份的第一行，不加密：還原前要先看得出是誰的、有沒有密碼。 */
+/** 備份的第一行，不加密：只有認得出是備份、哪一版、怎麼解開。誰的、哪個聊天室放在加密的內容裡。 */
 export interface BackupHead {
   format: typeof BACKUP_FORMAT;
   v: number;
+  /** 有設密碼才有：內容用的鑰匙，被密碼包住 */
+  key?: { kid: string; wrapped: Wrapped };
+}
+/** 內容的第一行。 */
+export interface BackupMeta {
   /** 備份時登入的 LINE 帳號（mid）。別的帳號不能還原 */
   account: string;
   /** 只備份一個聊天室時是它的 mid；全部是 null */
   chat: string | null;
   created: number;
-  /** 有設密碼才有：內容用的鑰匙，被密碼包住 */
-  key?: { kid: string; wrapped: Wrapped };
 }
 
-/** 一批匯入：第一行說明（含對應結果），後面一則一行，跟 imports/ 裡的檔一樣，只是沒加密。 */
-export interface BackupBatch { head: string; rows: string[] }
+/** 一批匯入：第一行說明（含對應結果），後面一則一行，跟 imports/ 裡的檔一樣，只是沒加密。removed：撤回的。 */
+export interface BackupBatch { head: string; rows: string[]; removed?: boolean }
 export interface BackupContent {
   /** 存檔的原始資料，一則一行，同一則的每個版本都在 */
   archive: string[];
@@ -93,8 +103,34 @@ export interface BackupContent {
 /** 檔尾：總則數與檢查碼。檢查碼算的是前面每一行（原樣，含換行）。 */
 interface Tail { end: true; total: number; sha256: string }
 
-const bindOf = (h: BackupHead) => JSON.stringify([h.format, h.v, h.account, h.chat, h.created, h.key?.kid ?? ""]);
+const bindOf = (h: BackupHead) => JSON.stringify([h.format, h.v, h.key?.kid ?? ""]);
 const totalOf = (c: BackupContent) => c.archive.length + c.batches.reduce((n, b) => n + b.rows.length, 0);
+
+/** 備份檔讀不了，或內容有問題做不出備份。訊息可以直接給人看，不含內容。 */
+export class BackupError extends Error {}
+
+const parse = (l: string): any => { try { return JSON.parse(l); } catch { return undefined; } };
+const isMsg = (m: any) => typeof m?.id === "string" && typeof m.chat === "string" && typeof m.time === "number";
+const isRow = (r: any) => typeof r?.time === "number" && typeof r.text === "string" && typeof r.fromName === "string";
+
+/**
+ * 內容對不對：存檔每一行、每一批的說明與每一則。備份前與還原前都走這裡，備份得出來的就還原得了。
+ * 錯誤只講哪一批、幾行，不帶內容。回傳每一批的編號。
+ */
+export function checkContent(c: BackupContent): string[] {
+  const bad = c.archive.filter((l) => !isMsg(parse(l))).length;
+  if (bad) throw new BackupError(`存檔有 ${bad} 行壞了`);
+  return c.batches.map((b, i) => {
+    const h = parse(b.head);
+    const id = typeof h?.id === "string" && /^[\w-]+$/.test(h.id) ? h.id : undefined;
+    const name = id ? `匯入的 ${id} ` : `第 ${i + 1} 批匯入`;
+    if (!id || typeof h.chat !== "string" || typeof h.people !== "object" || h.total !== b.rows.length) throw new BackupError(`${name}的說明壞了`);
+    const ok = h.restored === "archive" ? isMsg : isRow;
+    const broken = b.rows.filter((r) => !ok(parse(r))).length;
+    if (broken) throw new BackupError(`${name}有 ${broken} 則壞了`);
+    return id;
+  });
+}
 
 const strip = (line: string): string => {
   const m = JSON.parse(line) as Record<string, unknown>;
@@ -104,10 +140,11 @@ const strip = (line: string): string => {
 
 /**
  * 寫成備份檔的內容。有密碼時，除了第一行，每一行都用內容鑰匙加密（檔尾也是，改不了總數）。
- * 沒有密碼是明文，呼叫的人要先跟人確認過。
+ * 沒有密碼是明文，呼叫的人要先跟人確認過。內容有問題、或比還原收得下的大，就丟 BackupError，什麼都不給。
  */
-export async function makeBackup(account: string, chat: string | null, content: BackupContent, passphrase?: string, now = Date.now()): Promise<string> {
-  const head: BackupHead = { format: BACKUP_FORMAT, v: VERSION, account, chat, created: now };
+export async function makeBackup(meta: BackupMeta, content: BackupContent, passphrase?: string, max = BACKUP_MAX_BYTES): Promise<string> {
+  checkContent(content);
+  const head: BackupHead = { format: BACKUP_FORMAT, v: VERSION };
   let seal = (s: string) => s;
   if (passphrase !== undefined) {
     const key = newKey();
@@ -116,30 +153,28 @@ export async function makeBackup(account: string, chat: string | null, content: 
     const v = vaultOf(key);
     seal = (s) => v.seal("import", s);
   }
-  const lines = [JSON.stringify(head)];
+  const lines = [JSON.stringify(head), seal(JSON.stringify({ meta }))];
   for (const l of content.archive) lines.push(seal(JSON.stringify({ a: strip(l) })));
   for (const b of content.batches) {
-    lines.push(seal(JSON.stringify({ h: b.head, n: b.rows.length })));
+    lines.push(seal(JSON.stringify({ h: b.head, n: b.rows.length, ...(b.removed && { removed: true }) })));
     for (const r of b.rows) lines.push(seal(JSON.stringify({ r })));
   }
   const body = lines.map((l) => l + "\n").join("");
   const tail: Tail = { end: true, total: totalOf(content), sha256: createHash("sha256").update(body).digest("hex") };
-  return body + seal(JSON.stringify(tail)) + "\n";
+  const text = body + seal(JSON.stringify(tail)) + "\n";
+  const bytes = Buffer.byteLength(text);
+  if (bytes > max) {
+    throw new BackupError(`備份會有 ${Math.ceil(bytes / 1024 / 1024)} MB，超過還原收得下的 ${Math.floor(max / 1024 / 1024)} MB。請改成一個聊天室一個備份`);
+  }
+  return text;
 }
 
-/** 備份檔讀不了。訊息可以直接給人看，不含內容。 */
-export class BackupError extends Error {}
-
-/** 只看第一行：誰的、有沒有密碼。 */
+/** 只看第一行：認不認得、有沒有密碼。 */
 export function backupHeadOf(text: string): BackupHead {
-  const first = text.slice(0, Math.max(0, text.indexOf("\n")));
-  let h: BackupHead;
-  try { h = JSON.parse(first); } catch { throw new BackupError("不是 enil 的備份檔"); }
+  const end = text.indexOf("\n");
+  const h = parse(end < 0 ? "" : text.slice(0, end)) as BackupHead | undefined;
   if (h?.format !== BACKUP_FORMAT) throw new BackupError("不是 enil 的備份檔");
   if (h.v !== VERSION) throw new BackupError(`備份檔是第 ${h.v} 版，這個 enil 只讀得懂第 ${VERSION} 版，要先更新`);
-  if (typeof h.account !== "string" || !h.account || (h.chat !== null && typeof h.chat !== "string") || typeof h.created !== "number") {
-    throw new BackupError("備份檔的說明壞了");
-  }
   if (h.key !== undefined) {
     if (typeof h.key?.kid !== "string") throw new BackupError("備份檔的說明壞了");
     try { checkWrapped(h.key.wrapped); } catch (err) { throw new BackupError((err as Error).message); }
@@ -148,10 +183,10 @@ export function backupHeadOf(text: string): BackupHead {
 }
 
 /**
- * 整份讀進來、全部核對過才回傳：密碼錯、被截斷、被改過都丟 BackupError，什麼都不給。
+ * 整份讀進來、全部核對過才回傳：密碼錯、被截斷、被改過、內容壞了都丟 BackupError，什麼都不給。
  * 不檢查帳號，那要跟現在登入的比，由呼叫的人做。
  */
-export async function readBackup(text: string, passphrase?: string): Promise<{ head: BackupHead; content: BackupContent; total: number }> {
+export async function readBackup(text: string, passphrase?: string): Promise<{ head: BackupHead; meta: BackupMeta; content: BackupContent; total: number }> {
   const head = backupHeadOf(text);
   if (!text.endsWith("\n")) throw new BackupError("備份檔不完整：被截斷了");
   const lines = text.slice(0, -1).split("\n");
@@ -166,22 +201,30 @@ export async function readBackup(text: string, passphrase?: string): Promise<{ h
   }
   const json = <T>(s: string): T => { try { return JSON.parse(open(s)); } catch (err) { throw err instanceof BackupError ? err : new BackupError("備份檔被改過，或內容不完整"); } };
 
+  if (lines.length < 3) throw new BackupError("備份檔不完整：被截斷了");
   const tail = json<Partial<Tail>>(lines.at(-1)!);
   if (tail.end !== true) throw new BackupError("備份檔不完整：被截斷了");
   const body = lines.slice(0, -1).map((l) => l + "\n").join("");
   if (createHash("sha256").update(body).digest("hex") !== tail.sha256) throw new BackupError("備份檔被改過：檢查碼不符");
 
+  const meta = json<{ meta?: BackupMeta }>(lines[1]).meta;
+  if (typeof meta?.account !== "string" || !meta.account || (meta.chat !== null && typeof meta.chat !== "string") || typeof meta.created !== "number") {
+    throw new BackupError("備份檔的說明壞了");
+  }
   const content: BackupContent = { archive: [], batches: [] };
   let want = 0;
-  for (const line of lines.slice(1, -1)) {
-    const x = json<{ a?: string; h?: string; n?: number; r?: string }>(line);
+  for (const line of lines.slice(2, -1)) {
+    const x = json<{ a?: string; h?: string; n?: number; r?: string; removed?: boolean }>(line);
     if (typeof x.a === "string" && !want) content.archive.push(x.a);
-    else if (typeof x.h === "string" && Number.isInteger(x.n) && !want) { content.batches.push({ head: x.h, rows: [] }); want = x.n!; }
-    else if (typeof x.r === "string" && want) { content.batches.at(-1)!.rows.push(x.r); want--; }
+    else if (typeof x.h === "string" && Number.isInteger(x.n) && !want) {
+      content.batches.push({ head: x.h, rows: [], ...(x.removed === true && { removed: true }) });
+      want = x.n!;
+    } else if (typeof x.r === "string" && want) { content.batches.at(-1)!.rows.push(x.r); want--; }
     else throw new BackupError("備份檔被改過：內容的順序不對");
   }
   if (want) throw new BackupError("備份檔不完整：有一批少了幾則");
   const total = totalOf(content);
   if (total !== tail.total) throw new BackupError(`備份檔不完整：應該有 ${tail.total} 則，只有 ${total} 則`);
-  return { head, content, total };
+  checkContent(content);
+  return { head, meta, content, total };
 }

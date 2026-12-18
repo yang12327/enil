@@ -166,13 +166,12 @@ if (cmd === "broadcast" && !readonlyBlocked) {
   }
 }
 
-// 這兩個讀的是存檔，登不登入都能用；daemon 沒開就自己讀檔。archive 的 stdout 只放存檔的內容，錯誤走 stderr ——
-// 後面通常接 jq，錯誤混進去會被篩掉，看起來就像「沒有」。
+// 匯出、備份、還原：只有要問密碼或 yes 的時候才需要終端機，參數都給齊了就照常跑。
 const onExport = cmd === "export" || cmd === "backup" || cmd === "restore";
 if (onExport) {
   try {
     process.exitCode = await runExportCommand(cmd, rest, ask, (q, hidden) => {
-      if (!process.stdin.isTTY) throw new Error("要在終端機裡跑：密碼與確認要有人打");
+      if (!process.stdin.isTTY) throw new Error("這一步要有人打密碼或確認，請在終端機裡跑");
       return askHuman(q, hidden, process.stderr);
     });
   } catch (err) {
@@ -181,6 +180,8 @@ if (onExport) {
   }
 }
 
+// 這兩個讀的是存檔，登不登入都能用；daemon 沒開就自己讀檔。archive 的 stdout 只放存檔的內容，錯誤走 stderr ——
+// 後面通常接 jq，錯誤混進去會被篩掉，看起來就像「沒有」。
 const onArchive = cmd === "search" || cmd === "archive";
 if (onArchive) {
   // 接 head 之類的，拿夠了就會先關掉：安靜結束，不是錯誤。
