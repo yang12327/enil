@@ -63,6 +63,14 @@ if (op) {
   else if (op === "delete") (await import("./archive.js")).deleteBatch(process.argv[3]);
   else if (op === "rotate" && !readVault()!.old && readVault()!.drop?.some((d: any) => d.from === "rotate")) out = await m.dropPending(); // 跟指令一樣：上次換好了，只差刪舊的
   else if (op === "blocked") out = await m.resetBlocked();
+  else if (op === "late-confirm") { // 確認時剛好過了期限、清理的計時器還沒輪到
+    const v = await import("./vault.js");
+    const failed = await openVault({ passphrase: pass, remember: false });
+    if (failed) throw failed;
+    const { confirm } = await v.exportForDownload(PASS);
+    for (const end = Date.now() + 150; Date.now() < end;) { /* 卡住事件迴圈 */ }
+    out = await v.confirmExport(confirm).then(() => "記了", (err: Error) => err.message);
+  }
   else if (op === "append") { // daemon 收到新訊息時的寫法
     const failed = await openVault({ passphrase: pass, remember: false }); // daemon 啟動時一定先做
     if (failed) throw failed;
@@ -488,6 +496,14 @@ async function test() {
       const again = await cli(b, ["rotate"], [[/略過請輸入 skip/, "skip"]]);
       assert.match(again.text, /archive\.jsonl：換成新鑰匙 0 筆，1 筆沒換、原樣留著/);
       assert.equal(readFileSync(b.at("archive.jsonl"), "latin1"), rows.join("\n"));
+    });
+
+    await check("下載的金鑰備份：過了期限才確認，就算清理的計時器還沒跑也不記", async () => {
+      const b = await opened(true);
+      const before = readFileSync(b.at("vault.json"), "utf8");
+      const r = await run(b, "late-confirm", { ENIL_TEST_EXPORT_KEY_MS: "50" });
+      assert.match(String(r.out), /過期/, r.text);
+      assert.equal(readFileSync(b.at("vault.json"), "utf8"), before);
     });
 
     await check("沒有設定檔、加密過的行是末行且沒有換行：仍然算加密過，不換新鑰匙、不寫明文", async () => {

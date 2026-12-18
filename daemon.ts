@@ -30,7 +30,7 @@ import { backupNameOf, fileNameOf, makeBackup, toLineTxt } from "./export.js";
 import { archiveFrom, latest, searchArchive } from "./search.js";
 import { checkCommand } from "./request.js";
 import { loadVip, saveVip, stateHidden, writeStateFile } from "./state-file.js";
-import { exportHeld, limitRefetch, lockVault, openVault, remembered, requireVault, vaultState } from "./vault.js";
+import { confirmExport, exportForDownload, exportHeld, limitRefetch, lockVault, openVault, remembered, requireVault, vaultState } from "./vault.js";
 import { finishMigration } from "./vault-migrate.js";
 import { readVault, VaultError } from "./vault-store.js";
 import { squareChats, squarePage } from "./square.js";
@@ -213,10 +213,16 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
     closing = true; // 之後的請求一律拒絕，回應寫完就結束（onConn）
     return { locked: true };
   },
-  /** 把金鑰備份到檔案。path 是這台電腦上的完整路徑。 */
+  /** 把金鑰備份到檔案。path 是這台電腦上的完整路徑。download：不寫檔，回內容與確認編號（給網頁下載）。 */
   async "export-key"(_line, req) {
+    if (req.download === true) return exportForDownload(String(req.passphrase ?? ""));
     await exportHeld(String(req.path ?? ""), String(req.passphrase ?? ""));
     return { exported: true };
+  },
+  /** 網頁下載的備份檔已經完整存下來：這時才記「已備份」。 */
+  async "export-key-confirm"(_line, req) {
+    await confirmExport(String(req.confirm ?? ""));
+    return { confirmed: true };
   },
   async login() {
     if (line) return { status: "ok" };
@@ -1056,7 +1062,7 @@ const sha = (s: string) => createHash("sha256").update(s).digest();
 // 先雜湊再比：timingSafeEqual 要兩邊等長，而且長度本身也不該漏出去。
 const tokenOk = (t: unknown) => typeof t === "string" && timingSafeEqual(sha(t), sha(REMOTE_TOKEN));
 
-const NO_SESSION = new Set(["state", "login", "unlock", "lock", "export-key", "file", "push-register", "vip", "search", "archive", "imports", "importRemove", "importRestore", "importDelete", "importedChats", "importUploadStart", "importUploadChunk", "importUploadCancel", "exportTxt", "exportBackup", "exportChunk", "exportCancel", "importBackup"]);
+const NO_SESSION = new Set(["state", "login", "unlock", "lock", "export-key", "export-key-confirm", "file", "push-register", "vip", "search", "archive", "imports", "importRemove", "importRestore", "importDelete", "importedChats", "importUploadStart", "importUploadChunk", "importUploadCancel", "exportTxt", "exportBackup", "exportChunk", "exportCancel", "importBackup"]);
 
 /** 回應裡有匯入訊息的指令。 */
 const WITH_IMPORTS = new Set(["history", "squareRead", "search", "exportTxt"]);
