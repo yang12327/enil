@@ -1156,7 +1156,7 @@ async function test() {
     if (process.platform === "linux") {
       const bin = mkdtempSync(join(tmpdir(), "enil-fake-systemctl-"));
       const as = (v: number) => { writeFileSync(join(bin, "systemctl"), `#!/bin/sh\necho "systemd ${v} (假的)"\n`, { mode: 0o755 }); return { PATH: `${bin}:${process.env.PATH}`, ENIL_KEY_FILE: "", CREDENTIALS_DIRECTORY: "" }; };
-      const steps = [/1\. 準備鑰匙.*\n.*head -c 32/, /2\. 開啟加密.*\n.*enable --store file/, /3\. 加密交給 systemd.*\n.*sudo systemd-creds encrypt --name=enil-key/, /4\. 停掉原本的 user service.*\n.*disable --now enil/, /5\. 安裝系統服務.*\n.*enil-system\.service \| sudo tee \/etc\/systemd\/system\/enil\.service/, /6\. 啟用.*\n.*sudo systemctl enable --now enil/];
+      const steps = [/1\. 準備鑰匙.*\n.*set -o noclobber.*head -c 32.*> \/dev\/shm\/enil-key\)/, /2\. 開啟加密.*\n.*enable --store file/, /3\. .*交給 systemd.*\n.*sudo systemd-creds encrypt --name=enil-key/, /4\. 停掉原本的 user service.*\n.*disable --now enil/, /5\. 安裝系統服務.*\n.*enil-system\.service \| sudo tee \/etc\/systemd\/system\/enil\.service/, /6\. 啟用.*\n.*sudo systemctl enable --now enil/];
       const inOrder = (text: string, from = 0) => { let at = -1; for (const s of steps.slice(from)) { const m = s.exec(text); assert.ok(m && m.index > at, `步驟順序不對：${s}\n${text}`); at = m!.index; } };
 
       await check("systemd 255：--store systemd 與沒有鑰匙檔的 --store file 都印出 sudo 步驟並停住", async () => {
@@ -1174,17 +1174,48 @@ async function test() {
         assert.deepEqual(snapshot(b), before);
       });
 
-      await check("systemd 255：鑰匙檔準備好後開啟，最後印出接下來的 sudo 步驟", async () => {
+      // 開啟成功後印的交付指令要用實際的鑰匙檔：教學暫存檔才叫人刪，自訂的不刪
+      const enableWith = async (key: string) => {
         const b = box();
-        const key = join("/dev/shm", `enil-test-key-${process.pid}`);
-        writeFileSync(key, Buffer.alloc(32, 7).toString("base64") + "\n", { mode: 0o600 });
+        writeFileSync(key, Buffer.alloc(32, 7).toString("base64") + "\n", { mode: 0o600, flag: "wx" }); // 已經有就失敗，不覆寫
         try {
           const on = await cli(b, ["enable", "--store", "file"], [[/輸入 enable 繼續/, "enable"], [/略過請輸入 skip/, "skip"]], { ...as(255), ENIL_KEY_FILE: key });
           assert.equal(on.code, 0, on.text);
           assert.equal(cfg(b).store, "file");
           inOrder(on.text, 2);
           assert.doesNotMatch(on.text, /1\. 準備鑰匙/);
+          const deliver = /3\. .*\n(.*)/.exec(on.text)![1];
+          assert.match(deliver, new RegExp(`systemd-creds encrypt --name=enil-key ${key} /etc/credstore\\.encrypted/enil-key`));
+          return { b, deliver };
         } finally { rmSync(key, { force: true }); }
+      };
+      await check("systemd 255：用教學的暫存鑰匙檔開啟，交付這個檔後刪掉", async () => {
+        if (existsSync("/dev/shm/enil-key")) throw new Error("/dev/shm/enil-key 已經存在，不覆寫，這項沒跑");
+        const { deliver } = await enableWith("/dev/shm/enil-key");
+        assert.match(deliver, /&& rm \/dev\/shm\/enil-key$/);
+      });
+      await check("systemd 255：用自訂的鑰匙檔開啟，交付那個檔、不叫人刪；之後 move、import-key 到 systemd 不給六步", async () => {
+        const key = join("/dev/shm", `enil-test-key-${process.pid}`);
+        const { b, deliver } = await enableWith(key);
+        assert.doesNotMatch(deliver, /rm /);
+        assert.doesNotMatch(deliver, /\/dev\/shm\/enil-key\b/);
+        const before = snapshot(b);
+        for (const args of [["move", "--store", "systemd"], ["import-key", join(b.dir, "沒有這個.enilkey"), "--store", "systemd"]]) {
+          const r = await cli(b, args, [], as(255));
+          assert.equal(r.code, 1, r.text);
+          assert.match(r.text, /systemd 是 255.*\n這裡可以改用 --store passphrase/);
+          assert.doesNotMatch(r.text, /準備鑰匙|開啟加密（/);
+        }
+        assert.deepEqual(snapshot(b), before);
+      });
+      await check("ENIL_KEY_FILE 指到不存在的檔：先報錯，不問確認、不教重建", async () => {
+        const b = box();
+        const before = snapshot(b);
+        const r = await cli(b, ["enable", "--store", "file"], [], { ...as(255), ENIL_KEY_FILE: join(b.dir, "不存在的鑰匙") });
+        assert.equal(r.code, 1);
+        assert.match(r.text, /ENIL_KEY_FILE 指到的檔不存在/);
+        assert.doesNotMatch(r.text, /輸入 enable 繼續|準備鑰匙/);
+        assert.deepEqual(snapshot(b), before);
       });
 
       if (!existsSync("/run/systemd/io.systemd.Credentials")) {

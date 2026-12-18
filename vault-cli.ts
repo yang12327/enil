@@ -110,7 +110,7 @@ async function runImport(file: string, flag?: string) {
   if (!store) {
     const advice = recommend(probeHost());
     console.log(advice.text);
-    store = writable((await ask(`鑰匙要放哪裡（${choices(probeHost()).filter((s) => s !== "file").join("、")}）：`)).trim())!;
+    store = writable((await ask(`鑰匙要放哪裡（${choices(process.platform).filter((s) => s !== "file").join("、")}）：`)).trim())!;
   }
   const passphrase = store === "passphrase" ? await askNew("開機密碼") : undefined;
   await importKey(backup, key, store, { passphrase });
@@ -163,7 +163,7 @@ function droppedOrSay(errors: Converted[], done: string) {
  * 一般使用者請 systemd 保管鑰匙，要 systemd 256 以上而且服務有開。不夠的話講清楚還能怎麼做，不改用別的、也不存明文。
  * 開機後 systemd 還沒準備好的情況不在這裡：daemon 拿不到會一直重試。
  */
-function systemdOrSay(f: HostFacts = probeHost()): void {
+function systemdOrSay(f: HostFacts = probeHost(), firstEnable = false): void {
   if (f.platform !== "linux") throw new Error("systemd 只有 Linux 有，請選別的保管方式。沒有更動任何檔案");
   if ((f.systemd ?? 0) >= 256 && f.userCreds) return;
   if (f.systemd !== undefined && f.systemd >= 256) {
@@ -171,22 +171,30 @@ function systemdOrSay(f: HostFacts = probeHost()): void {
       "可以請管理員啟用 systemd-creds.socket 後再試一次，或改用 --store passphrase，每次開機由人輸入密碼。");
   }
   const why = f.systemd === undefined ? "這台沒有 systemd" : `這台的 systemd 是 ${f.systemd}，一般使用者要 256 以上才能請它保管鑰匙`;
+  // 六步教學只給第一次 enable；import-key、move 換不成系統服務（它要從 enable 開始），只提示可用的
+  if (systemServiceRange(f) && !firstEnable) throw new Error(`${why}，鑰匙不能放在 systemd。沒有更動任何檔案。\n這裡可以改用 --store passphrase，每次開機由人輸入密碼。`);
   throw new Error(`${why}，鑰匙不能放在 systemd。沒有更動任何檔案。\n${recommend(f).text}${systemServiceRange(f) ? "\n\n" + systemServiceSteps() : ""}`);
 }
 
 /** systemd 250～255：一般使用者不能請它保管，但系統服務可以在啟動時交鑰匙檔進來。 */
 const systemServiceRange = (f: HostFacts) => f.platform === "linux" && f.systemd !== undefined && f.systemd >= 250 && f.systemd < 256;
 
+/** 教學裡的暫存鑰匙檔。只有鑰匙來源就是它時，才叫人交付後刪掉。 */
+const TUTORIAL_KEY = "/dev/shm/enil-key";
+
 /**
  * 改用系統服務要做的事，依序印給人看。要 sudo 的由人自己執行，enil 不提權。
  * from：已經做完前幾步時從第幾步開始印（enable 成功後從加密交付開始）。
+ * key：實際的鑰匙檔。不是教學暫存檔時用它交付，不叫人刪（那是使用者自己的檔）。
  */
-function systemServiceSteps(from = 1): string {
+function systemServiceSteps(from = 1, key = TUTORIAL_KEY): string {
   const repo = import.meta.dirname, user = userInfo().username;
+  const tutorial = key === TUTORIAL_KEY;
+  const encrypt = `sudo mkdir -p -m 700 /etc/credstore.encrypted && sudo systemd-creds encrypt --name=enil-key ${key} /etc/credstore.encrypted/enil-key`;
   const steps = [
-    ["準備鑰匙（放在關機就消失的地方）", "(umask 077; head -c 32 /dev/urandom | base64 > /dev/shm/enil-key)"],
-    ["開啟加密（先停掉 daemon）", "ENIL_KEY_FILE=/dev/shm/enil-key npx tsx vault-cli.ts enable --store file"],
-    ["加密交給 systemd，再刪掉明文的鑰匙", "sudo mkdir -p -m 700 /etc/credstore.encrypted && sudo systemd-creds encrypt --name=enil-key /dev/shm/enil-key /etc/credstore.encrypted/enil-key && rm /dev/shm/enil-key"],
+    ["準備鑰匙（放在關機就消失的地方；已經有這個檔會失敗，可能是上次還沒交付，先確認做到第幾步，不要刪掉重來）", `(set -o noclobber; umask 077; head -c 32 /dev/urandom | base64 > ${TUTORIAL_KEY})`],
+    ["開啟加密（先停掉 daemon）", `ENIL_KEY_FILE=${TUTORIAL_KEY} npx tsx vault-cli.ts enable --store file`],
+    tutorial ? ["加密交給 systemd，再刪掉明文的鑰匙", `${encrypt} && rm ${TUTORIAL_KEY}`] : [`用你的鑰匙檔 ${key} 交給 systemd（檔案留給你自己處理，enil 不會叫你刪）`, encrypt],
     ["停掉原本的 user service", "systemctl --user disable --now enil"],
     ["安裝系統服務", `sed -e "s|@REPO@|${repo}|g" -e "s|@USER@|${user}|g" ${repo}/enil-system.service | sudo tee /etc/systemd/system/enil.service`],
     ["啟用", "sudo systemctl daemon-reload && sudo systemctl enable --now enil"],
@@ -196,15 +204,15 @@ function systemServiceSteps(from = 1): string {
 }
 
 /** 互動選單列這個平台能用的保管方式。明確用 --store 指定的照舊檢查、報錯。 */
-const choices = (f: HostFacts): StoreName[] =>
-  f.platform === "win32" ? ["keyring", "passphrase"] : f.platform === "darwin" ? ["keyring", "file", "passphrase"] : ["keyring", "systemd", "file", "passphrase"];
+const choices = (platform: string): StoreName[] =>
+  platform === "win32" ? ["keyring", "passphrase"] : platform === "darwin" ? ["keyring", "file", "passphrase"] : ["keyring", "systemd", "file", "passphrase"];
 
 async function runMove(flag: string) {
   const cfg = readVault();
   if (!cfg) throw new Error("這台還沒有開啟加密，沒有鑰匙可以搬");
   const to = storeFrom(flag, false)!;
   if (to === "systemd") systemdOrSay();
-  if (to === "file") throw new Error("鑰匙檔是由外面交進來的，enil 不能寫，請選 keyring、systemd 或 passphrase");
+  if (to === "file") throw new Error(`鑰匙檔是由外面交進來的，enil 不能寫，請選 ${choices(process.platform).filter((s) => s !== "file").join("、")}`);
   if (cfg.store === to) {
     if (!cfg.drop?.length) return void console.log(`鑰匙已經放在 ${to}。`);
     droppedOrSay(await dropPending(), "這次只清理上次留下的舊鑰匙");
@@ -351,11 +359,14 @@ async function runEnable(flag?: string, acceptSameDisk = false) {
   let store = old?.store ?? storeFrom(flag, true);
   const host = probeHost();
   const advice = old ? undefined : recommend(host);
-  // 系統服務那條：鑰匙檔還沒準備好就先停，把整套步驟印出來
+  // 鑰匙檔：指到不存在的路徑先報錯，不引導重建；系統服務那條沒有鑰匙檔就把整套步驟印出來
+  const keyPath = process.env.ENIL_KEY_FILE ? fullPath(process.env.ENIL_KEY_FILE) : undefined;
   const fileNotReady = () => {
-    if (!old && store === "file" && systemServiceRange(host) && !host.keyFile) throw new Error(`還沒有鑰匙檔，沒有更動任何檔案。\n${systemServiceSteps()}`);
+    if (old || store !== "file") return;
+    if (keyPath && !existsSync(keyPath)) throw new Error(`ENIL_KEY_FILE 指到的檔不存在：${keyPath}。沒有更動任何檔案`);
+    if (systemServiceRange(host) && !host.keyFile) throw new Error(`還沒有鑰匙檔，沒有更動任何檔案。\n${systemServiceSteps()}`);
   };
-  if (store === "systemd") systemdOrSay(host);
+  if (store === "systemd") systemdOrSay(host, true);
   fileNotReady();
 
   console.log(AFFECTED);
@@ -365,8 +376,8 @@ async function runEnable(flag?: string, acceptSameDisk = false) {
 
   if (advice && !store) {
     console.log(advice.text);
-    store = storeFrom((await ask(`鑰匙要放哪裡（${choices(host).join("、")}，直接按 Enter 用 ${advice.store}）：`)).trim() || advice.store, true)!;
-    if (store === "systemd") systemdOrSay(host);
+    store = storeFrom((await ask(`鑰匙要放哪裡（${choices(host.platform).join("、")}，直接按 Enter 用 ${advice.store}）：`)).trim() || advice.store, true)!;
+    if (store === "systemd") systemdOrSay(host, true);
     fileNotReady();
   }
   let passphrase: string | undefined;
@@ -386,7 +397,8 @@ async function runEnable(flag?: string, acceptSameDisk = false) {
   report(results, "加密了");
   console.log(`加密已經開啟。鑰匙：${WEAKNESS[store!]()}。`);
   if (store === "passphrase") console.log("啟動 daemon 之後要執行 unlock 輸入密碼，它才會登入。重開機後也要。");
-  if (store === "file") console.log(systemServiceRange(host) && !old ? systemServiceSteps(3) : "執行 daemon 的環境也要有同一個 ENIL_KEY_FILE，不然它拿不到鑰匙。");
+  // 已經是系統服務交進來的（沒有 ENIL_KEY_FILE）就不用再教
+  if (store === "file") console.log(systemServiceRange(host) && !old && keyPath ? systemServiceSteps(3, keyPath) : "執行 daemon 的環境也要有同一個 ENIL_KEY_FILE，不然它拿不到鑰匙。");
   const left = plainBackups();
   if (left.length) console.log(`轉換前的明文存檔先留著：${left.join("、")}\n重開機後確認存檔都解得開，就會自動刪掉。想提早刪可以用 clean。`);
   console.log(NOT_WIPED);

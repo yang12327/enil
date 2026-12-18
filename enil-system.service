@@ -15,8 +15,9 @@
 #   - 硬碟被拿走：有 TPM 擋得住；沒有 TPM 擋不住（解鎖用的鑰匙在同一顆硬碟）。
 #   - 整台被搬走、或有 root 權限的人：擋不住。能自動開機，root 就拿得到。
 #
-# 鑰匙交不進來（換過主機板、清過 TPM、重灌）時，systemd 根本不會啟動 enil，
-# 不會停在「鎖住」等人。救回的方法見 README「沒有桌面的 Linux」。
+# 鑰匙交不進來（換過主機板、清過 TPM、重灌）時 daemon 沒有啟動，看不到「鎖住」；
+# systemd 會照 Restart=on-failure 一直重試、一直失敗（243/CREDENTIALS）。
+# 救回要先 sudo systemctl disable --now enil，其餘見 README「沒有桌面的 Linux」。
 [Unit]
 Description=LINE daemon (enil, system service)
 After=network-online.target

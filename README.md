@@ -306,10 +306,12 @@ npx tsx vault-cli.ts reset               # 鑰匙找不回來時：舊檔改名�
   3. 停掉 daemon（`systemctl --user stop enil`），執行 `npx tsx vault-cli.ts enable --store systemd`，照指示備份鑰匙。
   4. `systemctl --user start enil`。之後重開機會自己解鎖。
 - **250～255**：一般使用者不能請 systemd 保管鑰匙，改用系統服務 `enil-system.service`，由 systemd 解開後交給 enil。資料位置不變。
-  執行 `npx tsx vault-cli.ts enable --store systemd` 會依序印出下面這些指令；要用 sudo 的請自己執行，enil 不會自己提權。
-  1. 停掉 daemon。產生一把鑰匙，放在關機就消失的地方：`(umask 077; head -c 32 /dev/urandom | base64 > /dev/shm/enil-key)`
+  先停掉 daemon（`systemctl --user stop enil`；daemon 開著時 enable 會直接拒絕），再執行 `npx tsx vault-cli.ts enable --store systemd`，
+  它會依序印出下面這些指令；要用 sudo 的請自己執行，enil 不會自己提權。
+  1. 產生一把鑰匙，放在關機就消失的地方。已經有這個檔時指令會失敗：可能是上次做到一半還沒交付，先確認做到第幾步，不要刪掉重來。
+     `(set -o noclobber; umask 077; head -c 32 /dev/urandom | base64 > /dev/shm/enil-key)`
   2. `ENIL_KEY_FILE=/dev/shm/enil-key npx tsx vault-cli.ts enable --store file`，照指示備份鑰匙。
-  3. 交給 systemd 加密，再刪掉明文的：
+  3. 交給 systemd 加密，再刪掉明文的（用的是自己準備的鑰匙檔的話，改成那個檔的路徑，也不必刪）：
      `sudo mkdir -p -m 700 /etc/credstore.encrypted && sudo systemd-creds encrypt --name=enil-key /dev/shm/enil-key /etc/credstore.encrypted/enil-key && rm /dev/shm/enil-key`
   4. 停用 user service（`systemctl --user disable --now enil`），裝系統服務：
      `sed -e "s|@REPO@|$PWD|g" -e "s|@USER@|$USER|g" enil-system.service | sudo tee /etc/systemd/system/enil.service`，
@@ -324,11 +326,12 @@ npx tsx vault-cli.ts reset               # 鑰匙找不回來時：舊檔改名�
   1. `systemctl --user stop enil`
   2. `npx tsx vault-cli.ts import-key <備份檔> --store systemd`，輸入備份檔的密碼。
   3. `systemctl --user start enil`
-- **250～255（系統服務）**：鑰匙是 systemd 在啟動 enil **之前**交進來的。交不進來時 enil 根本不會啟動，不會停在「鎖住」，
-  也不會自己重試；`systemctl status enil` 會顯示啟動失敗。救回（改成開機密碼，之後每次開機要 `unlock`）：
-  1. `sudo systemctl disable --now enil`
+- **250～255（系統服務）**：鑰匙是 systemd 在啟動 enil **之前**交進來的。交不進來時 daemon 沒有啟動，所以看不到「鎖住」；
+  systemd 會照 `Restart=on-failure` 一直重試，每次都失敗（`systemctl status enil` 顯示 243/CREDENTIALS）。救回（改成開機密碼，之後每次開機要 `unlock`）：
+  1. 先停掉重試：`sudo systemctl disable --now enil`
   2. `npx tsx vault-cli.ts import-key <備份檔> --store passphrase`，輸入備份檔的密碼，再訂一組開機密碼。
-  3. 改回 user service 啟動（上面「開機自動啟動」的 `systemctl --user enable --now enil`），再 `npx tsx vault-cli.ts unlock`。
+  3. 改用 user service 啟動。之前只裝過系統服務的，要先照上面「開機自動啟動」安裝 `enil.service`；
+     然後 `systemctl --user enable --now enil`，再 `npx tsx vault-cli.ts unlock`。
 
 **一定要備份鑰匙。** 電腦壞了或重灌之後，沒有備份檔和它的密碼，存檔就讀不回來。備份檔和電腦分開放。
 
