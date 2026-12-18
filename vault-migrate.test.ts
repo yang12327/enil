@@ -13,13 +13,16 @@ const { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, w
 const PASS = "開機用的 假密碼 甲乙丙丁";
 
 if (process.env.ENIL_TEST_RING) {
-  const FAKE = "data:text/javascript," + encodeURIComponent(`import { readFileSync, writeFileSync } from "node:fs";
+  const FAKE = "data:text/javascript," + encodeURIComponent(`import { readFileSync, renameSync, writeFileSync } from "node:fs";
     const file = process.env.ENIL_TEST_RING;
+    // 真的保管處不會寫到一半，強制結束時不能留下半個檔
+    const put = (r) => { writeFileSync(file + ".tmp", JSON.stringify(r)); renameSync(file + ".tmp", file); };
     const ring = () => { try { return JSON.parse(readFileSync(file, "utf8")); } catch { return {}; } };
     export class AsyncEntry {
       constructor(service, id) { this.id = id; }
       async getPassword() { return ring()[this.id] ?? null; }
-      async setPassword(v) { writeFileSync(file, JSON.stringify({ ...ring(), [this.id]: v })); }
+      async setPassword(v) { put({ ...ring(), [this.id]: v }); }
+      async deletePassword() { const r = ring(); delete r[this.id]; put(r); return true; }
     }`);
   registerHooks({ resolve: (name, ctx, next) => name === "@napi-rs/keyring" ? { url: FAKE, shortCircuit: true, format: "module" } : next(name, ctx) });
   if (process.env.ENIL_TEST_TTY) process.stdin.isTTY = true;
@@ -48,6 +51,8 @@ if (op) {
   const { readVault } = await import("./vault-store.js");
   const { openVault } = await import("./vault.js");
   const { createVault, dropPlain, finishMigration, turnOff, turnOn } = m;
+  const { backupState, exportKey } = await import("./vault-backup.js");
+  const { loadKey } = await import("./vault-store.js");
   const pass = process.env.ENIL_TEST_STORE ? PASS : undefined;
   const start = performance.now();
   let out: unknown;
@@ -56,6 +61,19 @@ if (op) {
     out = await turnOn(pass);
   } else if (op === "off") out = await turnOff(pass);
   else if (op === "delete") (await import("./archive.js")).deleteBatch(process.argv[3]);
+  else if (op === "rotate" && !readVault()!.old && readVault()!.drop) out = await m.dropPending(); // 跟指令一樣：上次換好了，只差刪舊的
+  else if (op === "rotate") {
+    await m.beginRotate(pass);
+    out = await m.rotateFiles(pass);
+    if (!(out as any[]).some((r) => r.error)) {
+      const c = readVault()!;
+      if (backupState(c) !== "ok") await exportKey(`${process.env.ENIL_STATE_DIR}-${process.hrtime.bigint()}.enilkey`, PASS, c, await loadKey(c, { passphrase: pass }));
+      out = [...(out as any[]), ...await m.finishRotate()];
+    }
+  } else if (op === "move") {
+    if (readVault()!.store !== "passphrase") await m.moveKey("passphrase", { passphrase: pass, newPassphrase: PASS });
+    out = await m.dropPending();
+  }
   else {
     const failed = await openVault({ passphrase: pass, remember: false });
     if (failed) throw failed;
@@ -110,14 +128,19 @@ async function test() {
   const snapshot = (b: Box) => Object.fromEntries(all(b).map((f) => [f, readFileSync(f, "base64")]));
   /** 每個檔解開後的每一行，解不開的照原樣。轉換前後、中斷時都要一模一樣。 */
   function view(b: Box) {
-    const vault = cfg(b) ? vaultOf(ringKey(b)) : undefined;
-    const open = (purpose: any, text: string) => { try { return vault ? Buffer.from(vault.open(purpose, text)).toString("latin1") : text; } catch { return text; } };
+    // 保管處裡的每一把都試：換鑰匙做到一半時兩把都在
+    const ring = existsSync(`${b.dir}.ring`) ? Object.values(JSON.parse(readFileSync(`${b.dir}.ring`, "utf8"))) as string[] : [];
+    const vaults = cfg(b) ? [mine, ...ring.map((k) => vaultOf(Buffer.from(k, "base64")))] : [];
+    const open = (purpose: any, text: string, latin1 = true) => {
+      for (const v of vaults) try { return latin1 ? Buffer.from(v.open(purpose, text)).toString("latin1") : v.open(purpose, text); } catch { /* 下一把 */ }
+      return text;
+    };
     const purposes = ["archive", "storage", "catchup", "import", "import"];
     const files = FILES.map((f, i) => {
       const raw = readFileSync(b.at(f), "latin1");
       return purposes[i] === "archive" || purposes[i] === "import" ? raw.split("\n").map((r) => open(purposes[i], r)) : [open(purposes[i], raw)];
     });
-    const vip = cfg(b)?.on ? JSON.parse(vault!.open("state", readFileSync(b.at("state.enc"), "utf8"))) : JSON.parse(readFileSync(b.at("state.json"), "utf8")).vip;
+    const vip = cfg(b)?.on ? JSON.parse(open("state", readFileSync(b.at("state.enc"), "utf8"), false)) : JSON.parse(readFileSync(b.at("state.json"), "utf8")).vip;
     return { files, vip };
   }
   const sealedRows = (b: Box, f: string) => readFileSync(b.at(f), "latin1").split("\n").filter((r) => r.startsWith("enil")).length;
@@ -175,8 +198,10 @@ async function test() {
         if (!r.killed) { finished = true; assert.equal(r.code, 0, r.text); steps = Math.min(steps, at); }
         else assert.equal(r.code ?? 1, 1, r.text);
         assert.deepEqual(view(b), before, `第 ${at} 步中斷後內容不一樣`);
-        // 開到一半的，重跑指令或讓 daemon 啟動都要能接著做完
-        await ok(b, what === "on" && at % 2 && cfg(b)?.on ? "finish" : what);
+        // 開到一半的，重跑指令或讓 daemon 啟動都要能接著做完；換鑰匙到一半時 daemon 要兩把都讀得到
+        if (what === "rotate" && at % 2) await ok(b, "finish");
+        // 換鑰匙做完後再跑一次就是再換一把，所以只在中斷時重跑
+        if (r.killed || what !== "rotate") await ok(b, what === "on" && at % 2 && cfg(b)?.on ? "finish" : what);
         assert.deepEqual(view(b), before, `第 ${at} 步中斷、重跑後內容不一樣`);
         assert.deepEqual(all(b).filter((f) => f.endsWith(".tmp") && !basename(f).startsWith("vault.json.")), [], `第 ${at} 步之後留下暫存檔`);
         done(b);
@@ -211,7 +236,7 @@ async function test() {
       const c = box();
       const before = snapshot(c);
       writeFileSync(`${c.dir}.ring`, "{}");
-      assert((await run(c, "on", { ENIL_TEST_FAIL: `writeFileSync ${basename(c.dir)}.ring` })).killed);
+      assert((await run(c, "on", { ENIL_TEST_FAIL: `writeFileSync ${basename(c.dir)}.ring.tmp` })).killed);
       assert.deepEqual(snapshot(c), before);
     });
 
@@ -278,6 +303,149 @@ async function test() {
       assert.equal(cfg(b).on, false);
       assert.equal(sealedRows(b, "archive.jsonl"), 0);
     }));
+
+    /** 還要靠這把鑰匙才解得開的行數，含提醒。 */
+    const needs = (b: Box, kid: string) => {
+      const v = [mine, ...(existsSync(`${b.dir}.ring`) ? Object.values(JSON.parse(readFileSync(`${b.dir}.ring`, "utf8"))) as string[] : []).map((k) => vaultOf(Buffer.from(k, "base64")))].find((x) => x.kid === kid)!;
+      const purposes: Record<string, any> = { "archive.jsonl": "archive", "storage.json": "storage", "catchup.json": "catchup", "state.enc": "state" };
+      return all(b).flatMap((f) => {
+        const purpose = purposes[basename(f)] ?? (f.endsWith(".jsonl") && f.includes("imports") ? "import" : undefined);
+        if (!purpose) return [];
+        return readFileSync(f, "latin1").split("\n").filter((r) => r.startsWith(`enil1.${kid}.`) && (() => { try { v.open(purpose, r); return true; } catch { return false; } })());
+      }).length;
+    };
+    await check("換鑰匙時，每一步都強制結束一次：兩把都讀得到，做完沒有一行要靠舊鑰匙", () => killEverywhere(() => copy(ready), "rotate", (b) => {
+      const c = cfg(b);
+      assert.equal(c.old, undefined);
+      assert.notEqual(c.kid, keyId(key));
+      assert.deepEqual([c.retired, c.backup.kid, c.drop], [[keyId(key)], c.kid, undefined]);
+      assert.equal(needs(b, keyId(key)), 0);
+      assert(sealedRows(b, "archive.jsonl") > 0 && needs(b, c.kid) > 0);
+      assert.equal(JSON.parse(readFileSync(`${b.dir}.ring`, "utf8")).t, undefined, "舊鑰匙要刪掉");
+    }));
+
+    await check("換鑰匙：沒換完、沒重新備份都不刪舊鑰匙；備份過期；舊備份開得了舊副本、開不了新的", async () => {
+      const b = await opened(true); // 匯入時資料只能有一把鑰匙
+      const oldFile = join(root, `舊的-${count}.enilkey`), newFile = join(root, `新的-${count}.enilkey`);
+      assert.equal((await cli(b, ["export-key", oldFile], [[/新密碼/, PASS], [/再輸入一次/, PASS]])).code, 0);
+      const copyBefore = copy(b); // 換之前留下的檔案副本
+      const content = view(b);
+      assert.equal((await cli(b, ["rotate"], [[/輸入 rotate 繼續/, "n"]])).code, 1);
+      assert.equal(cfg(b).old, undefined);
+      const half = await cli(b, ["rotate"], [[/輸入 rotate 繼續/, "rotate"]], { ENIL_TEST_FAIL: "writeFileSync catchup.json.tmp" });
+      assert.equal(half.code, 1, half.text);
+      assert.match(half.text, /兩把鑰匙都留著/);
+      assert.equal(cfg(b).old.kid, keyId(key));
+      assert.deepEqual(view(b), content);
+      const mid = await cli(b, ["status"]);
+      assert.match(mid.text, /rotate）還沒做完/);
+      assert.match(mid.text, /過期了/);
+      const skip = await cli(b, ["rotate"], [[/略過請輸入 skip/, "skip"]]);
+      assert.equal(skip.code, 1, skip.text);
+      assert.match(skip.text, /舊鑰匙先留著/);
+      assert.equal(needs(b, keyId(key)), 0);
+      assert(cfg(b).old && JSON.parse(readFileSync(`${b.dir}.ring`, "utf8")).t, "沒重新備份前舊鑰匙要留著");
+      assert.match((await cli(b, ["status"])).text, /過期了/);
+      const done = await cli(b, ["rotate"], [[/略過請輸入 skip/, newFile], [/新密碼/, PASS], [/再輸入一次/, PASS]]);
+      assert.equal(done.code, 0, done.text);
+      assert.equal(cfg(b).old, undefined);
+      assert.deepEqual(view(b), content);
+      assert.match((await cli(b, ["status"])).text, /金鑰備份：有/);
+      // 舊備份拿去開新的：說明原因，不改檔案
+      const now = snapshot(b);
+      const wrong = await cli(b, ["import-key", oldFile, "--store", "keyring"], [[/備份檔的密碼/, PASS]]);
+      assert.equal(wrong.code, 1);
+      assert.match(wrong.text, /換鑰匙（rotate）之前的那把.*打得開換鑰匙之前留下的檔案副本，打不開現在的資料/);
+      assert.deepEqual(snapshot(b), now);
+      // 舊備份開舊副本：放進新的資料夾匯入，內容跟換之前一樣
+      rmSync(copyBefore.at("vault.json"));
+      writeFileSync(`${copyBefore.dir}.ring`, "{}");
+      const back = await cli(copyBefore, ["import-key", oldFile, "--store", "keyring"], [[/備份檔的密碼/, PASS]]);
+      assert.equal(back.code, 0, back.text);
+      assert.deepEqual(view(copyBefore), content);
+      // 新備份開新的
+      assert.match((await cli(b, ["import-key", newFile, "--store", "keyring"], [[/備份檔的密碼/, PASS]])).text, /已經拿得到這把鑰匙/);
+    });
+
+    await check("換保管方式：存檔不重寫；每一步強制結束，舊的照樣能用；做完刪舊的；換回來也行", async () => {
+      const data = (b: Box) => Object.fromEntries(Object.entries(snapshot(b)).filter(([f]) => !/^vault\.(json|lock)/.test(basename(f)))); // 設定與鎖
+      let at = 0;
+      for (let killed = true; killed;) {
+        const b = copy(ready);
+        const before = data(b);
+        const content = view(b);
+        const r = await run(b, "move", { ENIL_TEST_KILL_AT: String(++at), ENIL_TEST_STORE: "passphrase" });
+        killed = r.killed;
+        assert.deepEqual(data(b), before, `第 ${at} 步`);
+        await ok(b, "finish", { ENIL_TEST_STORE: "passphrase" }); // 中斷後 daemon 照樣拿得到
+        await ok(b, killed ? "move" : "finish", { ENIL_TEST_STORE: "passphrase" });
+        assert.deepEqual([cfg(b).store, cfg(b).id, cfg(b).drop, JSON.parse(readFileSync(`${b.dir}.ring`, "utf8")).t], ["passphrase", "t", undefined, undefined]);
+        assert.deepEqual(data(b), before);
+        assert.deepEqual(view(b), content);
+        if (killed) continue;
+        assert(at > 3, `只測到 ${at} 步`);
+        const backTo = await cli(b, ["move", "--store", "keyring"], [[/輸入 move 繼續/, "move"], [/開機密碼：/, PASS]]);
+        assert.equal(backTo.code, 0, backTo.text);
+        assert.deepEqual([cfg(b).store, cfg(b).wrapped], ["keyring", undefined]);
+        assert.deepEqual(data(b), before);
+        assert.equal((await cli(b, ["move"])).code, 2);
+        assert.match((await cli(b, ["move", "--store", "keyring"])).text, /已經放在 keyring/);
+      }
+    });
+
+    await check("上鎖：不是開機密碼保管的說沒有用；是的話清掉留著的鑰匙，不改資料檔", async () => {
+      const b = copy(ready);
+      const before = snapshot(b);
+      const no = await cli(b, ["lock"]);
+      assert.equal(no.code, 1);
+      assert.match(no.text, /不是用開機密碼/);
+      await ok(b, "move", { ENIL_TEST_STORE: "passphrase" });
+      const now = snapshot(b);
+      const yes = await cli(b, ["lock"]);
+      assert.equal(yes.code, 0, yes.text);
+      assert.deepEqual(snapshot(b), now);
+      assert.notDeepEqual(now, before); // 只有 vault.json 變了
+    });
+
+    await check("重新開始：拿得到鑰匙不准；要確認；改名保留、不刪東西；中斷重跑；日後用備份解得開", async () => {
+      const b = await opened(true);
+      const bk = join(root, `reset-${count}.enilkey`);
+      assert.equal((await cli(b, ["export-key", bk], [[/新密碼/, PASS], [/再輸入一次/, PASS]])).code, 0);
+      const before = snapshot(b);
+      const content = view(b);
+      const can = await cli(b, ["reset"]);
+      assert.equal(can.code, 1);
+      assert.match(can.text, /拿得到，不用 reset/);
+      writeFileSync(`${b.dir}.ring`, "{}"); // 鑰匙不見了
+      const lost = snapshot(b);
+      const no = await cli(b, ["reset"], [[/輸入 reset 繼續/, "n"]]);
+      assert.equal(no.code, 1);
+      assert.match(no.text, /import-key[\s\S]*匯出過金鑰備份/);
+      assert.deepEqual(snapshot(b), lost);
+      const half = await cli(b, ["reset"], [[/輸入 reset 繼續/, "reset"]], { ENIL_TEST_KILL_AT: "3" });
+      assert.notEqual(half.code, 0);
+      const yes = await cli(b, ["reset"], [[/輸入 reset 繼續/, "reset"]]);
+      assert.equal(yes.code, 0, yes.text);
+      // 每個檔都還在，只是換了名字
+      const renamed = Object.entries(snapshot(b));
+      for (const [f, data] of Object.entries(before)) {
+        const hit = renamed.find(([g, d]) => d === data && (g === f || g.startsWith(`${f}.locked-`)));
+        assert(hit, `${basename(f)} 不見了`);
+        if (/\b(archive\.jsonl|storage\.json|catchup\.json|state\.enc|vault\.json|a\.jsonl|b\.jsonl)$/.test(f)) assert.notEqual(hit[0], f, `${basename(f)} 沒改名`);
+      }
+      assert.match((await cli(b, ["status"])).text, /沒有開/);
+      // 日後找到備份：改回原名放進另一個資料夾，匯入就解得開
+      const c = copy(b);
+      for (const f of all(c)) if (/\.locked-/.test(f) && !basename(f).startsWith("vault.json")) fs.renameSync(f, f.replace(/\.locked-[\d-]+$/, ""));
+      for (const f of all(c)) if (basename(f).startsWith("vault.json")) rmSync(f);
+      const back = await cli(c, ["import-key", bk, "--store", "keyring"], [[/備份檔的密碼/, PASS]]);
+      assert.equal(back.code, 0, back.text);
+      assert.deepEqual(view(c), content);
+      // 原本的資料夾可以用新鑰匙重新開始
+      const fresh = await cli(b, ["enable", "--store", "keyring"], [[/輸入 enable 繼續/, "enable"], [/略過請輸入 skip/, "skip"]]);
+      assert.equal(fresh.code, 0, fresh.text);
+      assert.notEqual(cfg(b).kid, keyId(key));
+    });
 
     await check("憑證是別把鑰匙加密的：不能說關好了，移走那個檔就關得掉", async () => {
       const b = await opened();
@@ -616,7 +784,6 @@ async function test() {
       writeFileSync(b.at("vault.json"), JSON.stringify({ ...cfg(b), backup: { kid: "00000000", at: "2026-01-01" } }));
       const old = await cli(b, ["status"]);
       assert.match(old.text, /過期了/);
-      for (const t of [yes, status, old]) assert.doesNotMatch(t.text, /\b(?:rotate|move|reset|lock)\b/); // 還沒做的指令不能提到
       assert.equal((await cli(b, ["clean"], [[/輸入 clean 繼續/, "n"]])).code, 1);
       assert(existsSync(b.at("archive.jsonl.plain-backup")));
       assert.equal((await cli(b, ["clean"], [[/輸入 clean 繼續/, "clean"]])).code, 0);

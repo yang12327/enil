@@ -242,6 +242,8 @@ async function test() {
         });
         for (const s of [p.stdout!, p.stderr!]) s.on("data", (d) => out += d);
       },
+      /** 自己結束了的話，結束代碼。 */
+      exitCode: () => p?.exitCode,
       /** 像斷電一樣直接關掉。 */
       async stop() {
         if (!p || p.exitCode !== null || p.signalCode !== null) return;
@@ -1083,6 +1085,26 @@ async function test() {
       await a.until("重開後的狀態", () => a.state().vault?.status === expected && a.state().login?.status === (right.data.remembered ? "ok" : "idle"));
       assert(!a.out().includes(PASS));
       assert.deepEqual(a.leaks(PASS), []);
+    });
+  }
+  {
+    const all = span(1, last, now - HOUR, 3);
+    const a = account({ messages: all }, all, [], "keyring");
+    await check("上鎖：清掉手上的鑰匙並結束，重開後要再 unlock，資料檔不變；遠端不能鎖", a, async () => {
+      await a.usePassphrase();
+      a.start();
+      await a.until("要密碼", () => a.state().vault?.status === "need-passphrase");
+      assert((await a.request({ cmd: "unlock", passphrase: PASS })).ok);
+      await a.until("登入", () => a.state().login?.status === "ok");
+      const files = a.files();
+      assert.deepEqual(await a.ask({ cmd: "lock" }), { locked: true });
+      await a.until("結束", () => a.exitCode() === 1);
+      assert.deepEqual(a.files(), files);
+      a.start();
+      await a.until("重開後要密碼", () => a.state().vault?.status === "need-passphrase" && a.state().login?.status === "idle");
+      assert.deepEqual(a.files(), files);
+      assert((await a.request({ cmd: "unlock", passphrase: PASS })).ok);
+      await a.until("再登入", () => a.state().login?.status === "ok");
     });
   }
 
