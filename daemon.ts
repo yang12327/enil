@@ -264,6 +264,8 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
     return sure(squarePage(view ? view.sync(lines).list() : latest(lines), recent, chat, req.count ?? 20, before, (id) => line.timeOf(id) !== undefined));
   },
   async history(line, req) {
+    /** 有沒有從備份還原的訊息。讀不了就當沒有：跟下面的 archiveLines 一樣，LINE 給的照樣要能看。 */
+    const restoredIn = (chat: string) => { try { return hasRestored(chat); } catch { return false; } };
     if (!req.chat) throw new Error("缺 chat");
     const chat = String(req.chat);
     const count = req.count ?? 20;
@@ -281,7 +283,7 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
     // 有匯入的聊天室，落在這一頁期間的也要一起給。
     const view = importedView(chat);
     // 從備份還原的訊息可能落在 LINE 給的這一頁中間，那時也要合在一起排
-    if (msgs.length >= count && !view && !(() => { try { return hasRestored(chat); } catch { return false; } })()) return msgs;
+    if (msgs.length >= count && !view && !restoredIn(chat)) return msgs;
     view?.serve(msgs);
     const before = req.before === undefined ? undefined : String(req.before);
     let lines = archiveLines();

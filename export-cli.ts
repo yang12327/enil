@@ -69,7 +69,12 @@ export async function runExportCommand(cmd: "export" | "backup" | "restore", res
 
   if (cmd === "export") {
     const { chats, unreadable }: { chats: { mid: string; name: string; direct: boolean; messages: Msg[] }[]; unreadable?: number } = await data(ask, { cmd: "exportTxt", chat });
-    if (!chats.length) throw new Error(chat ? "這個聊天室沒有存過的訊息" : "沒有存過的訊息");
+    // 讀不到的先講：不然整份都讀不到時，看起來會像是從來沒存過
+    const warnUnreadable = () => unreadable && console.error(`⚠️  存檔有 ${unreadable} 行讀不到（解不開或壞了，看不出是哪個聊天室的），匯出的檔裡沒有那幾行`);
+    if (!chats.length) {
+      warnUnreadable();
+      throw new Error(unreadable ? "讀得到的訊息裡沒有可以匯出的" : chat ? "這個聊天室沒有存過的訊息" : "沒有存過的訊息");
+    }
     console.error(PLAIN);
     let result: object;
     if (chat) {
@@ -90,7 +95,7 @@ export async function runExportCommand(cmd: "export" | "backup" | "restore", res
     }
     console.log(JSON.stringify({ ...result, unreadable }, null, 2));
     if (unreadable) {
-      console.error(`⚠️  存檔有 ${unreadable} 行加密過但解不開，匯出的檔裡沒有那幾行`);
+      warnUnreadable();
       return 1;
     }
     return 0;

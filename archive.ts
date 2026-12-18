@@ -151,12 +151,12 @@ export function readBatchHead(id: string, removed: boolean): string {
 
 /**
  * 寫一批。先寫暫存檔、強制寫進硬碟、讀回來核對，最後一次換名 —— 中間斷掉等於沒寫過。
- * 分段寫，幾十萬則的時候 daemon 還收得到新訊息。
+ * 分段寫，幾十萬則的時候 daemon 還收得到新訊息。removed：直接寫成撤回的，不先出現在看得到的位置。
  */
-export async function writeBatch(id: string, rows: Iterable<string>): Promise<void> {
+export async function writeBatch(id: string, rows: Iterable<string>, removed = false): Promise<void> {
   requireVault();
-  mkdirSync(IMPORTS_DIR, { recursive: true });
-  const tmp = batchFile(id, false) + ".tmp";
+  mkdirSync(removed ? REMOVED_DIR : IMPORTS_DIR, { recursive: true });
+  const tmp = batchFile(id, removed) + ".tmp";
   try {
     const hash = createHash("sha256");
     const back = createHash("sha256");
@@ -178,7 +178,7 @@ export async function writeBatch(id: string, rows: Iterable<string>): Promise<vo
       await fh.close();
     }
     if (hash.digest("hex") !== back.digest("hex")) throw new Error("寫進去的跟讀回來的不一樣");
-    replaceFile(tmp, batchFile(id, false));
+    replaceFile(tmp, batchFile(id, removed));
   } catch (err) {
     rmSync(tmp, { force: true });
     throw err;
@@ -192,7 +192,7 @@ export function moveBatch(id: string, removed: boolean): void {
 }
 
 /** 剛寫好、還沒交出去的一批，後面出錯時收回。 */
-export const discardBatch = (id: string): void => rmSync(batchFile(id, false), { force: true });
+export const discardBatch = (id: string, removed = false): void => rmSync(batchFile(id, removed), { force: true });
 
 /**
  * 真的刪掉。只刪已經撤回的。開啟加密前留的明文備份也一起刪（在撤回前的位置也找），使用者要的就是這一批不見。

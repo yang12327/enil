@@ -231,6 +231,60 @@ const meta = (chat: string | null = null) => ({ account: ME, chat, created: 1 })
   console.log("過　 來源有壞掉的行或批次：停下來說是哪一批、幾行，不做出缺東西的備份");
 }
 
+// ---- 第二次搬機、撤回的批次、分開備份、txt 讀不到的行
+{
+  const msgOf = (id: string, chat: string, text: string, time: number) => JSON.stringify({ id, chat, from: U, fromName: "小明", text, time, contentType: "NONE", decryptFailed: false, hasMedia: false });
+  const restore = async (text: string) => I.restoreBackup(ME, { path: file(text, "enilbackup") });
+  const textOf = (id: string) => all().find((m) => m.id === id);
+
+  // 1. 搬過來之後才收到編輯，再備份、再搬一次：還是編輯後的，時間是原本的
+  await empty();
+  const t0 = at(6, 9, 0);
+  await restore(await E.makeBackup(meta(), { archive: [msgOf("7001", U, "原本", t0)], batches: [] }));
+  appendArchive({ ...JSON.parse(msgOf("7001", U, "編輯後", t0 + 5_000)) } as Msg);
+  assert.equal(textOf("7001")?.text, "編輯後");
+  const again = await E.makeBackup(meta(), I.backupContent());
+  await empty();
+  await restore(again);
+  assert.deepEqual([textOf("7001")?.text, textOf("7001")?.time], ["編輯後", t0], "第二次搬機後是編輯後的內容、原本的時間");
+
+  // 2. 撤回的直接寫到撤回的位置：那裡寫不了時報錯，排除後也不會變成看得到的
+  await empty();
+  const removedBatch = { head: JSON.stringify({ id: "rmone", at: 1, file: "x.txt", hash: "h", chat: U, chatName: "小明", me: "", people: {}, given: [], timezone: "UTC", shiftHours: 0, total: 1, from: t0, to: t0, unknown: [] }), rows: [JSON.stringify({ time: t0, fromName: "小明", text: "撤回的內容" })], removed: true };
+  const withRemoved = await E.makeBackup(meta(), { archive: [], batches: [removedBatch] });
+  rmSync(join(dir, "imports", "removed"), { recursive: true, force: true });
+  writeFileSync(join(dir, "imports", "removed"), "擋路"); // 撤回的資料夾建不起來
+  await assert.rejects(() => restore(withRemoved));
+  rmSync(join(dir, "imports", "removed"));
+  const J = await import(`./imports.js?${Math.random()}`) as typeof I; // 像重開一樣重新看 imports/
+  assert.ok(!J.listImports().some((x) => x.id === "rmone"), "失敗的那批沒有留下來");
+  assert.ok(![...J.withImports(readArchive())].some((m) => m.text === "撤回的內容"));
+  await restore(withRemoved);
+  assert.ok(existsSync(join(dir, "imports", "removed", "rmone.jsonl")) && !existsSync(join(dir, "imports", "rmone.jsonl")), "直接在撤回的位置");
+  assert.equal(I.listImports().find((x) => x.id === "rmone")?.removed, true);
+
+  // 3. 撤回的還原存檔含兩個聊天室，分開備份再各自還原：兩個聊天室的都回來，同一份重跑不會多
+  await empty();
+  const two = await restore(await E.makeBackup(meta(), { archive: [msgOf("7101", U, "一對一的", t0), msgOf("7102", G, "群組的", t0)], batches: [] }));
+  await I.moveImport(two.archive.id, true);
+  const [onlyU, onlyG] = [await E.makeBackup(meta(U), I.backupContent(U)), await E.makeBackup(meta(G), I.backupContent(G))];
+  await empty();
+  const [ru, rg] = [await restore(onlyU), await restore(onlyG)];
+  assert.deepEqual([ru.imports.added.length, rg.imports.added.length], [1, 1], "第二個聊天室的不會被當成重複");
+  assert.equal((await restore(onlyG)).imports.added.length, 0, "同一份重跑不會多");
+  for (const x of I.listImports()) { assert.equal(x.removed, true, "還原後仍是撤回的"); await I.moveImport(x.id, false); }
+  assert.deepEqual(all().map((m) => m.text).sort(), ["一對一的", "群組的"]);
+
+  // 4. txt：壞掉的行也算讀不到
+  await empty();
+  real(U, U, "小明", t0, "好的一則");
+  writeFileSync(join(dir, "archive.jsonl"), readFileSync(join(dir, "archive.jsonl"), "utf8") + "{壞掉\n");
+  const ex = I.exportMessages(U);
+  assert.deepEqual([ex.chats.get(U)?.length, ex.unreadable], [1, 1]);
+  rmSync(join(dir, "archive.jsonl"));
+  console.log("過　 第二次搬機是最新版本；撤回的直接寫到撤回的位置；分開備份的撤回資料都回得來；txt 壞行也算讀不到");
+}
+
 // ---- CLI：export／backup／restore 的流程（daemon 換成直接叫同一組函式）
 {
   const { runExportCommand } = await import("./export-cli.js");
@@ -269,6 +323,11 @@ const meta = (chat: string | null = null) => ({ account: ME, chat, created: 1 })
   assert.equal(r.code, 1, "有幾行讀不到：照樣匯出，但要講");
   assert.match(r.said, /2 行/);
   assert.ok(existsSync(join(out, "部分.txt")));
+  // 整份都讀不到：先講讀不到幾行，不能說成沒存過
+  r = await quiet(() => runExportCommand("export", [U, join(out, "空.txt")], async () => ({ ok: true, data: { chats: [], unreadable: 2 } }), answers()));
+  assert.equal(r.code, 1);
+  assert.match(r.said, /2 行讀不到/);
+  assert.doesNotMatch(r.said, /沒有存過/);
   unread = undefined;
 
   const locked = join(out, "有密碼.enilbackup");

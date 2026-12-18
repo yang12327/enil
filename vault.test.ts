@@ -123,7 +123,7 @@ if (!scenario) {
     // 有解不開的行：完整備份停下來講幾行，txt 匯出照給但講出來
     const I = await import("./imports.js");
     assert.throws(() => I.backupContent(), /3 行解不開/);
-    assert.equal(I.exportMessages().unreadable, 3);
+    assert.equal(I.exportMessages().unreadable, 4); // 解不開的 3 行，加上一行壞掉的明文
     // 再存一則：原本的每一行都還在，不動它
     f.appendArchive(msg("4"));
     assert.deepEqual(readFileSync(at("archive.jsonl"), "utf8").split("\n").slice(0, 6), rows);
