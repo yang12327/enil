@@ -176,8 +176,8 @@ async function test() {
   }
   const ok = async (b: Box, what: string, extra?: object) => { const r = await run(b, what, extra); assert.equal(r.code, 0, r.text); return r; };
 
-  /** 用真的指令跑，假裝有終端機。看到提示才回答，順序要一樣。 */
-  function cli(b: Box, args: string[], answers: [RegExp, string][] = [], extra: object = {}) {
+  /** 用真的指令跑，假裝有終端機。看到提示才回答，順序要一樣。回答可以是函式：看到提示時才執行（例如在等輸入時改檔）。 */
+  function cli(b: Box, args: string[], answers: [RegExp, string | (() => string)][] = [], extra: object = {}) {
     return new Promise<{ code: number | null; text: string }>((done) => {
       const p = spawn(process.execPath, ["--import", "tsx", "--import", "./vault-migrate.test.ts", "vault-cli.ts", ...args], { cwd: import.meta.dirname, env: env(b, { ENIL_TEST_TTY: "1", ...extra }) });
       let text = "", seen = 0;
@@ -187,7 +187,8 @@ async function test() {
         const hit = left.length ? left[0][0].exec(text.slice(seen)) : null;
         if (!hit) return;
         seen += hit.index + hit[0].length;
-        p.stdin.write(left.shift()![1] + "\n");
+        const a = left.shift()![1];
+        p.stdin.write((typeof a === "function" ? a() : a) + "\n");
         if (!left.length) p.stdin.end();
       };
       if (!left.length) p.stdin.end();
@@ -701,6 +702,15 @@ async function test() {
       assert.equal(r3.code, 1, r3.text);
       assert.match(r3.text, /改名後的 \S+ 換過內容[\s\S]*沒有更動任何檔案/);
       assert.deepEqual(snapshot(d), before3);
+
+      // 等確認提示時正式檔被換掉：停下，上次留下的暫存檔也不清
+      const e = lost();
+      writeFileSync(e.at("storage.json.tmp"), "上次中斷留下的假暫存");
+      const r4 = await cli(e, ["reset"], [[/輸入 reset 繼續/, () => { writeFileSync(e.at("storage.json"), JSON.stringify({ refreshToken: "提示期間換上的假憑證" })); return "reset"; }]]);
+      assert.equal(r4.code, 1, r4.text);
+      assert.match(r4.text, /storage\.json 在確認之後換過內容，沒有更動任何檔案/);
+      assert.equal(readFileSync(e.at("storage.json.tmp"), "utf8"), "上次中斷留下的假暫存");
+      assert(!existsSync(e.at("reset.json")) && !all(e).some((f) => /\.locked-/.test(f)));
 
       const c = await stopped(lost, 0);
       writeFileSync(c.at("storage.json"), JSON.stringify({ refreshToken: "確認後才放進來的假憑證" }));
