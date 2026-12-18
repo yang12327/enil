@@ -2,11 +2,12 @@
 //
 // 沒開加密：兩個都原樣交回，也不會去碰系統保管處。
 // 該有鑰匙卻沒有：兩個都丟 VaultError。絕不退回明文，也不能當成「沒有資料」。
+import { randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { anySealed, backupState, exportKey, scanSealed, stillNeeded } from "./vault-backup.js";
+import { anySealed, backupState, backupText, exportKey, scanSealed, stillNeeded } from "./vault-backup.js";
 import { keyId, vaultOf, vaultsOf, type Purpose, type Vault } from "./vault-format.js";
-import { inMemory, loadKey, oldOf, readVault, VaultError, type VaultConfig } from "./vault-store.js";
+import { inMemory, loadKey, oldOf, readVault, VaultError, withVaultLock, writeVault, type VaultConfig } from "./vault-store.js";
 
 let cfg: VaultConfig | undefined;
 let vault: Vault | undefined;
@@ -136,6 +137,36 @@ export async function exportHeld(file: string, passphrase: string): Promise<void
   requireVault();
   if (!key) throw new Error("加密沒有開著，daemon 手上沒有鑰匙。請停掉 daemon 再匯出");
   await exportKey(file, passphrase, cfg!, key);
+  cfg = readVault();
+}
+
+/** 下載的備份等確認：編號 → 哪一把、哪一天。只能用一次，逾時就丟。 */
+const awaiting = new Map<string, { id: string; kid: string; at: string; timer: NodeJS.Timeout }>();
+const confirmKeep = () => Number(process.env.ENIL_TEST_EXPORT_KEY_MS) || 10 * 60_000;
+
+/** 給網頁下載的金鑰備份：內容與確認編號。收到完整檔案後要用 confirmExport 回報，才算備份過。 */
+export async function exportForDownload(passphrase: string): Promise<{ content: string; confirm: string }> {
+  requireVault();
+  if (!key) throw new Error("加密沒有開著，daemon 手上沒有鑰匙");
+  const { text, created } = await backupText(passphrase, cfg!, key);
+  const confirm = randomUUID();
+  const timer = setTimeout(() => awaiting.delete(confirm), confirmKeep());
+  timer.unref();
+  awaiting.set(confirm, { id: cfg!.id, kid: cfg!.kid, at: created, timer });
+  return { content: text, confirm };
+}
+
+/** 網頁說檔案已經完整存下來了：記進 vault.json。編號用過、逾時、或鑰匙已經換掉都不記。 */
+export async function confirmExport(confirm: string): Promise<void> {
+  const got = awaiting.get(confirm);
+  if (!got) throw new Error("這個確認編號不對、已經用過或過期了，請重新匯出");
+  awaiting.delete(confirm);
+  clearTimeout(got.timer);
+  await withVaultLock(async () => {
+    const now = readVault();
+    if (now?.id !== got.id || now.kid !== got.kid) throw new Error("鑰匙在匯出之後換過了，這份備份不算數，請重新匯出");
+    writeVault({ ...now, backup: { kid: got.kid, at: got.at } });
+  });
   cfg = readVault();
 }
 

@@ -41,8 +41,10 @@ function readSmall(file: string): string {
 }
 
 /** 讀檔並檢查格式，還不需要密碼。壞掉、新版、密碼錯是三種不同的說法，不能混在一起。 */
-export function readBackup(file: string): Backup {
-  const text = readSmall(file);
+export const readBackup = (file: string): Backup => parseBackup(readSmall(file));
+
+/** 備份檔的內容（從檔案或記憶體來的）。 */
+export function parseBackup(text: string): Backup {
   let b: Backup;
   try {
     b = JSON.parse(text);
@@ -92,6 +94,17 @@ export async function exportKey(file: string, passphrase: string, cfg: VaultConf
       throw new Error(`沒有匯出成功，剛寫的備份檔已經刪掉：${(err as Error).message}`);
     }
   });
+}
+
+/**
+ * 給網頁下載的備份：不寫檔，做好後從文字重新解開一次，對得上才交出去。
+ * 不記「已備份」：呼叫方收到完整檔案後用 confirm 的編號回報，才寫 vault.json（vault.ts 的 confirmExport）。
+ */
+export async function backupText(passphrase: string, cfg: VaultConfig, key: Buffer): Promise<{ text: string; created: string }> {
+  const text = await makeBackup(passphrase, key, cfg.id);
+  const back = parseBackup(text);
+  if (!(await openBackup(back, passphrase)).equals(key)) throw new Error("沒有匯出成功：解回來的不是同一把鑰匙");
+  return { text, created: back.created };
 }
 
 /** 換過鑰匙之後，舊備份打不開新的資料，就是過期。 */
