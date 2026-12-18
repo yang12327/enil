@@ -77,6 +77,33 @@ const tn = D.ticket();
 const n = await D.inTurn(tn, async () => D.offer(tn, "N.txt", "N"));
 assert.equal(D.downloadChunk({ download: n.download, offset: 0 }).done, true, "失敗之後排隊的照常做");
 
+// 後開始的還在排隊時，先開始的做好了也不放；已經放好的那份照樣能拿
+{
+  const keepN = n.download;
+  let go: (() => void) | undefined;
+  const t1 = D.ticket();
+  const a1 = D.inTurn(t1, async () => { await new Promise<void>((ok) => { go = ok; }); return D.offer(t1, "A1.enilbackup", "A1"); });
+  while (!go) await new Promise((ok) => setImmediate(ok));
+  const t2 = D.ticket();
+  const b2 = D.inTurn(t2, async () => { throw new Error("B 做不出來"); }); // B 還在排隊
+  go!();
+  await assert.rejects(a1, /更新的匯出/, "B 還在排隊，A 做好也不放");
+  await assert.rejects(b2, /B 做不出來/);
+  assert.equal(D.downloadChunk({ download: keepN, offset: 0 }).b64, Buffer.from("N").toString("base64"), "已經放好的舊檔，後面失敗了仍可拿");
+}
+// 後開始的先做好、又被取消，先開始的做好時也不放
+{
+  let go: (() => void) | undefined;
+  const t1 = D.ticket();
+  const a1 = D.inTurn(t1, async () => { await new Promise<void>((ok) => { go = ok; }); return D.offer(t1, "A2.enilbackup", "A2"); });
+  while (!go) await new Promise((ok) => setImmediate(ok));
+  const b3 = D.offer(D.ticket(), "B3.txt", "B3");
+  assert.deepEqual(D.downloadCancel({ download: b3.download }), { canceled: true });
+  go!();
+  await assert.rejects(a1, /更新的匯出/, "B 取消了，A 做好也不放");
+  assert.throws(() => D.downloadChunk({ download: b3.download, offset: 0 }), /過期/);
+}
+
 assert.deepEqual(readdirSync(dir), [], "沒有寫任何檔");
 rmSync(dir, { recursive: true, force: true });
 console.log("export-download ok");

@@ -13,7 +13,7 @@ let keep = 10 * 60_000;
 /** 只給測試用：縮短等待。 */
 export const setDownloadKeep = (ms: number) => { keep = ms; };
 
-interface Download { id: string; ticket: number; name: string; bytes: Buffer; sha256: string; timer?: NodeJS.Timeout }
+interface Download { id: string; name: string; bytes: Buffer; sha256: string; timer?: NodeJS.Timeout }
 /** 一次只放一份：後開始的匯出會取代先開始的，不管誰先做好。 */
 let current: Download | undefined;
 /** 每個網頁匯出一開始就拿一個號碼，越晚開始越大。 */
@@ -52,7 +52,7 @@ function drop(id: string): void {
 }
 
 /**
- * 放一份做好的檔，回網頁要的說明。t 是一開始拿的號碼：做好時已經有更晚開始的放進來了，就不放、也不動它。
+ * 放一份做好的檔，回網頁要的說明。t 是一開始拿的號碼：做好時已經有更晚開始的匯出（不管做好了沒、取消了沒），就不放、也不動原本那份。
  * 上限跟備份還原同一個數字。沒放成（太大、被取代）的時候，原本那份照樣留著。
  */
 export function offer(t: number, name: string, text: string) {
@@ -60,10 +60,10 @@ export function offer(t: number, name: string, text: string) {
   if (size > BACKUP_MAX_BYTES) {
     throw new BackupError(`檔案會有 ${Math.ceil(size / 1024 / 1024)} MB，超過網頁能下載的 ${Math.floor(BACKUP_MAX_BYTES / 1024 / 1024)} MB，請在電腦上用 cli.ts export 或 backup`);
   }
-  if (current && current.ticket > t) throw new Error(SUPERSEDED);
+  if (issued > t) throw new Error(SUPERSEDED); // 跟最新發出的號碼比：後開始的還在排隊、或已經被取消，都不能讓舊的放進來
   const bytes = Buffer.from(text);
   if (current) drop(current.id);
-  current = { id: randomBytes(8).toString("hex"), ticket: t, name, bytes, sha256: createHash("sha256").update(bytes).digest("hex") };
+  current = { id: randomBytes(8).toString("hex"), name, bytes, sha256: createHash("sha256").update(bytes).digest("hex") };
   touch(current);
   return { download: current.id, name, size: bytes.length, sha256: current.sha256, chunk: DOWNLOAD_CHUNK };
 }
