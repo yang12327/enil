@@ -43,7 +43,12 @@ wait_ssh() {
   echo "::error::VM 連不上"; tail -n 50 serial.log; exit 1
 }
 step() { echo "::group::$1"; "${SSH[@]}" sudo bash /home/enil/enil/.github/linux/inside.sh "$1"; echo "::endgroup::"; }
-wait_off() { for _ in $(seq 60); do [ -e "/proc/$(cat qemu.pid)" ] || return 0; sleep 2; done; kill "$(cat qemu.pid)"; sleep 2; }
+# qemu 結束時會刪掉 pid 檔
+wait_off() {
+  local pid; pid=$(cat qemu.pid 2>/dev/null) || return 0
+  for _ in $(seq 60); do [ -e "/proc/$pid" ] || return 0; sleep 2; done
+  kill "$pid"; sleep 2
+}
 trap 'tail -n 40 serial.log 2>/dev/null || true' EXIT
 
 start_tpm; start_vm; wait_ssh
