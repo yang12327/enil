@@ -35,7 +35,7 @@ export interface VaultConfig {
   /** 換掉的鑰匙編號，舊的金鑰備份拿來時才說得出原因 */
   retired?: string[];
   /** 保管處裡等著刪的舊鑰匙（換保管方式、換鑰匙之後）。刪掉才拿掉 */
-  drop?: { store: StoreName; id: string }[];
+  drop?: { store: StoreName; id: string; from: "rotate" | "move" }[];
 }
 
 export interface StoreOpts {

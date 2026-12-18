@@ -5,15 +5,15 @@
 // 呼叫的人要占住 daemon 的 socket，或自己就是 daemon。
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { batchLeftovers } from "./archive.js";
 import { ARCHIVE_FILE, IS_WINDOWS, replaceFile, STATE_DIR, STATE_FILE } from "./paths.js";
 import { movableVip, plainState, putFile, VIP_FILE } from "./state-file.js";
-import { backupState, DATA_FILES, IMPORT_DIRS, importFiles, scanSealed } from "./vault-backup.js";
+import { backupState, DATA_FILES, IMPORT_DIRS, importFiles, scanSealed, sealedRows } from "./vault-backup.js";
 import { keyId, newKey, vaultOf, type Purpose, type Vault } from "./vault-format.js";
-import { forget, holding, isSealed, memoryFile, openVault, refetch } from "./vault.js";
-import { dropKey, loadKey, readKeyFile, readVault, saveKey, updateVault, whyNoKey, withVaultLock, writeVault, type StoreName, type StoreOpts, type VaultConfig } from "./vault-store.js";
+import { forget, holding, isSealed, memoryFile, memoryKey, openVault, refetch } from "./vault.js";
+import { dropKey, loadKey, oldOf, readKeyFile, readVault, saveKey, updateVault, VaultError, withVaultLock, writeVault, type StoreName, type StoreOpts, type VaultConfig } from "./vault-store.js";
 
 const isMissing = (err: unknown) => (err as NodeJS.ErrnoException).code === "ENOENT";
 const messageOf = (err: unknown) => (err as Error).message;
@@ -98,6 +98,8 @@ function files(errors: Converted[]): [Purpose, string][] {
   const imports = importFiles((dir, err) => errors.push(failed(dir, messageOf(err))));
   return [...DATA_FILES.filter(([p]) => p !== "state"), ...imports.map((f): [Purpose, string] => ["import", f])];
 }
+/** 同上，加上還沒讀的提醒（state.enc）。 */
+const allFiles = (errors: Converted[]): [Purpose, string][] => [...files(errors), ["state", VIP_FILE]];
 
 /** 先清掉上次中斷留下的，再每個檔各自轉，一個沒過不影響其他的。 */
 async function convertAll(on: boolean, count: boolean): Promise<Converted[]> {
@@ -109,7 +111,7 @@ async function convertAll(on: boolean, count: boolean): Promise<Converted[]> {
 /** 關閉之前先看：有解不開的密文、或提醒讀不到，就一個檔都不動。 */
 function unopenable(vault: Vault): Converted[] {
   const results: Converted[] = [];
-  for (const [purpose, file] of [...files(results), ["state", VIP_FILE] as [Purpose, string]]) {
+  for (const [purpose, file] of allFiles(results)) {
     try {
       const rows = rowsOf(purpose, readFileSync(file));
       const bad = rows.flatMap((row, i) => isSealed(row) && !opens(vault, purpose, row) ? [i + 1] : []);
@@ -126,7 +128,7 @@ function unopenable(vault: Vault): Converted[] {
 /** 各檔還有幾行明文、幾行加密過的。不用鑰匙。 */
 export function countRows(): { file: string; plain: number; sealed: number; error?: string }[] {
   const errors: Converted[] = [];
-  const counted = files(errors).concat([["state", VIP_FILE]]).flatMap(([purpose, file]) => {
+  const counted = allFiles(errors).flatMap(([purpose, file]) => {
     try {
       const rows = rowsOf(purpose, readFileSync(file)).filter(Boolean);
       const sealed = rows.filter(isSealed).length;
@@ -247,15 +249,20 @@ export const beginRotate = (passphrase?: string): Promise<void> => withVaultLock
     old: { id: cfg.id, kid: cfg.kid, ...(wrapped && { wrapped }) }, retired: [...(cfg.retired ?? []), cfg.kid] });
 });
 
-/** 每個檔（含撤回的批次與提醒）還要靠舊鑰匙才解得開的行。寫到一半、壞掉的行用哪把都解不開，不算。 */
+/**
+ * 每個檔（含撤回的批次與提醒）還要靠舊鑰匙的行。確定寫到一半的（sealedRows 的 torn）用哪把都解不開，原樣留著、不算；
+ * 看起來完整、舊鑰匙卻解不開的分不出來，也擋住：匯入金鑰備份時它會被當成另一把鑰匙的資料。
+ */
 function needOld(): Converted[] {
   const vault = holding()!;
   const old = readVault()?.old?.kid;
   const results: Converted[] = [];
-  for (const [purpose, file] of [...files(results), ["state", VIP_FILE] as [Purpose, string]]) {
+  for (const [purpose, file] of allFiles(results)) {
     try {
-      const n = rowsOf(purpose, readFileSync(file)).filter((row) => kidOf(row) === old && opens(vault, purpose, row)).length;
-      if (n) results.push(failed(file, `還有 ${n} 筆是舊鑰匙加密的`));
+      const rows = sealedRows(purpose, readFileSync(file, "latin1")).filter((r) => r.kid === old && !r.torn);
+      const bad = rows.filter((r) => !opens(vault, purpose, r.row)).length;
+      if (rows.length - bad) results.push(failed(file, `還有 ${rows.length - bad} 筆是舊鑰匙加密的`));
+      if (bad) results.push(failed(file, `有 ${bad} 行看起來完整，舊鑰匙卻解不開（可能被改過或寫壞了），分不出還要不要舊鑰匙。請把那幾行移到別的地方再執行`));
     } catch (err) {
       if (!isMissing(err)) results.push(failed(file, `讀不了：${messageOf(err)}`));
     }
@@ -270,7 +277,7 @@ export async function rotateFiles(passphrase?: string): Promise<Converted[]> {
   const old = readVault()?.old;
   if (!old) return [];
   const results = clearLeftovers();
-  for (const [purpose, file] of [...files(results), ["state", VIP_FILE] as [Purpose, string]]) results.push(await convert(purpose, file, { old: old.kid }, true));
+  for (const [purpose, file] of allFiles(results)) results.push(await convert(purpose, file, { old: old.kid }, true));
   if (results.some((r) => r.error)) return results;
   return [...results, ...needOld()];
 }
@@ -284,8 +291,8 @@ export async function finishRotate(): Promise<Converted[]> {
     if (left.length) throw new Error(`還有檔案要靠舊鑰匙：${left.map((r) => `${basename(r.file)}（${r.error}）`).join("、")}`);
     if (backupState(cfg) !== "ok") throw new Error("還沒匯出新鑰匙的備份，舊鑰匙先留著");
     const { old, ...rest } = cfg;
-    writeVault({ ...rest, ...(cfg.store !== "passphrase" && { drop: [...(cfg.drop ?? []), { store: cfg.store, id: old.id }] }) });
-    forget(old.id);
+    forget(old.id); // 拿掉 old 之後就不知道這個 id 了，所以先清
+    writeVault({ ...rest, ...(cfg.store !== "passphrase" && { drop: [...(cfg.drop ?? []), { store: cfg.store, id: old.id, from: "rotate" as const }] }) });
   });
   return dropPending();
 }
@@ -324,7 +331,7 @@ export const moveKey = (to: Exclude<StoreName, "file" | "systemd">, opts: { pass
   const { wrapped, acceptSameDisk, ...rest } = cfg;
   const there = to === "keyring" ? await loadKey({ ...rest, store: to }).catch(() => undefined) : undefined;
   const saved = there?.equals(key) ? undefined : await saveKey(to, cfg.id, key, { passphrase: opts.newPassphrase });
-  const away = cfg.store === "keyring" || cfg.store === "systemd" ? [{ store: cfg.store, id: cfg.id }] : [];
+  const away = cfg.store === "keyring" || cfg.store === "systemd" ? [{ store: cfg.store, id: cfg.id, from: "move" as const }] : [];
   const drop = [...(cfg.drop ?? []), ...away];
   writeVault({ ...rest, store: to, ...(saved?.wrapped && { wrapped: saved.wrapped }), ...(drop.length ? { drop } : {}) });
   if (cfg.store === "passphrase") forget(cfg.id);
@@ -332,32 +339,47 @@ export const moveKey = (to: Exclude<StoreName, "file" | "systemd">, opts: { pass
 
 // ------------------------------------------------------------------ 重新開始（reset）
 
-/** 鑰匙真的找不回來才能 reset。可以就回 undefined，不行回原因。 */
-export async function resetBlocked(): Promise<string | undefined> {
+/**
+ * 實際拿不拿得到要用的鑰匙，拿不到回原因。開機密碼保管的先看記憶體裡留的那份，passphrase 是人輸入的。
+ * 換鑰匙做到一半時，舊的那把只在還有資料要靠它、或只是暫時讀不到時才算數。
+ */
+export async function keyTrouble(cfg: VaultConfig, passphrase?: string): Promise<VaultError | undefined> {
+  const why = async (c: VaultConfig) => c.store === "passphrase" && memoryKey(cfg, c.kid) ? undefined
+    : loadKey(c, { passphrase }).then(() => undefined, (err) => { if (err instanceof VaultError) return err; throw err; });
+  const now = await why(cfg);
+  if (now || !cfg.old) return now;
+  const old = await why(oldOf(cfg)!);
+  return old && (old.code === "locked" || scanSealed().counts.get(cfg.old.kid)) ? old : undefined;
+}
+
+/** 鑰匙真的找不回來才能 reset。可以就回 undefined，不行回原因。開機密碼保管的，人沒輸入（說忘了）才放行。 */
+export async function resetBlocked(passphrase?: string): Promise<string | undefined> {
   const cfg = readVault();
   if (!cfg) return scanSealed().kids.size ? undefined : "這裡沒有加密過的資料，不用 reset";
-  const why = await whyNoKey(cfg);
+  const why = await keyTrouble(cfg, passphrase);
   if (!why) return "鑰匙拿得到，不用 reset";
   if (why.code === "locked") return `鑰匙現在讀不到，但可能晚點就好（${why.message}），所以不能 reset`;
+  if (why.code === "need-passphrase" && passphrase !== undefined) return `開機密碼不對（${why.message}）。真的忘了的話，問密碼時直接按 Enter`;
   return undefined;
 }
 
-/** 有加密過的內容、要改名保留的檔案（含撤回的批次）。vault.json 放最後：中斷的話重跑還認得出要 reset。 */
+/**
+ * 要改名保留的檔案：每個資料檔（含撤回的批次與提醒，不管有沒有加密：沒轉完的明文憑證之後會被自動載入）、
+ * 明文的 state.json。vault.json 放最後：中斷的話重跑還認得出要 reset。
+ */
 export function lockedFiles(): string[] {
   const errors: Converted[] = [];
-  const list = [...files(errors), ["state", VIP_FILE] as [Purpose, string]].flatMap(([, file]) => {
-    try { return readFileSync(file, "latin1").split("\n").some(isSealed) ? [file] : []; } catch (err) {
-      if (isMissing(err)) return [];
-      throw err;
-    }
-  });
+  const list = allFiles(errors).map(([, file]) => file).filter((f) => existsSync(f));
   for (const e of errors) throw new Error(`${e.file} 讀不了：${e.error}`);
+  if (plainState()) list.push(STATE_FILE);
   return readVault() ? [...list, join(STATE_DIR, "vault.json")] : list;
 }
 
-/** 改名成「原名.locked-日期」，同一天做過就加編號。不刪任何東西。 */
+/** 改名成「原名.locked-日期」，同一天做過就加編號。不刪任何東西。記憶體裡留的鑰匙在設定改名前清掉。 */
 export function resetVault(): string[] {
   clearLeftovers();
+  const cfg = readVault();
+  for (const id of [cfg?.id, cfg?.old?.id]) if (id) forget(id);
   const day = new Date(Date.now() - new Date().getTimezoneOffset() * 60_000).toISOString().slice(0, 10);
   return lockedFiles().map((file) => {
     let to = `${file}.locked-${day}`;

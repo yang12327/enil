@@ -22,7 +22,7 @@ import { backupState, scanSealed, checkMatches, checkTarget, exportKey, importKe
 import { checkPassphrase, suggestPassphrase } from "./vault-format.js";
 import { ARCHIVE_FILE, daemonAlive, expandHome, listenAlone, SOCK, sockPaths, STATE_DIR } from "./paths.js";
 import { ask, CANCELLED } from "./prompt.js";
-import { forget, openVault } from "./vault.js";
+import { lockVault, openVault } from "./vault.js";
 import { beginRotate, countRows, createVault, dropPending, dropPlain, finishRotate, leftovers, lockedFiles, moveKey, NOT_WIPED, plainBackups, resetBlocked, resetVault, rotateFiles, turnOff, turnOn, type Converted } from "./vault-migrate.js";
 import { plainState } from "./state-file.js";
 import { loadKey, probeHost, readVault, recommend, storeFrom, whyNoKey, type StoreName, type VaultConfig } from "./vault-store.js";
@@ -144,16 +144,17 @@ async function runLock() {
   if (cfg?.store !== "passphrase") throw new Error("這台不是用開機密碼保管鑰匙，daemon 會自己再拿回來，lock 沒有用");
   if (await daemonAlive()) {
     await request({ cmd: "lock" });
-    console.log("已鎖上。daemon 會重新啟動，停在等待解鎖，要用時執行 unlock。\n不是由 systemd 這類服務管理員啟動的話，它會停下，要自己再啟動。");
+    console.log("已鎖上，daemon 已經結束：收訊息、提醒都停了。\n由 systemd 這類服務管理員啟動的會自己重新啟動，停在等待解鎖，要用時執行 unlock；\n" +
+      "直接執行的（例如 Windows）要自己再啟動 daemon，再執行 unlock。");
   } else {
-    forget(cfg.id);
+    lockVault(cfg);
     console.log("已清掉留在記憶體的鑰匙。下次啟動 daemon 要執行 unlock。");
   }
 }
 
 /** 保管處裡沒刪成的舊鑰匙。 */
-function droppedOrSay(errors: Converted[]) {
-  if (errors.length) throw new Error(`保管處裡的舊鑰匙沒刪掉：${errors.map((e) => `${e.file}：${e.error}`).join("；")}。再執行一次同一個指令會再刪`);
+function droppedOrSay(errors: Converted[], done: string) {
+  if (errors.length) throw new Error(`${done}，但保管處裡的舊鑰匙沒刪掉：${errors.map((e) => `${e.file}：${e.error}`).join("；")}。再執行一次同一個指令會再刪`);
 }
 
 async function runMove(flag: string) {
@@ -164,26 +165,26 @@ async function runMove(flag: string) {
   if (to === "file") throw new Error("鑰匙檔是由外面交進來的，enil 不能寫，請選 keyring 或 passphrase");
   if (cfg.store === to) {
     if (!cfg.drop?.length) return void console.log(`鑰匙已經放在 ${to}。`);
-    droppedOrSay(await dropPending());
-    return void console.log("上次留下的舊鑰匙已經刪掉。");
+    droppedOrSay(await dropPending(), "這次只清理上次留下的舊鑰匙");
+    return void console.log("這次只清理：上次留下的舊鑰匙已經刪掉，鑰匙還是放在 " + to + "。");
   }
   console.log(`同一把鑰匙改放到 ${to}，存檔不重寫。新的存好、讀回來對得上才換，換好才刪舊的。\n之後：${WEAKNESS[to]()}。`);
   if ((await ask("輸入 move 繼續，其他的會取消：")).trim().toLowerCase() !== "move") throw new Error("已取消，沒有更動任何檔案");
   const passphrase = await askBoot(cfg);
   await moveKey(to, { passphrase, newPassphrase: to === "passphrase" ? await askNew("新的開機密碼") : undefined });
-  console.log(`鑰匙已經改放在 ${to}，金鑰備份不用重新匯出。`);
+  droppedOrSay(await dropPending(), `鑰匙已經改放在 ${to}`);
+  console.log(`鑰匙已經改放在 ${to}，原本那份也刪了。金鑰備份不用重新匯出。`);
   if (to === "passphrase") console.log("啟動 daemon 之後要執行 unlock 輸入密碼，它才會登入。重開機後也要。");
-  droppedOrSay(await dropPending());
 }
 
 async function runRotate() {
   const cfg = readVault();
   if (!cfg) throw new Error("這台還沒有開啟加密，沒有鑰匙可以換");
-  if (!cfg.old && cfg.drop?.length) { // 上次換好了，只是舊的沒刪成
-    droppedOrSay(await dropPending());
-    return void console.log("上次換鑰匙留下的舊鑰匙已經刪掉。要再換一把，請再執行一次 rotate。");
+  if (!cfg.old && cfg.drop?.some((d) => d.from === "rotate")) { // 上次換好了，只是舊的沒刪成：再跑一次不是再換一把
+    droppedOrSay(await dropPending(), "這次只清理上次換鑰匙留下的舊鑰匙，沒有換新的");
+    return void console.log("這次只清理：上次換鑰匙留下的舊鑰匙已經刪掉，沒有換新的。要再換一把，請再執行一次 rotate。");
   }
-  if (cfg.old) console.log("接著做上次沒做完的換鑰匙。兩把鑰匙都還在，資料都讀得到。");
+  if (cfg.old) console.log("接著做上次沒做完的換鑰匙。");
   else {
     console.log("會換一把新的鑰匙，所有加密過的檔案（含匯入、撤回的批次與提醒）都重寫一次。\n" +
       "換好之後，舊的金鑰備份只打得開換之前留下的檔案副本，所以最後會請你重新匯出備份，匯出了才刪舊鑰匙。\n" +
@@ -194,30 +195,32 @@ async function runRotate() {
   await beginRotate(boot);
   const results = await rotateFiles(boot);
   report(results, "換成新鑰匙");
-  if (results.some((r) => r.error)) throw new Error("有檔案還沒換完。兩把鑰匙都留著，資料照樣讀得到。排除上面的原因後再執行一次 rotate");
+  if (results.some((r) => r.error)) throw new Error("有檔案還沒換完，兩把鑰匙都留著。排除上面的原因後再執行一次 rotate");
   if (backupState(readVault()!) !== "ok") {
     console.log("資料都換成新鑰匙了。舊的金鑰備份打不開它們，刪掉舊鑰匙之前請匯出新的備份。");
     await offerBackup(boot);
-    if (backupState(readVault()!) !== "ok") throw new Error("還沒匯出新的備份，舊鑰匙先留著（status 會顯示備份已過期）。匯出之後再執行一次 rotate，才會刪掉舊鑰匙");
+    if (backupState(readVault()!) !== "ok") throw new Error("還沒匯出新的備份，舊鑰匙先留著（status 會提醒）。匯出之後再執行一次 rotate，才會刪掉舊鑰匙");
   }
-  const errors = await finishRotate();
-  console.log("換好了，舊鑰匙已經拿掉。舊的金鑰備份打得開換之前留下的檔案副本，打不開現在的資料；要不要刪由你決定。");
-  droppedOrSay(errors);
+  droppedOrSay(await finishRotate(), "資料都換成新鑰匙了，設定裡也拿掉了舊鑰匙");
+  console.log("換好了，舊鑰匙已經刪掉。舊的金鑰備份打得開換之前留下的檔案副本，打不開現在的資料；要不要刪由你決定。");
 }
 
 async function runReset() {
-  const blocked = await resetBlocked();
+  let cfg = readVault();
+  // 開機密碼保管的要問：沒輸入不能當成遺失。忘了就直接按 Enter
+  const typed = cfg?.store === "passphrase" ? await ask("開機密碼（真的忘了就直接按 Enter）：", true) : "";
+  const blocked = await resetBlocked(typed || undefined);
   if (blocked) throw new Error(`${blocked}。沒有更動任何檔案`);
-  const cfg = readVault();
+  cfg = readVault();
   const files = lockedFiles();
   console.log("鑰匙找不回來時才用 reset。有金鑰備份檔和密碼的話，請改用 import-key，全部都救得回來。" +
     (cfg?.backup ? `\n你在 ${new Date(cfg.backup.at).toLocaleDateString()} 匯出過金鑰備份，先找找看。` : "") +
     `\n以下的檔案會改名保留（加上 .locked-日期），不會刪：\n${files.join("\n")}\n` +
-    "LINE 的登入憑證也在裡面，之後要重新掃 QR。日後找到金鑰備份和密碼，仍可解開改名的檔案。");
+    "LINE 的登入憑證也在裡面，之後要重新掃 QR。日後找到這把鑰匙的金鑰備份和密碼，加密過的部分仍可解開；明文的部分原樣在改名的檔案裡。");
   if ((await ask("確定鑰匙找不回來，輸入 reset 繼續，其他的會取消：")).trim().toLowerCase() !== "reset") throw new Error("已取消，沒有更動任何檔案");
   const renamed = resetVault();
   for (const f of renamed) console.log(`  已改名：${f}`);
-  console.log("要用新鑰匙重新開始，請執行 enable，再啟動 daemon 掃 QR。\n" +
+  console.log("要用新鑰匙重新開始，請先執行 enable，做完再啟動 daemon 掃 QR。在那之前不要啟動 daemon：它會用明文從頭開始寫。\n" +
     "日後要解開改名的檔：把它們改回原名放進另一個資料夾，用 ENIL_STATE_DIR 指到那裡，再用金鑰備份執行 import-key。");
 }
 
@@ -242,7 +245,7 @@ async function runStatus() {
     const alive = cfg.on && await daemonAlive();
     const why = alive ? ((await request({ cmd: "state" })).vault ?? { error: "daemon 是舊版，請重新啟動它" }).error : (await whyNoKey(cfg))?.message;
     console.log(`鑰匙現在拿得到嗎：${!why ? "可以" : !alive && cfg.store === "passphrase" ? "要由人輸入開機密碼" : `不行，${why}`}`);
-    if (cfg.old) console.log("換鑰匙（rotate）還沒做完：兩把鑰匙都留著，資料都讀得到。再執行一次 rotate 會接著做完");
+    if (cfg.old) console.log("換鑰匙（rotate）還沒做完，再執行一次 rotate 會接著做完");
     if (cfg.drop?.length) console.log(`保管處裡還有 ${cfg.drop.length} 把舊鑰匙沒刪掉，再執行一次 rotate 或 move 會再刪`);
     console.log("金鑰備份：" + { none: "還沒有備份。這台壞了就讀不回來，請執行 export-key", outdated: "過期了，備份的是以前的鑰匙，請重新執行 export-key", ok: `有，${new Date(cfg.backup?.at ?? 0).toLocaleDateString()} 匯出` }[backupState(cfg)]);
   }

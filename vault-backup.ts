@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { closeSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { ARCHIVE_FILE, CATCHUP_FILE, STATE_DIR, STORAGE_FILE } from "./paths.js";
-import { checkWrapped, keyId, unwrapKey, vaultOf, wrapKey, type Purpose, type Wrapped } from "./vault-format.js";
+import { checkWrapped, keyId, tornSeal, unwrapKey, vaultOf, wrapKey, type Purpose, type Wrapped } from "./vault-format.js";
 import { readVault, saveKey, whyNoKey, withVaultLock, writeVault, type StoreName, type StoreOpts, type VaultConfig } from "./vault-store.js";
 
 /** 備份檔的內容。box 以外的欄位都綁進驗證，改了就打不開。 */
@@ -115,7 +115,20 @@ export const importFiles = (failed: (dir: string, err: Error) => void): string[]
   }
 });
 
-/** 狀態目錄裡加密過的資料：用到哪幾把鑰匙，以及最多 20 筆樣本。unread 是讀不了、不知道有沒有的。一次只讀一個檔，讀完就放掉。 */
+/**
+ * 一個檔裡加密過的行與它的鑰匙編號。torn：確定是寫到一半的（格式不完整，或逐行的檔最後沒有換行的那行），
+ * 用哪把都解不開、原樣留著，不算任何一把的資料。掃描、換鑰匙、匯入核對都用這一個判斷。
+ */
+export function sealedRows(purpose: Purpose, text: string): { row: string; kid: string; torn: boolean }[] {
+  const rows = text.split("\n");
+  const lineWise = purpose === "archive" || purpose === "import";
+  return rows.flatMap((row, i) => {
+    const kid = /^enil\d+\.([^.]*)\./.exec(row)?.[1] ?? (/^enil1\./.test(row) ? "" : undefined);
+    return kid === undefined ? [] : [{ row, kid, torn: tornSeal(row) || (lineWise && i === rows.length - 1) }];
+  });
+}
+
+/** 狀態目錄裡加密過的資料：用到哪幾把鑰匙（counts 是各幾行）、最多 20 筆樣本，寫到一半的行數另外算。unread 是讀不了、不知道有沒有的。一次只讀一個檔，讀完就放掉。 */
 export function scanSealed() {
   const unread = new Map<Purpose, Error>();
   const read = <T>(purpose: Purpose, get: () => T, none: T): T => {
@@ -127,16 +140,18 @@ export function scanSealed() {
   const batches = importFiles((_dir, err) => unread.set("import", err));
   const files = [...DATA_FILES, ...batches.map((f): [Purpose, string] => ["import", f])];
   const kids = new Set<string>();
+  const counts = new Map<string, number>();
   const samples: { purpose: Purpose; text: string }[] = [];
+  let torn = 0;
   for (const [purpose, file] of files) {
-    for (const text of read(purpose, () => readFileSync(file, "utf8"), "").split("\n")) {
-      const kid = /^enil\d+\.([^.]*)\./.exec(text)?.[1];
-      if (kid === undefined) continue;
+    for (const { row, kid, torn: cut } of sealedRows(purpose, read(purpose, () => readFileSync(file, "utf8"), ""))) {
+      if (cut) { torn++; continue; }
       kids.add(kid);
-      if (samples.length < 20) samples.push({ purpose, text });
+      counts.set(kid, (counts.get(kid) ?? 0) + 1);
+      if (samples.length < 20) samples.push({ purpose, text: row });
     }
   }
-  return { kids, samples, unread };
+  return { kids, counts, samples, torn, unread };
 }
 
 /**

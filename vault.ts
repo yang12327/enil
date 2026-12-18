@@ -44,6 +44,7 @@ function stillSealed(now: VaultConfig | undefined): boolean {
  * passphrase：store 是 passphrase 時由人輸入的。remember：解開後放一份在記憶體檔案，程式重開不用再輸入，重開機就沒了。
  */
 export async function openVault({ passphrase, remember = true }: { passphrase?: string; remember?: boolean } = {}): Promise<VaultError | undefined> {
+  if (shut) return why;
   if (vault && passphrase === undefined) return undefined;
   try {
     const now = readVault();
@@ -61,7 +62,21 @@ export async function openVault({ passphrase, remember = true }: { passphrase?: 
     }
     const fetch = async (c: VaultConfig) => passphrase === undefined && c.store === "passphrase" ? recall(now, c.kid) ?? await loadKey(c) : await loadKey(c, { passphrase });
     const got = await fetch(now);
-    const old = oldOf(now) && await fetch(oldOf(now)!); // 換鑰匙還沒做完，兩把都要
+    const oldCfg = oldOf(now); // 換鑰匙還沒做完
+    let old: Buffer | undefined;
+    if (oldCfg) {
+      try {
+        old = await fetch(oldCfg);
+      } catch (err) {
+        // 舊的確定拿不到、也沒有資料要靠它：用新的就夠了。暫時讀不到的要等，不能當成不需要
+        const left = scanSealed().counts.get(oldCfg.kid) ?? 0;
+        if (!(err instanceof VaultError) || err.code === "locked" || left) {
+          throw new VaultError(err instanceof VaultError ? err.code : "locked", `換鑰匙還沒做完，還有 ${left} 筆要靠舊鑰匙（${oldCfg.kid}），舊鑰匙拿不到：${(err as Error).message}。` +
+            "新鑰匙加密的資料只要舊鑰匙回來就讀得到；確定找不回來的話，有換鑰匙之前的金鑰備份可以救回舊的那幾筆，沒有就只能 reset");
+        }
+      }
+    }
+    if (shut) return why; // 等保管處的期間被鎖上了，拿到的不能留
     if (passphrase !== undefined) keepInMemory(now, remember ? [got, ...(old ? [old] : [])] : []);
     cfg = now;
     key = got;
@@ -189,16 +204,25 @@ function recall(c: VaultConfig, kid: string): Buffer | undefined {
   }
 }
 
+/** 記憶體檔案裡留的那一把（kid），沒有就 undefined。檔名跟著 c.id。 */
+export const memoryKey = (c: VaultConfig, kid: string): Buffer | undefined => recall(c, kid);
+
 /** 刪掉這個 id 留在記憶體檔案系統的鑰匙與 state.json（上鎖、換鑰匙之後）。 */
 export function forget(id: string): void {
   const dir = memoryDir();
   for (const name of ["key", "state.json"]) if (dir) rmSync(join(dir, `${id}-${name}`), { force: true });
 }
 
-/** 清掉手上的鑰匙，之後要再 unlock。只有開機密碼保管的才有意義：別的保管方式 daemon 會自己再拿回來。 */
-export function lockVault(): void {
-  if (cfg?.store !== "passphrase") throw new Error("這台不是用開機密碼保管鑰匙，daemon 會自己再拿回來，lock 沒有用");
-  forget(cfg.id);
+let shut = false;
+/**
+ * 清掉手上的鑰匙，之後要再 unlock。只有開機密碼保管的才有意義：別的保管方式 daemon 會自己再拿回來。
+ * 之後這個程式不再拿鑰匙（晚到的解鎖結果也不留），要重新啟動。換鑰匙做到一半時新舊兩個 id 都清。
+ */
+export function lockVault(c: VaultConfig | undefined = cfg): void {
+  if (c?.store !== "passphrase") throw new Error("這台不是用開機密碼保管鑰匙，daemon 會自己再拿回來，lock 沒有用");
+  if (!c.on && !scanSealed().kids.size) throw new Error("加密已經關了，也沒有加密過的資料，lock 沒有用");
+  shut = true;
+  for (const id of [c.id, c.old?.id]) if (id) forget(id);
   vault = key = undefined;
   why = new VaultError("need-passphrase", "已經鎖上");
   since = Date.now();

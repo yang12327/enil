@@ -208,7 +208,7 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
   /** 清掉手上的鑰匙，結束並交給 systemd 重開：重開後停在等待解鎖。登入中的連線與記憶體裡的內容一起放掉。 */
   async lock() {
     lockVault();
-    setTimeout(() => stop(1), 200); // 先把回應送出去
+    closing = true; // 之後的請求一律拒絕，回應寫完就結束（onConn）
     return { locked: true };
   },
   /** 把金鑰備份到檔案。path 是這台電腦上的完整路徑。 */
@@ -1009,6 +1009,9 @@ const NO_SESSION = new Set(["state", "login", "unlock", "lock", "export-key", "f
 /** 回應裡有匯入訊息的指令。 */
 const WITH_IMPORTS = new Set(["history", "squareRead", "search"]);
 
+/** 已經上鎖、正要結束：手上沒有鑰匙了，記憶體裡的狀態也不能再給出去。 */
+let closing = false;
+
 const onConn = (remote: boolean) => (sock: Socket) => {
   let authed = !remote;
   let buf = "";
@@ -1035,6 +1038,7 @@ const onConn = (remote: boolean) => (sock: Socket) => {
           continue;
         }
         checkCommand(req.cmd, remote);
+        if (closing) throw new Error("已經上鎖，daemon 正在結束");
         // subscribe 要的是這條連線本身，handlers 拿不到，所以在這層處理。
         // 登入前就能訂：訂閱者不必等 daemon 登入完再重連。
         if (req.cmd === "subscribe") {
@@ -1068,7 +1072,8 @@ const onConn = (remote: boolean) => (sock: Socket) => {
         const code = err instanceof VaultError ? `vault-${err.code}` : undefined;
         reply = JSON.stringify({ ok: false, id: reqId, error: (err as Error)?.message ?? String(err), code });
       }
-      sock.write(reply + "\n");
+      // lock 的回應寫完才結束
+      sock.write(reply + "\n", () => { if (closing && reply.startsWith('{"ok":true') && JSON.parse(reply).data?.locked) stop(1); });
     }
   });
   sock.on("error", () => { /* client 斷線不是 daemon 的問題 */ });
