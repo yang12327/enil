@@ -264,6 +264,11 @@ async function test() {
           resolve(JSON.parse(buf));
         }), reject);
       }),
+      /** 一次送好幾行，收到連線關掉為止的全部回應。 */
+      raw: (text: string) => new Promise<string>((resolve, reject) => {
+        let buf = "";
+        dial(text).then((s) => s.on("error", () => {}).on("data", (d) => { buf += d; }).on("close", () => resolve(buf)), reject);
+      }),
       /** 只要內容，失敗就丟錯。 */
       async ask(req: object) {
         const r = await a.request(req);
@@ -1097,7 +1102,10 @@ async function test() {
       assert((await a.request({ cmd: "unlock", passphrase: PASS })).ok);
       await a.until("登入", () => a.state().login?.status === "ok");
       const files = a.files();
-      assert.deepEqual(await a.ask({ cmd: "lock" }), { locked: true });
+      // 緊跟在 lock 後面的請求（含晚到的解鎖）不能再拿到狀態或鑰匙
+      const replies = (await a.raw(['{"cmd":"lock"}', '{"cmd":"state"}', `{"cmd":"unlock","passphrase":${JSON.stringify(PASS)}}`].join("\n"))).trim().split("\n").map((l) => JSON.parse(l));
+      assert.deepEqual(replies[0], { ok: true, data: { locked: true } });
+      for (const r of replies.slice(1)) assert.equal(r.ok, false, JSON.stringify(r));
       await a.until("結束", () => a.exitCode() === 1);
       assert.deepEqual(a.files(), files);
       a.start();
