@@ -1,0 +1,32 @@
+# LINE daemon（系統服務）—— 給 systemd 250～255、沒有桌面的 Linux
+#
+# systemd 256 以上不需要這個檔：用 enil.service（user service）加
+# `vault-cli.ts enable --store systemd` 就好，見 README 的「沒有桌面的 Linux」。
+#
+# 250～255 的一般使用者不能請 systemd 保管鑰匙，所以改由系統服務在啟動時解開鑰匙，
+# 放在只有這個服務看得到的 $CREDENTIALS_DIRECTORY/enil-key 交給 enil（--store file）。
+# 資料還是在 User= 那個人的 ~/.local/state/enil，跟 user service 一樣。
+#
+# @REPO@ 換成 repo 的位置，@USER@ 換成要執行 enil 的帳號。完整步驟見 README。
+#
+# 擋得住：資料夾或硬碟被複製走（鑰匙用這台的 systemd 加密，換一台解不開）。
+# 擋不住：能自動開機，root 就拿得到；整台被搬走也一樣。
+[Unit]
+Description=LINE daemon (enil, system service)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@REPO@
+# 用 root 執行 `systemd-creds encrypt --name=enil-key` 產生的檔
+LoadCredentialEncrypted=enil-key:/etc/credstore.encrypted/enil-key
+ExecStart=/bin/bash -l @REPO@/daemon.sh
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

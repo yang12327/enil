@@ -1131,17 +1131,24 @@ async function test() {
       for (const f of FILES) assert.equal(readFileSync(b.at(f), "base64"), before[b.at(f)], f);
     });
 
-    await check("沒有桌面的 Linux：說明還沒支援並停住", async () => {
+    // 真的 systemd：只有 systemd 256 以上、服務有開的 Linux 會走到開啟那條（CI 的 ubuntu-26.04），其餘的要講清楚並停住。
+    await check("systemd：夠新就交給它保管，不夠就說明並停住", async () => {
       const b = box();
       const before = snapshot(b);
+      const host = (await import("./vault-store.js")).probeHost();
+      if ((host.systemd ?? 0) >= 256 && host.userCreds) {
+        const on = await cli(b, ["enable", "--store", "systemd"], [[/輸入 enable 繼續/, "enable"], [/略過請輸入 skip/, "skip"]]);
+        assert.equal(on.code, 0, on.text);
+        assert.equal(cfg(b).store, "systemd");
+        assert.ok(existsSync(b.at(`key-${cfg(b).id}.cred`)));
+        const off = await cli(b, ["disable"], [[/輸入 disable 繼續/, "disable"]]);
+        assert.equal(off.code, 0, off.text);
+        for (const f of FILES) assert.equal(readFileSync(b.at(f), "base64"), before[b.at(f)], f);
+        return;
+      }
       const r = await cli(b, ["enable", "--store", "systemd"]);
       assert.equal(r.code, 1);
-      assert.match(r.text, /還沒有完整支援/);
-      if (process.platform === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
-        const auto = await cli(b, ["enable"]);
-        assert.equal(auto.code, 1);
-        assert.match(auto.text, /還沒有完整支援.*\n.*--store passphrase/);
-      }
+      assert.match(r.text, process.platform === "linux" ? /鑰匙不能放在 systemd。沒有更動任何檔案。\n.*passphrase/s : /只有 Linux 有/);
       assert.deepEqual(snapshot(b), before);
     });
   } finally {

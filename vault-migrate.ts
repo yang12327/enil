@@ -322,14 +322,14 @@ export async function dropPending(): Promise<Converted[]> {
  * 同一把鑰匙換一種保管方式，存檔不重寫。新的存好、讀回來比對過才改 vault.json，舊的記進 drop，由 dropPending() 刪。
  * id 不變：記憶體檔案的名稱跟著它。上次存好卻沒寫 vault.json 的，讀得到同一把就沿用。
  */
-export const moveKey = (to: Exclude<StoreName, "file" | "systemd">, opts: { passphrase?: string; newPassphrase?: string } = {}): Promise<void> => withVaultLock(async () => {
+export const moveKey = (to: Exclude<StoreName, "file">, opts: { passphrase?: string; newPassphrase?: string } = {}): Promise<void> => withVaultLock(async () => {
   const cfg = readVault();
   if (!cfg) throw new Error("這台還沒有開啟加密，沒有鑰匙可以搬");
   if (cfg.old) throw new Error("換鑰匙（rotate）還沒做完，請先再執行一次 rotate");
   if (cfg.store === to) throw new Error(`鑰匙已經放在 ${to}`);
   const key = await loadKey(cfg, { passphrase: opts.passphrase });
   const { wrapped, acceptSameDisk, ...rest } = cfg;
-  const there = to === "keyring" ? await loadKey({ ...rest, store: to }).catch(() => undefined) : undefined;
+  const there = to !== "passphrase" ? await loadKey({ ...rest, store: to }).catch(() => undefined) : undefined;
   const saved = there?.equals(key) ? undefined : await saveKey(to, cfg.id, key, { passphrase: opts.newPassphrase });
   const away = cfg.store === "keyring" || cfg.store === "systemd" ? [{ store: cfg.store, id: cfg.id, from: "move" as const }] : [];
   const drop = [...(cfg.drop ?? []), ...away];

@@ -25,9 +25,9 @@ import { ask, CANCELLED } from "./prompt.js";
 import { lockVault, openVault } from "./vault.js";
 import { beginRotate, countRows, createVault, dropPending, dropPlain, finishRotate, leftovers, lockedFiles, moveKey, NOT_WIPED, plainBackups, resetBlocked, resetPending, resetPlan, resetVault, type ResetPlan, rotateFiles, turnOff, turnOn, type Converted } from "./vault-migrate.js";
 import { plainState } from "./state-file.js";
-import { loadKey, probeHost, readVault, recommend, storeFrom, whyNoKey, type StoreName, type VaultConfig } from "./vault-store.js";
+import { loadKey, probeHost, readVault, recommend, storeFrom, STORES, whyNoKey, type StoreName, type VaultConfig } from "./vault-store.js";
 
-const USAGE = "用法：\n  status\n  enable [--store keyring|passphrase|file] [--accept-same-disk]\n  disable\n  clean\n  export-key <檔案.enilkey>\n  import-key <檔案.enilkey> [--store keyring|systemd|passphrase]\n  unlock [--no-remember]\n  lock\n  move --store keyring|passphrase\n  rotate\n  reset";
+const USAGE = "用法：\n  status\n  enable [--store keyring|systemd|passphrase|file] [--accept-same-disk]\n  disable\n  clean\n  export-key <檔案.enilkey>\n  import-key <檔案.enilkey> [--store keyring|systemd|passphrase]\n  unlock [--no-remember]\n  lock\n  move --store keyring|systemd|passphrase\n  rotate\n  reset";
 
 /**
  * 訂一組新密碼：輸入兩次，或直接按 Enter 產生一組。不合格就說明原因，重新問。
@@ -71,6 +71,7 @@ async function withoutDaemon(run: () => Promise<void>): Promise<void> {
 function writable(flag?: string): Exclude<StoreName, "file"> | undefined {
   const store = storeFrom(flag, true);
   if (store === "file") throw new Error("鑰匙檔是由外面交進來的，import-key 不能寫，請選別的來源");
+  if (store === "systemd") systemdOrSay();
   return store;
 }
 
@@ -157,11 +158,23 @@ function droppedOrSay(errors: Converted[], done: string) {
   if (errors.length) throw new Error(`${done}，但保管處裡的舊鑰匙沒刪掉：${errors.map((e) => `${e.file}：${e.error}`).join("；")}。再執行一次同一個指令會再刪`);
 }
 
+/**
+ * 一般使用者請 systemd 保管鑰匙，要 systemd 256 以上而且服務有開。不夠的話講清楚還能怎麼做，不改用別的、也不存明文。
+ * 開機後 systemd 還沒準備好的情況不在這裡：daemon 拿不到會一直重試。
+ */
+function systemdOrSay(): void {
+  const f = probeHost();
+  if (f.platform !== "linux") throw new Error("systemd 只有 Linux 有，請選別的保管方式。沒有更動任何檔案");
+  if ((f.systemd ?? 0) >= 256 && f.userCreds) return;
+  const why = f.systemd === undefined ? "這台沒有 systemd" : f.systemd < 256 ? `這台的 systemd 是 ${f.systemd}，一般使用者要 256 以上才能請它保管鑰匙` : "systemd 的加解密服務沒有開（io.systemd.Credentials）";
+  throw new Error(`${why}，鑰匙不能放在 systemd。沒有更動任何檔案。\n${recommend({ ...f, systemd: f.systemd !== undefined && f.systemd >= 256 ? 255 : f.systemd }).text}`);
+}
+
 async function runMove(flag: string) {
   const cfg = readVault();
   if (!cfg) throw new Error("這台還沒有開啟加密，沒有鑰匙可以搬");
   const to = storeFrom(flag, false)!;
-  if (to === "systemd") throw new Error("沒有桌面的 Linux 還沒有完整支援，不能搬到 systemd。沒有更動任何檔案");
+  if (to === "systemd") systemdOrSay();
   if (to === "file") throw new Error("鑰匙檔是由外面交進來的，enil 不能寫，請選 keyring 或 passphrase");
   if (cfg.store === to) {
     if (!cfg.drop?.length) return void console.log(`鑰匙已經放在 ${to}。`);
@@ -308,9 +321,7 @@ async function runEnable(flag?: string, acceptSameDisk = false) {
   if (old?.on && !countRows().some((r) => r.plain || r.error) && !leftovers().length && !plainState()) return void console.log("已經開著，資料檔都轉完了。刻意留著的明文備份請看 status。");
   let store = old?.store ?? storeFrom(flag, true);
   const advice = old ? undefined : recommend(probeHost());
-  const notReady = new Error("沒有桌面的 Linux 還沒有完整支援：現在開的話，重開機後可能拿不到鑰匙。沒有更動任何檔案。\n" +
-    "可以先不開，或加上 --store passphrase，每次開機由人輸入密碼");
-  if (store === "systemd" || (advice && !store && process.platform === "linux" && advice.store !== "keyring")) throw notReady;
+  if (store === "systemd") systemdOrSay();
 
   console.log(AFFECTED);
   const open = readers();
@@ -319,8 +330,8 @@ async function runEnable(flag?: string, acceptSameDisk = false) {
 
   if (advice && !store) {
     console.log(advice.text);
-    store = storeFrom((await ask(`鑰匙要放哪裡（keyring、passphrase、file，直接按 Enter 用 ${advice.store}）：`)).trim() || advice.store, true)!;
-    if (store === "systemd") throw notReady;
+    store = storeFrom((await ask(`鑰匙要放哪裡（${STORES.join("、")}，直接按 Enter 用 ${advice.store}）：`)).trim() || advice.store, true)!;
+    if (store === "systemd") systemdOrSay();
   }
   let passphrase: string | undefined;
   if (old) {

@@ -23,7 +23,8 @@ jobs:
       fail-fast: false # 一個平台壞了，另外兩個的結果照樣要看得到
       matrix:
         # macOS 用 Intel 機器：GitHub 的 ARM 機器（macos-latest）容量不足，排隊 15 分鐘就被取消
-        os: [windows-latest, macos-26-intel, ubuntu-latest]
+        # Linux 三個版本：systemd 259（26.04）、255（24.04）、249（22.04），vault 的建議與 --store systemd 的說明各不同
+        os: [windows-latest, macos-26-intel, ubuntu-latest, ubuntu-26.04, ubuntu-22.04]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -42,6 +43,49 @@ jobs:
             npx tsx "$t" || failed+=("$t")
           done
           if (( ${#failed[@]} )); then echo "::error::沒過：${failed[*]}"; exit 1; fi
+
+  headless:
+    name: 沒有桌面的 Linux（${{ matrix.image }}，${{ matrix.kind }}）
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: "ubuntu:26.04", kind: user }      # systemd 259：user service ＋ linger
+          - { image: "debian:trixie", kind: user }     # systemd 257
+          - { image: "ubuntu:24.04", kind: system }    # systemd 255：系統服務交鑰匙
+          - { image: "debian:bookworm", kind: system } # systemd 252
+          - { image: "debian:trixie", kind: plain }    # 沒有 systemd、沒有 D-Bus：開機密碼
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: .github/linux/container.sh "${{ matrix.image }}" ${{ matrix.kind }}
+
+  tpm:
+    name: 沒有桌面的 Linux（VM，模擬 TPM，真的重開機）
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends qemu-system-x86 qemu-utils swtpm swtpm-tools cloud-image-utils
+          sudo chmod 666 /dev/kvm
+      - run: .github/linux/vm.sh
 
   tui:
     name: TUI（${{ matrix.os }}）
