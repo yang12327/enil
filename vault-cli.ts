@@ -298,7 +298,7 @@ function readers(): string[] {
 function report(results: Converted[], did: string) {
   for (const { file, changed, kept, error } of results) {
     if (error) console.log(`  ${basename(file)}：${error}，原檔沒有動`);
-    else if (changed || kept) console.log(`  ${basename(file)}：${did} ${changed} 筆${kept ? `，${kept} 筆看不懂，原樣留著` : ""}`);
+    else if (changed || kept) console.log(`  ${basename(file)}：${did} ${changed} 筆${kept ? `，${kept} 筆沒換、原樣留著` : ""}`);
   }
 }
 

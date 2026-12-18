@@ -18,7 +18,7 @@ import { dropKey, loadKey, oldOf, readKeyFile, readVault, saveKey, updateVault, 
 const isMissing = (err: unknown) => (err as NodeJS.ErrnoException).code === "ENOENT";
 const messageOf = (err: unknown) => (err as Error).message;
 
-/** 一個檔轉換的結果。kept：看不懂、原樣留著的行數。error：沒轉成，原檔沒動。 */
+/** 一個檔轉換的結果。kept：該換卻沒換、原樣留著的行數（換鑰匙時是所有不是新鑰匙的行：殘行、明文都算）。error：沒轉成，原檔沒動。 */
 /** undecryptable：有解不開的密文，不是讀寫出錯。cleanup：設定已經關了，只是最後清理失敗。 */
 export interface Converted { file: string; changed: number; kept: number; error?: string; undecryptable?: true; cleanup?: true }
 const failed = (file: string, error: string): Converted => ({ file, changed: 0, kept: 0, error });
@@ -69,7 +69,7 @@ async function convert(purpose: Purpose, path: string, on: Mode, count: boolean)
     const after = before.map((row) => {
       const next = turn(vault, purpose, row, on);
       if (next !== undefined) result.changed++;
-      else if (typeof on === "object" ? kidOf(row) === on.old : row && (isSealed(row) !== on || (count && !opens(vault, purpose, row)))) result.kept++;
+      else if (typeof on === "object" ? row && kidOf(row) !== vault.kid : row && (isSealed(row) !== on || (count && !opens(vault, purpose, row)))) result.kept++;
       return next ?? row;
     });
     if (!result.changed) return result;
