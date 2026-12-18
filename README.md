@@ -73,6 +73,8 @@ systemctl --user daemon-reload
 systemctl --user enable --now enil
 ```
 
+沒有桌面、沒有人登入的機器（伺服器、NAS）要另外開 linger，不然登出後 daemon 就停了，見「加密」裡的「沒有桌面的 Linux」。
+
 macOS 用 `launchd/` 裡的 plist，安裝指令寫在那個檔案開頭。
 
 TUI 要另外編（見 [`tui/README.md`](tui/README.md)）：
@@ -277,7 +279,7 @@ npx tsx vault-cli.ts export-key <檔案>   # 用自訂密碼備份鑰匙（daemo
 npx tsx vault-cli.ts import-key <檔案>   # 換電腦或鑰匙不見時，從備份救回
 npx tsx vault-cli.ts unlock              # 用開機密碼保管時，daemon 啟動後輸入
 npx tsx vault-cli.ts lock                # 清掉 daemon 手上的鑰匙，之後要再 unlock（只有開機密碼保管的有用）
-npx tsx vault-cli.ts move --store <來源> # 換保管方式（keyring、passphrase），存檔不重寫
+npx tsx vault-cli.ts move --store <來源> # 換保管方式（keyring、systemd、passphrase），存檔不重寫
 npx tsx vault-cli.ts rotate              # 換一把新鑰匙，所有加密過的檔案重寫
 npx tsx vault-cli.ts reset               # 鑰匙找不回來時：舊檔改名保留，再用 enable 重新開始
 ```
@@ -304,6 +306,7 @@ npx tsx vault-cli.ts reset               # 鑰匙找不回來時：舊檔改名�
   3. 停掉 daemon（`systemctl --user stop enil`），執行 `npx tsx vault-cli.ts enable --store systemd`，照指示備份鑰匙。
   4. `systemctl --user start enil`。之後重開機會自己解鎖。
 - **250～255**：一般使用者不能請 systemd 保管鑰匙，改用系統服務 `enil-system.service`，由 systemd 解開後交給 enil。資料位置不變。
+  執行 `npx tsx vault-cli.ts enable --store systemd` 會依序印出下面這些指令；要用 sudo 的請自己執行，enil 不會自己提權。
   1. 停掉 daemon。產生一把鑰匙，放在關機就消失的地方：`(umask 077; head -c 32 /dev/urandom | base64 > /dev/shm/enil-key)`
   2. `ENIL_KEY_FILE=/dev/shm/enil-key npx tsx vault-cli.ts enable --store file`，照指示備份鑰匙。
   3. 交給 systemd 加密，再刪掉明文的：
@@ -313,9 +316,19 @@ npx tsx vault-cli.ts reset               # 鑰匙找不回來時：舊檔改名�
      再 `sudo systemctl daemon-reload && sudo systemctl enable --now enil`。
 - **249 以下，或沒有 systemd（例如容器）**：用 `--store passphrase`，每次開機由人執行 `unlock` 輸入密碼。
 
-前兩種都是**能自動開機，root 就拿得到**，整台被搬走也一樣。擋得住的是資料夾或硬碟被複製走；
-沒有 TPM 的機器連硬碟被拿走都擋不住（解鎖用的鑰匙在同一顆硬碟）。開機時 systemd 還沒準備好的話，daemon 會一直重試，不會當成鑰匙不見。
-換過主機板、清過 TPM、重灌或改過使用者名稱之後就解不開了，要用金鑰備份檔 `import-key` 救回。
+前兩種都是**能自動開機，root 就拿得到**，整台被搬走也一樣。擋得住的是資料夾被複製走；硬碟被拿走時，有 TPM 擋得住，
+沒有 TPM 擋不住（解鎖用的鑰匙在同一顆硬碟）。換過主機板、清過 TPM、重灌或改過使用者名稱之後就解不開了，要用金鑰備份檔救回：
+
+- **256 以上（user service）**：開機時 systemd 還沒準備好的話，daemon 會一直重試，不會當成鑰匙不見。
+  真的解不開時 daemon 停在「鎖住」（`vault-cli.ts status` 看得到原因）。救回：
+  1. `systemctl --user stop enil`
+  2. `npx tsx vault-cli.ts import-key <備份檔> --store systemd`，輸入備份檔的密碼。
+  3. `systemctl --user start enil`
+- **250～255（系統服務）**：鑰匙是 systemd 在啟動 enil **之前**交進來的。交不進來時 enil 根本不會啟動，不會停在「鎖住」，
+  也不會自己重試；`systemctl status enil` 會顯示啟動失敗。救回（改成開機密碼，之後每次開機要 `unlock`）：
+  1. `sudo systemctl disable --now enil`
+  2. `npx tsx vault-cli.ts import-key <備份檔> --store passphrase`，輸入備份檔的密碼，再訂一組開機密碼。
+  3. 改回 user service 啟動（上面「開機自動啟動」的 `systemctl --user enable --now enil`），再 `npx tsx vault-cli.ts unlock`。
 
 **一定要備份鑰匙。** 電腦壞了或重灌之後，沒有備份檔和它的密碼，存檔就讀不回來。備份檔和電腦分開放。
 

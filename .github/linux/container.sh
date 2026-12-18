@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# 只屬於這個 fork：在容器裡跑「沒有桌面的 Linux」情境。用法：container.sh <映像> <user|system|plain>
+# 只屬於這個 fork：在容器裡跑「沒有桌面的 Linux」情境。用法：container.sh <映像> <user|plain>
+# 系統服務不在容器跑：docker 裡的 systemd 交不進 /run/credentials，改在主機與 VM 測。
 # 「重開機」是整個容器重新啟動：/run 是 tmpfs，systemd 從頭開機，沒有人登入。
 set -euo pipefail
 img=$1 kind=$2
@@ -20,7 +21,6 @@ reboot() { echo "== 重開機"; docker restart -t 30 "$cid" >/dev/null; step boo
 
 case $kind in
   user) step boot-wait; step user-setup; step user-not-ready; reboot; step user-after-reboot ;;
-  system) step boot-wait; step system-setup; reboot; step system-after-reboot ;;
   plain) step plain ;;
 esac
 echo "通過：$img $kind"

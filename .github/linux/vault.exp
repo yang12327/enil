@@ -47,5 +47,12 @@ switch $mode {
     send "$pass\r"
     finish
   }
+  import-passphrase {
+    spawn npx tsx vault-cli.ts import-key $backup --store passphrase
+    expect "備份檔的密碼："
+    send "$pass\r"
+    newpass $boot
+    finish
+  }
   default { puts "不認得的模式：$mode"; exit 2 }
 }

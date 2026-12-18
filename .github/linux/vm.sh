@@ -57,27 +57,39 @@ if [ "$flow" = user ]; then "${SSH[@]}" sudo systemd-analyze has-tpm2 || { echo 
 node_home=$(dirname "$(dirname "$(command -v node)")")
 tar -C "$node_home" -cf - . | "${SSH[@]}" 'sudo mkdir -p /opt/node && sudo tar -xf - -C /opt/node && for b in node npx npm; do sudo ln -sf /opt/node/bin/$b /usr/local/bin/$b; done'
 tar -C "$GITHUB_WORKSPACE" --exclude=.git -cf - . | "${SSH[@]}" 'sudo mkdir -p /home/enil/enil && sudo tar -xf - -C /home/enil/enil && sudo chown -R enil:enil /home/enil/enil'
+# 重開前後的 boot_id 要不一樣，才算真的重開過（只等到 SSH 連得上，可能根本沒重開）
+boot_id() { "${SSH[@]}" cat /proc/sys/kernel/random/boot_id; }
 reboot_vm() {
   echo "== 真的重開機（TPM 不變）"
+  local before; before=$(boot_id)
   "${SSH[@]}" sudo systemctl reboot || true
   sleep 10; wait_ssh
+  local after; after=$(boot_id)
+  echo "boot_id：$before → $after"
+  [ -n "$after" ] && [ "$before" != "$after" ] || { echo "::error::boot_id 沒變，VM 沒有真的重開"; exit 1; }
+  step boot-wait
+}
+swap_tpm() {
+  echo "== 關機、換一顆新的 TPM、開機"
+  local before; before=$(boot_id)
+  "${SSH[@]}" sudo systemctl poweroff || true
+  wait_off
+  pkill -x swtpm || true
+  rm -rf tpm
+  start_tpm; start_vm; wait_ssh
+  [ "$before" != "$(boot_id)" ] || { echo "::error::boot_id 沒變"; exit 1; }
   step boot-wait
 }
 step boot-wait
 if [ "$flow" = system ]; then
   step system-setup; reboot_vm; step system-after-reboot
+  swap_tpm; step system-tpm-swapped
   "${SSH[@]}" sudo systemctl poweroff || true
   echo "通過：VM（systemd 255，系統服務）"; exit 0
 fi
 step user-setup; reboot_vm; step user-after-reboot
 
-echo "== 關機、換一顆新的 TPM、開機"
-"${SSH[@]}" sudo systemctl poweroff || true
-wait_off
-pkill -x swtpm || true
-rm -rf tpm
-start_tpm; start_vm; wait_ssh
-step boot-wait
+swap_tpm
 step user-tpm-swapped
 "${SSH[@]}" sudo systemctl poweroff || true
 echo "通過：VM（模擬 TPM）"

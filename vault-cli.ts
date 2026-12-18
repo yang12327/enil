@@ -25,7 +25,8 @@ import { ask, CANCELLED } from "./prompt.js";
 import { lockVault, openVault } from "./vault.js";
 import { beginRotate, countRows, createVault, dropPending, dropPlain, finishRotate, leftovers, lockedFiles, moveKey, NOT_WIPED, plainBackups, resetBlocked, resetPending, resetPlan, resetVault, type ResetPlan, rotateFiles, turnOff, turnOn, type Converted } from "./vault-migrate.js";
 import { plainState } from "./state-file.js";
-import { loadKey, probeHost, readVault, recommend, storeFrom, STORES, whyNoKey, type StoreName, type VaultConfig } from "./vault-store.js";
+import { userInfo } from "node:os";
+import { loadKey, probeHost, readVault, recommend, storeFrom, whyNoKey, type HostFacts, type StoreName, type VaultConfig } from "./vault-store.js";
 
 const USAGE = "用法：\n  status\n  enable [--store keyring|systemd|passphrase|file] [--accept-same-disk]\n  disable\n  clean\n  export-key <檔案.enilkey>\n  import-key <檔案.enilkey> [--store keyring|systemd|passphrase]\n  unlock [--no-remember]\n  lock\n  move --store keyring|systemd|passphrase\n  rotate\n  reset";
 
@@ -109,7 +110,7 @@ async function runImport(file: string, flag?: string) {
   if (!store) {
     const advice = recommend(probeHost());
     console.log(advice.text);
-    store = writable((await ask("鑰匙要放哪裡（keyring、systemd、passphrase）：")).trim())!;
+    store = writable((await ask(`鑰匙要放哪裡（${choices(probeHost()).filter((s) => s !== "file").join("、")}）：`)).trim())!;
   }
   const passphrase = store === "passphrase" ? await askNew("開機密碼") : undefined;
   await importKey(backup, key, store, { passphrase });
@@ -162,20 +163,48 @@ function droppedOrSay(errors: Converted[], done: string) {
  * 一般使用者請 systemd 保管鑰匙，要 systemd 256 以上而且服務有開。不夠的話講清楚還能怎麼做，不改用別的、也不存明文。
  * 開機後 systemd 還沒準備好的情況不在這裡：daemon 拿不到會一直重試。
  */
-function systemdOrSay(): void {
-  const f = probeHost();
+function systemdOrSay(f: HostFacts = probeHost()): void {
   if (f.platform !== "linux") throw new Error("systemd 只有 Linux 有，請選別的保管方式。沒有更動任何檔案");
   if ((f.systemd ?? 0) >= 256 && f.userCreds) return;
-  const why = f.systemd === undefined ? "這台沒有 systemd" : f.systemd < 256 ? `這台的 systemd 是 ${f.systemd}，一般使用者要 256 以上才能請它保管鑰匙` : "systemd 的加解密服務沒有開（io.systemd.Credentials）";
-  throw new Error(`${why}，鑰匙不能放在 systemd。沒有更動任何檔案。\n${recommend({ ...f, systemd: f.systemd !== undefined && f.systemd >= 256 ? 255 : f.systemd }).text}`);
+  if (f.systemd !== undefined && f.systemd >= 256) {
+    throw new Error(`systemd ${f.systemd} 夠新，但它的加解密服務沒有開（找不到 /run/systemd/io.systemd.Credentials），鑰匙不能放在 systemd。沒有更動任何檔案。\n` +
+      "可以請管理員啟用 systemd-creds.socket 後再試一次，或改用 --store passphrase，每次開機由人輸入密碼。");
+  }
+  const why = f.systemd === undefined ? "這台沒有 systemd" : `這台的 systemd 是 ${f.systemd}，一般使用者要 256 以上才能請它保管鑰匙`;
+  throw new Error(`${why}，鑰匙不能放在 systemd。沒有更動任何檔案。\n${recommend(f).text}${systemServiceRange(f) ? "\n\n" + systemServiceSteps() : ""}`);
 }
+
+/** systemd 250～255：一般使用者不能請它保管，但系統服務可以在啟動時交鑰匙檔進來。 */
+const systemServiceRange = (f: HostFacts) => f.platform === "linux" && f.systemd !== undefined && f.systemd >= 250 && f.systemd < 256;
+
+/**
+ * 改用系統服務要做的事，依序印給人看。要 sudo 的由人自己執行，enil 不提權。
+ * from：已經做完前幾步時從第幾步開始印（enable 成功後從加密交付開始）。
+ */
+function systemServiceSteps(from = 1): string {
+  const repo = import.meta.dirname, user = userInfo().username;
+  const steps = [
+    ["準備鑰匙（放在關機就消失的地方）", "(umask 077; head -c 32 /dev/urandom | base64 > /dev/shm/enil-key)"],
+    ["開啟加密（先停掉 daemon）", "ENIL_KEY_FILE=/dev/shm/enil-key npx tsx vault-cli.ts enable --store file"],
+    ["加密交給 systemd，再刪掉明文的鑰匙", "sudo mkdir -p -m 700 /etc/credstore.encrypted && sudo systemd-creds encrypt --name=enil-key /dev/shm/enil-key /etc/credstore.encrypted/enil-key && rm /dev/shm/enil-key"],
+    ["停掉原本的 user service", "systemctl --user disable --now enil"],
+    ["安裝系統服務", `sed -e "s|@REPO@|${repo}|g" -e "s|@USER@|${user}|g" ${repo}/enil-system.service | sudo tee /etc/systemd/system/enil.service`],
+    ["啟用", "sudo systemctl daemon-reload && sudo systemctl enable --now enil"],
+  ];
+  return `改用系統服務（enil-system.service）由 systemd 在開機時交鑰匙，要用 sudo 的指令請自己依序執行：\n` +
+    steps.slice(from - 1).map(([what, cmd], i) => `  ${i + from}. ${what}：\n     ${cmd}`).join("\n");
+}
+
+/** 互動選單列這個平台能用的保管方式。明確用 --store 指定的照舊檢查、報錯。 */
+const choices = (f: HostFacts): StoreName[] =>
+  f.platform === "win32" ? ["keyring", "passphrase"] : f.platform === "darwin" ? ["keyring", "file", "passphrase"] : ["keyring", "systemd", "file", "passphrase"];
 
 async function runMove(flag: string) {
   const cfg = readVault();
   if (!cfg) throw new Error("這台還沒有開啟加密，沒有鑰匙可以搬");
   const to = storeFrom(flag, false)!;
   if (to === "systemd") systemdOrSay();
-  if (to === "file") throw new Error("鑰匙檔是由外面交進來的，enil 不能寫，請選 keyring 或 passphrase");
+  if (to === "file") throw new Error("鑰匙檔是由外面交進來的，enil 不能寫，請選 keyring、systemd 或 passphrase");
   if (cfg.store === to) {
     if (!cfg.drop?.length) return void console.log(`鑰匙已經放在 ${to}。`);
     droppedOrSay(await dropPending(), "這次只清理上次留下的舊鑰匙");
@@ -320,8 +349,14 @@ async function runEnable(flag?: string, acceptSameDisk = false) {
   if (old && flag && storeFrom(flag, true) !== old.store) throw new Error(`這台已經有一把鑰匙，放在 ${old.store}。直接執行 enable 會沿用它`);
   if (old?.on && !countRows().some((r) => r.plain || r.error) && !leftovers().length && !plainState()) return void console.log("已經開著，資料檔都轉完了。刻意留著的明文備份請看 status。");
   let store = old?.store ?? storeFrom(flag, true);
-  const advice = old ? undefined : recommend(probeHost());
-  if (store === "systemd") systemdOrSay();
+  const host = probeHost();
+  const advice = old ? undefined : recommend(host);
+  // 系統服務那條：鑰匙檔還沒準備好就先停，把整套步驟印出來
+  const fileNotReady = () => {
+    if (!old && store === "file" && systemServiceRange(host) && !host.keyFile) throw new Error(`還沒有鑰匙檔，沒有更動任何檔案。\n${systemServiceSteps()}`);
+  };
+  if (store === "systemd") systemdOrSay(host);
+  fileNotReady();
 
   console.log(AFFECTED);
   const open = readers();
@@ -330,8 +365,9 @@ async function runEnable(flag?: string, acceptSameDisk = false) {
 
   if (advice && !store) {
     console.log(advice.text);
-    store = storeFrom((await ask(`鑰匙要放哪裡（${STORES.join("、")}，直接按 Enter 用 ${advice.store}）：`)).trim() || advice.store, true)!;
-    if (store === "systemd") systemdOrSay();
+    store = storeFrom((await ask(`鑰匙要放哪裡（${choices(host).join("、")}，直接按 Enter 用 ${advice.store}）：`)).trim() || advice.store, true)!;
+    if (store === "systemd") systemdOrSay(host);
+    fileNotReady();
   }
   let passphrase: string | undefined;
   if (old) {
@@ -350,7 +386,7 @@ async function runEnable(flag?: string, acceptSameDisk = false) {
   report(results, "加密了");
   console.log(`加密已經開啟。鑰匙：${WEAKNESS[store!]()}。`);
   if (store === "passphrase") console.log("啟動 daemon 之後要執行 unlock 輸入密碼，它才會登入。重開機後也要。");
-  if (store === "file") console.log("執行 daemon 的環境也要有同一個 ENIL_KEY_FILE，不然它拿不到鑰匙。");
+  if (store === "file") console.log(systemServiceRange(host) && !old ? systemServiceSteps(3) : "執行 daemon 的環境也要有同一個 ENIL_KEY_FILE，不然它拿不到鑰匙。");
   const left = plainBackups();
   if (left.length) console.log(`轉換前的明文存檔先留著：${left.join("、")}\n重開機後確認存檔都解得開，就會自動刪掉。想提早刪可以用 clean。`);
   console.log(NOT_WIPED);

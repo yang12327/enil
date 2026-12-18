@@ -35,11 +35,18 @@ fake_archive() {
 }
 sealed() { head -c 4 $STATE/archive.jsonl | grep -q '^enil' || { echo "::error::archive.jsonl 沒有加密"; exit 1; }; }
 # 只看 enil 這個帳號（VM 是經 SSH 用另一個帳號操作的）。systemd 256 起 linger 啟動的 user manager 自己算一個 manager 類的 session，不是有人登入。
+# 列舉或查 Class 失敗一律算失敗，不能把查不到當成沒有人登入。
 no_login() {
-  loginctl list-sessions --no-legend 2>/dev/null || true
-  local n; n=$(loginctl list-sessions --no-legend 2>/dev/null | awk -v u=$U '$3 == u' | while read -r s _; do loginctl show-session "$s" -p Class --value; done | grep -cvx 'manager\(-early\)\?' || true)
-  [ "$n" = 0 ] || { echo "::error::$U 有登入（$n 個 session），不算沒有登入"; loginctl list-sessions; exit 1; }
-  echo "$U 沒有任何登入 session，daemon 是開機時由 linger 或系統服務啟動的"
+  local list s class bad=0
+  list=$(loginctl list-sessions --no-legend) || { echo "::error::loginctl 列不出 session"; exit 1; }
+  echo "$list"
+  for s in $(echo "$list" | awk -v u=$U '$3 == u {print $1}'); do
+    class=$(loginctl show-session "$s" -p Class --value) || { echo "::error::查不到 session $s 的 Class"; exit 1; }
+    [ -n "$class" ] || { echo "::error::session $s 的 Class 是空的"; exit 1; }
+    case $class in manager | manager-early) ;; *) echo "::error::$U 有 $class 類的 session $s，不算沒有登入"; bad=1 ;; esac
+  done
+  [ $bad = 0 ] || exit 1
+  echo "$U 沒有登入 session（只有 linger 的 manager），daemon 是開機時自己啟動的"
 }
 fingerprint() { sha256sum $STATE/vault.json $STATE/key-*.cred 2>/dev/null; }
 
@@ -116,6 +123,21 @@ case "$1" in
     [ -S $STATE/sock ] || { echo "::error::socket 不在原本的資料夾"; exit 1; }
     [ ! -e /root/.local/state/enil ] || { echo "::error::系統服務把資料放到別的地方"; exit 1; }
     echo "資料位置：$STATE（沒變）" ;;
+
+  # 換過 TPM：systemd 交不出鑰匙，系統服務根本起不來；改用開機密碼救回
+  system-tpm-swapped)
+    for _ in $(seq 20); do [ "$(systemctl show -p Result --value enil)" != success ] && break; sleep 3; done
+    st=$(systemctl show -p ActiveState -p Result enil | tr '\n' ' ')
+    echo "換 TPM 後的系統服務：$st"
+    case $st in *ActiveState=active*Result=success* | *Result=success*ActiveState=active*) echo "::error::換了 TPM 系統服務還起得來，鑰匙沒有綁 TPM"; exit 1 ;; esac
+    journalctl --no-pager -u enil -n 15 | grep -v 'runuser\|pam_unix' || true
+    systemctl disable --now enil
+    in_repo ".github/linux/vault.exp import-passphrase $H/backup.enilkey"
+    jq -e '.store == "passphrase"' $STATE/vault.json >/dev/null
+    in_repo "setsid nohup npx tsx daemon.ts > $H/daemon.log 2>&1 < /dev/null &"
+    wait_for need-passphrase 60
+    in_repo ".github/linux/vault.exp unlock"
+    wait_for ok ;;
 
   system-after-reboot)
     wait_for ok 120

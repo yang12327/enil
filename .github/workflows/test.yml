@@ -34,6 +34,19 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
+      - name: systemd 249：印出版本，--store systemd 要說太舊並停住
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          systemctl --version | head -1
+          systemctl --version | head -1 | grep -qx 'systemd 249 .*' || { echo "::error::不是 systemd 249"; exit 1; }
+          sudo apt-get install -y -q --no-install-recommends expect >/dev/null
+          export ENIL_STATE_DIR=$RUNNER_TEMP/enil-249
+          set +e; out=$(.github/linux/vault.exp enable-systemd-refused 2>&1); code=$?; set -e
+          echo "$out"
+          [ $code = 1 ] || { echo "::error::應該停住（exit 1），實際 $code"; exit 1; }
+          echo "$out" | grep -q '這台的 systemd 是 249' || { echo "::error::沒說是 249"; exit 1; }
+          echo "$out" | grep -q 'systemd 249 太舊' || { echo "::error::沒說太舊"; exit 1; }
+          [ ! -e "$ENIL_STATE_DIR/vault.json" ] || { echo "::error::被拒絕卻建了 vault.json"; exit 1; }
       - name: 跑全部 *.test.ts
         shell: bash
         run: |
