@@ -580,19 +580,23 @@ export const restoreBackup = (me: string, req: RestoreRequest) => alone(async ()
   if (req.preview) return result;
 
   if (archiveHead) batches.push({ head: archiveHead, rows, removed: false });
-  // 一批一批交出去。撤回的直接寫到撤回的位置：中途被強制結束也不會先變成看得到的
+  // 一批一批寫到磁碟，撤回的直接寫到撤回的位置：中途被強制結束，重開後照磁碟上有的補。
+  // 但全部寫好才讓讀的人看到：中途失敗要刪掉的，不能先被搜尋或匯出拿去用
   const written: { id: string; removed: boolean }[] = [];
   try {
     for (const b of batches) {
       await writeBatch(b.head.id, function* () { yield JSON.stringify(b.head); yield* b.rows; }(), b.removed);
       written.push({ id: b.head.id, removed: b.removed });
-      known!.set(b.head.id, { id: b.head.id, removed: b.removed, head: b.head });
-      views.delete(b.head.chat);
     }
   } catch (err) {
-    for (const w of written) { discardBatch(w.id, w.removed); known!.delete(w.id); }
+    for (const w of written) discardBatch(w.id, w.removed);
     throw err;
-  } finally { restoredMemo = undefined; }
+  }
+  for (const b of batches) {
+    known!.set(b.head.id, { id: b.head.id, removed: b.removed, head: b.head });
+    views.delete(b.head.chat);
+  }
+  restoredMemo = undefined;
   return result;
 });
 
@@ -632,16 +636,15 @@ export function backupContent(chat?: string): BackupContent {
     if (!e.head) continue;
     if (e.head.restored) {
       // 還原過的存檔：沒撤回的併回存檔那部分；撤回的保留成一批，只留這個聊天室的
-      // 只取一個聊天室時是切出來的一份，換個編號（原編號加聊天室），不然另一個聊天室切出來的會被當成重複
+      // 只切出一部分時換個編號（原編號加聊天室），不然另一個聊天室切出來的會被當成重複
       const { head, rows } = rowsOf(e);
-      const mine = rows.filter((l, i) => {
-        if (chat === undefined) return true;
+      const mine = chat === undefined ? rows : rows.filter((l, i) => {
         try { return parsed<Msg>(l, "", (x) => typeof x?.chat === "string").chat === chat; }
         catch { throw new BackupError(`匯入的 ${e.id} 第 ${i + 1} 則壞了`); }
       });
-      if (!e.removed) restored.push(...mine);
+      if (!e.removed) for (const l of mine) restored.push(l); // 一則可能幾十萬行，不能展開成參數
       else if (mine.length) {
-        const id = chat === undefined ? e.id : e.id + "x" + createHash("sha256").update(chat).digest("hex").slice(0, 10);
+        const id = chat === undefined || mine.length === rows.length ? e.id : e.id + "x" + createHash("sha256").update(chat).digest("hex").slice(0, 10);
         batches.push({ head: JSON.stringify({ ...JSON.parse(head), id, total: mine.length }), rows: mine, removed: true });
       }
     } else if (chat === undefined || e.head.chat === chat) {

@@ -1,7 +1,7 @@
 // 匯出 txt、完整備份與還原的自我檢查：npx tsx export.test.ts
 //
 // 不碰 LINE，對話都是編的。狀態目錄是暫存的。
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 const dir = mkdtempSync(join(tmpdir(), "enil-export-"));
@@ -283,6 +283,46 @@ const meta = (chat: string | null = null) => ({ account: ME, chat, created: 1 })
   assert.deepEqual([ex.chats.get(U)?.length, ex.unreadable], [1, 1]);
   rmSync(join(dir, "archive.jsonl"));
   console.log("過　 第二次搬機是最新版本；撤回的直接寫到撤回的位置；分開備份的撤回資料都回得來；txt 壞行也算讀不到");
+
+  // 5. 搬過來的一大批（20 萬則）再備份：整份、單房都備得出來，版本順序不變
+  await empty();
+  const N = 200_000;
+  const big = Array.from({ length: N }, (_, i) => msgOf(String(800000 + i), U, "第" + i, t0 + i));
+  await restore(await E.makeBackup(meta(), { archive: [...big, msgOf("7201", G, "群組的", t0)], batches: [] }));
+  appendArchive(JSON.parse(msgOf("800000", U, "這台改過的", t0)) as Msg);
+  for (const [c, n] of [[undefined, N + 2], [U, N + 1]] as const) {
+    const a = I.backupContent(c).archive;
+    assert.equal(a.length, n);
+    assert.equal(JSON.parse(a[0]).text, "第0", "還原的在前");
+    assert.equal(JSON.parse(a.at(-1)!).text, "這台改過的", "這台的在後");
+  }
+
+  // 6. 沒切開的撤回批沿用原編號
+  const whole = await restore(await E.makeBackup(meta(), { archive: [msgOf("7301", U, "只有一間", t0)], batches: [] }));
+  await I.moveImport(whole.archive.id, true);
+  assert.ok(I.backupContent(U).batches.some((b) => JSON.parse(b.head).id === whole.archive.id), "單房的整批不換編號");
+
+  // 7. 還原中途失敗：已經寫好、後來刪掉的那批，讀的人在中途也看不到、之後也看不到
+  await empty();
+  const plain = (id: string, text: string, removed: boolean) => ({ head: JSON.stringify({ id, at: 1, file: "x.txt", hash: id, chat: U, chatName: "小明", me: "", people: {}, given: [], timezone: "UTC", shiftHours: 0, total: 1, from: t0, to: t0, unknown: [] }), rows: [JSON.stringify({ time: t0, fromName: "小明", text })], ...(removed && { removed: true }) });
+  await restore(await E.makeBackup(meta(), { archive: [], batches: [plain("oldone", "舊的", false)] }));
+  const failing = await E.makeBackup(meta(), { archive: [], batches: [plain("newone", "新的", false), plain("rmtwo", "撤回的", true)] });
+  mkdirSync(join(dir, "imports", "removed", "rmtwo.jsonl.tmp"), { recursive: true }); // 撤回那批寫不進去（像磁碟滿）
+  const texts = () => [...I.withImports(readArchive())].filter((m) => m.chat === U).map((m) => m.text).sort();
+  assert.deepEqual(texts(), ["舊的"]);
+  let done = false;
+  const running = restore(failing).finally(() => { done = true; });
+  running.catch(() => {});
+  const seen: string[][] = [];
+  while (!done && !existsSync(join(dir, "imports", "newone.jsonl"))) await new Promise((ok) => setImmediate(ok));
+  if (!done) seen.push(texts());
+  await assert.rejects(running);
+  rmSync(join(dir, "imports", "removed", "rmtwo.jsonl.tmp"), { recursive: true });
+  assert.deepEqual(seen, [["舊的"]], "寫到一半時還看不到");
+  assert.ok(!existsSync(join(dir, "imports", "newone.jsonl")));
+  assert.deepEqual(texts(), ["舊的"], "失敗後搜尋不到");
+  assert.deepEqual(I.exportMessages(U).chats.get(U)?.map((m) => m.text), ["舊的"], "失敗後匯出不到");
+  console.log("過　 大批次再備份不會爆；沒切開的撤回批不換編號；還原失敗前後都看不到沒留下的批");
 }
 
 // ---- CLI：export／backup／restore 的流程（daemon 換成直接叫同一組函式）
