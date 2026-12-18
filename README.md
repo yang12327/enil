@@ -13,9 +13,9 @@
 - **它以「次要裝置」登入**，手機仍是主裝置。LINE 對次要裝置有數量上限：同一個帳號
   在第二台機器登入 enil，第一台會被踢掉。會不會影響你原本在用的電腦版或平板版 LINE，
   沒有驗證過。
-- **訊息與金鑰都存在本機、沒有加密。** daemon 收到的每則訊息明文寫進
+- **訊息與金鑰都存在本機，預設沒有加密。** daemon 收到的每則訊息明文寫進
   `archive.jsonl`（匯入的在 `imports/`），E2EE 私鑰在 `storage.json`，都只靠檔案權限（0600）保護。
-  拿得到你家目錄的人就讀得到。
+  拿得到你家目錄的人就讀得到。可以[開啟加密](#加密)。
 - **訊息會真的送到真人手上**，無法從程式端收回。`broadcast` 更是一次打擾一整份名單。
 
 ## 架構
@@ -42,7 +42,7 @@ daemon.ts          唯一持有 LINE session
 
 | 東西 | 版本 | 用途 |
 |---|---|---|
-| Node.js | 要有內建 `fetch`（18 起）。實際只在 26 上跑過 | daemon 與 CLI |
+| Node.js | 要有內建 `fetch`（18 起）。實際只在 24 與 26 上跑過。加密要 22.13 以上 | daemon 與 CLI |
 | npm | 任何版本。12 以上靠 repo 裡的 `.npmrc` 才裝得起來，別刪它 | 安裝依賴 |
 | Rust | 1.85 以上（edition 2024） | 只有 TUI 需要 |
 | `qrencode` | — | 只有不在終端機前登入時需要（把 QR 寫成 PNG） |
@@ -261,6 +261,56 @@ mid）。VIP 的新訊息一定要被看到，所以提醒是 daemon 發的，TU
   按「前往回覆」，TUI 會打開那個聊天室（TUI 沒開的話，下次開的時候）。
 
 正開著那個聊天室、而且 TUI 有焦點時不提醒。
+
+## 加密
+
+開啟後，存檔、登入憑證、匯入的聊天記錄和還沒讀的 VIP 提醒在硬碟上都是加密的。圖片與影片（`media/`）、
+群發紀錄、VIP 名單不加密。先停掉 daemon，再執行：
+
+```bash
+npx tsx vault-cli.ts enable              # 開啟，並轉換既有的檔案
+npx tsx vault-cli.ts status              # 有沒有開、鑰匙在哪、擋不住什麼、還剩多少明文、有沒有備份（daemon 開著也能用）
+npx tsx vault-cli.ts disable             # 解回明文，鑰匙留著
+npx tsx vault-cli.ts clean               # 刪掉開啟前留下的明文備份
+npx tsx vault-cli.ts export-key <檔案>   # 用自訂密碼備份鑰匙（daemon 開著也能用）
+npx tsx vault-cli.ts import-key <檔案>   # 換電腦或鑰匙不見時，從備份救回
+npx tsx vault-cli.ts unlock              # 用開機密碼保管時，daemon 啟動後輸入
+```
+
+要 Node 22.13 以上，除了 `status` 都要在終端機執行。
+
+**鑰匙放哪裡**，`enable` 會問，也可以用 `--store` 指定：
+
+| | 用在 | 擋不住什麼 |
+|---|---|---|
+| `keyring` | Windows、macOS、有桌面的 Linux | 電腦登入密碼太弱時，硬碟被拿走也擋不住 |
+| `passphrase` | 任何平台。每次開機由人用 `unlock` 輸入，不能無人開機 | 密碼太弱 |
+| `file` | 自己用 `ENIL_KEY_FILE` 給一個鑰匙檔（32 bytes 的 base64），daemon 的環境也要設。Windows 不能用 | 看那個檔放在哪。跟資料在同一顆硬碟會被拒絕，可以接受的話加 `--accept-same-disk` |
+
+不管哪一種，用同一個帳號執行的程式都讀得到。沒有桌面的 Linux 還沒有完整支援，`enable` 會停下來說明，
+要用的話加 `--store passphrase`。
+
+**一定要備份鑰匙。** 電腦壞了或重灌之後，沒有備份檔和它的密碼，存檔就讀不回來。備份檔和電腦分開放。
+
+**直接讀檔案的工具要改：**
+
+| 原本 | 改成 |
+|---|---|
+| TUI | 更新到這一版再開啟。舊版搜尋會顯示找不到。連進來時 daemon 會提醒「可能太舊」；Windows 上只寫在 daemon 的 log |
+| `jq … archive.jsonl` | `npx tsx cli.ts archive \| jq …`，條件不用改 |
+| `tail -f archive.jsonl` | `npx tsx cli.ts archive --follow` |
+| 讀 `state.json` | Linux 有記憶體資料夾（`/run/user/<uid>`）就不用改，硬碟上是捷徑。沒有的話，以及其他平台，只剩未讀數與登入狀態，內容改用 `npx tsx cli.ts state` |
+| cc-mods-enil 的訊息搜尋 | 等它更新，之前會找不到 |
+
+**刪除不保證清除。** 轉換前的存檔與每一批匯入會先留一份 `.plain-backup`，重開機後確認現在的檔案整份解得開、備份的訊息都還在才自動刪掉（匯入的那一批被真正刪掉時，它的備份會先刪），
+想提早就用 `clean`。但檔案刪掉後，硬碟（尤其是 SSD）、雲端同步、檔案歷程記錄、Time Machine、快照裡都可能還有舊的明文。
+要徹底擋住，請用全碟加密。
+
+要換回舊版 enil，先執行 `disable`。忘了的話舊版會報錯停住，不會弄壞檔案，換回新版就好。
+還有解不開的內容（別把鑰匙加密的、寫到一半斷掉的）時 `disable` 不會關，會說是哪個檔、哪幾行；不要了就把它移到別的資料夾再關。
+做到一半遇到硬碟滿或檔案被占用時，會說哪些已解回、哪些沒完成，排除原因後再執行一次 `disable`。
+開啟或關閉被中斷時留下的暫存檔可能是明文，`status` 會列出來，再執行一次 `enable` 或重新啟動 daemon 會清掉。
+開關加密的指令與 daemon 不能同時跑，同一個資料夾一次只能有一個。
 
 ## 手機入口
 

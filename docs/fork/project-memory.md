@@ -103,17 +103,19 @@
 - 改 `vault.json` 一律用 `withVaultLock()`，在鎖裡重讀再改。借 `node:sqlite` 的檔案鎖，程式中斷會自動放開。
   daemon 的 socket 不能當寫入鎖：匯出時 daemon 可以開著，而且 Unix 上清掉舊 socket 的那一刻有空檔。
 - 產生的密碼只在輸出是終端機時才有，顯示前先確認。PowerShell 的 `Start-Transcript` 這類錄下畫面的工具偵測不到。
-- 匯入期間占住 daemon 的 socket（`withoutDaemon()`），D4 會改檔案的指令用同一個。
-- `backupState()` 已經分得出沒備份、有備份、過期，D4 的 `status` 直接用。
-- D4 分三個 PR：一、讀寫與解鎖（已做）；二、開啟、關閉、狀態、清理與遷移；三、換鑰匙、換保管處、上鎖、重設。
-  第二個合進去之前，唯一會打開加密的是 `import-key`：匯入既有的金鑰備份、而且這台有同一把鑰匙加密過的資料。
-  備份只能從加密過的資料匯出，所以從沒加密過的人走不到；但走到的人要等第二個才有指令能關。
+- 會改檔案的指令都占住 daemon 的 socket（`withoutDaemon()`）。
+- D4 分三個 PR：一、讀寫與解鎖（已做）；二、開啟、關閉、狀態、清理與遷移（已做）；三、換鑰匙、換保管處、上鎖、重設。
+  第三個合進去之前，`status`、README 與錯誤訊息不能提到那幾個指令，`vault-migrate.test.ts` 有檢查。
+- `enable` 不提供 systemd（不管哪一版），沒有桌面的 Linux 沒指定 `--store` 就停住。D4L 做完要改 `vault-cli.ts` 的 `notReady`。
+- 匯入的批次也留明文備份（規劃第 2 節共用規則 0）。只比訊息行，撤回的到 removed/ 找。使用者真正刪掉一批時，它的備份要一起刪，等 #11 合併時接上。
+- 中斷留下的暫存檔只認自己取的名字（`vault-migrate.ts` 的 `OWN_TMP`、`IMPORT_TMP`），完全相符才刪。
+- 互斥：Unix 的舊 socket 要在 `sock.lock` 裡確認沒人聽才刪，不然兩個程式會各刪各的。
+- 半行的明文看不懂，照規劃原樣留著，所以 `status` 可能一直顯示還有 1 筆明文。
+- 重開機的判斷：Linux 用 `boot_id`，macOS 用 `kern.bootsessionuuid`，Windows 用登錄檔的 `BootId`。查不出來就不自動刪，只提醒。
+- 舊版 TUI 的判斷：心跳有 `viewing` 卻沒有 `sealed: true`。
 - 掃描時有檔案讀不了：沒有 `vault.json` 就只擋那一個檔的寫入（寫之前再看一次），其他照常；有 `vault.json` 就停住等。
 - 執行中的鑰匙在 `vault.ts`，載入時先看 `vault.json`：忘了叫 `openVault()` 的程式會報錯，不會寫成明文。
   關著但有加密過的內容時一樣會去拿鑰匙，寫入用明文（關閉做到一半就是這個狀態）。
 - 記憶體檔案只在 Linux 的 `/run/user/<uid>` 底下，確認是 tmpfs 且只有自己進得去才用。systemd 系統服務沒有這個資料夾，D4L 再處理。
 - daemon 等鑰匙最多擋住啟動 5 秒，之後邊等邊服務，10 秒到 5 分鐘重試一次。
-- 已決定、還沒做：
-  - D4：daemon 開著時由 daemon 匯出，手機的遠端入口不能匯出也不能匯入。
-  - D4：同意「同一顆硬碟」存進 `vault.json`，只對 `file` 有效；啟用時沒同意過就拒絕。
-  - D4：舊版 TUI 連進來要警告；README 與 SKILL.md 寫新指令、外部工具改法和 Node 22.13 的限制。
+- 同意「同一顆硬碟」存在 `vault.json` 的 `acceptSameDisk`，只對 `file` 有效。

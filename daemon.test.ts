@@ -146,7 +146,7 @@ if (WORLD) {
     const RING = "data:text/javascript," + encodeURIComponent(`import { readFileSync } from "node:fs";
       export class AsyncEntry {
         constructor(service, id) { this.id = id; }
-        async getPassword() { try { return JSON.parse(readFileSync(process.env.ENIL_TEST_WORLD + ".ring", "utf8"))[this.id]; } catch { return null; } }
+        async getPassword() { await new Promise((r) => setTimeout(r, Number(process.env.ENIL_TEST_RING_MS ?? 0))); try { return JSON.parse(readFileSync(process.env.ENIL_TEST_WORLD + ".ring", "utf8"))[this.id]; } catch { return null; } }
       }`);
     registerHooks({
       resolve: (spec, ctx, next) => spec === "./login.js" ? { url: `${SELF}?fake`, shortCircuit: true, format: "module" }
@@ -168,7 +168,7 @@ if (WORLD) {
 async function test() {
   const assert = (await import("node:assert")).default;
   const { spawn } = await import("node:child_process");
-  const { chmodSync, statSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } = await import("node:fs");
+  const { chmodSync, statSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } = await import("node:fs");
   const { connect } = await import("node:net");
   const { createHash } = await import("node:crypto");
   const { once } = await import("node:events");
@@ -231,11 +231,14 @@ async function test() {
       out: () => out,
       alerts: () => existsSync(at("world.json.alerts")) ? readFileSync(at("world.json.alerts"), "utf8") : "",
       /** 狀態目錄裡含有這段文字的檔案（不算假伺服器自己的）。 */
-      leaks: (text: string) => (readdirSync(dir, { recursive: true }) as string[]).filter((f) => !f.startsWith("world.json") && lstatSync(at(f)).isFile() && readFileSync(at(f)).includes(text)),
-      start() {
+      leaks: (text: string) => (readdirSync(dir, { recursive: true }) as string[]).filter((f) => {
+        try { return !f.startsWith("world.json") && lstatSync(at(f)).isFile() && readFileSync(at(f)).includes(text); }
+        catch (err) { if ((err as NodeJS.ErrnoException).code === "ENOENT") return false; throw err; } // daemon 剛換名的暫存檔
+      }),
+      start(extra: object = {}) {
         began = out.length;
         p = spawn(process.execPath, ["--import", "tsx", "--import", SELF, "daemon.ts"], {
-          cwd: import.meta.dirname, env: { ...process.env, ENIL_STATE_DIR: dir, ENIL_TEST_WORLD: at("world.json"), NODE_NO_WARNINGS: "1", PATH: tools, Path: undefined },
+          cwd: import.meta.dirname, env: { ...process.env, ENIL_STATE_DIR: dir, ENIL_TEST_WORLD: at("world.json"), NODE_NO_WARNINGS: "1", PATH: tools, Path: undefined, ...extra },
         });
         for (const s of [p.stdout!, p.stderr!]) s.on("data", (d) => out += d);
       },
@@ -982,7 +985,7 @@ async function test() {
       await sleep(1_000); // 重試過幾次
       const s = (await a.request({ cmd: "state" })).data;
       assert.deepEqual([s.login.status, s.vault.status, s.login.qrPng], ["idle", "missing", undefined]);
-      for (const cmd of ["search", "archive", "history", "login", "send", "importPreview", "importRun", "imports", "importRemove", "importRestore", "importDelete", "importEdit", "importedChats", "importUploadStart", "exportTxt", "exportBackup", "importBackup"]) {
+      for (const cmd of ["search", "archive", "history", "login", "send", "importPreview", "importRun", "imports", "importRemove", "importRestore", "importDelete", "importEdit", "importedChats", "importUploadStart", "importUploadChunk", "exportTxt", "exportBackup", "importBackup"]) {
         const r = await a.request({ cmd, query: "x", chat: c(1) });
         assert.deepEqual([r.ok, r.code], [false, "vault-missing"], cmd);
       }
@@ -1004,6 +1007,87 @@ async function test() {
       assert(back.ok, back.error);
       assert.deepEqual([back.data.archive.added, back.data.archive.duplicates > 0], [0, true]);
       rmSync(bk);
+    });
+  }
+  {
+    const all = span(1, last, now - HOUR, 3);
+    const a = account({ messages: all }, all, [], "keyring");
+    await check("補加密還沒做完就按登入：做完才登入", a, async () => {
+      writeFileSync(a.at("archive.jsonl"), readFileSync(a.at("archive.jsonl"), "utf8") + JSON.stringify({ id: "9", chat: c(1), text: "舊版留下的明文", time: 9 }) + "\n");
+      a.start({ ENIL_TEST_RING_MS: "700", ENIL_TEST_KEY_WAIT_MS: "9000", ENIL_TEST_MIGRATION_WAIT_MS: "9000" }); // 測試把 10 秒以上的計時縮成 0.2 秒，上限要給在那之下
+      await a.until("開始聽", () => a.out().includes("👂"));
+      await a.until("拿到鑰匙", () => a.state().vault?.status === "ok");
+      assert.equal((await a.ask({ cmd: "login" })).status, "starting");
+      await a.until("登入", () => a.log().includes("list"));
+      assert(!readFileSync(a.at("archive.jsonl"), "utf8").includes("舊版留下的明文"), "還沒補完就登入了");
+    });
+  }
+  {
+    const all = span(1, last, now - HOUR, 3);
+    const a = account({ messages: all }, all, [], "keyring");
+    await check("補加密還沒做完就刪匯入的批次：做完才刪", a, async () => {
+      writeFileSync(a.at("archive.jsonl"), readFileSync(a.at("archive.jsonl"), "utf8") + JSON.stringify({ id: "8", chat: c(1), text: "又一則舊版明文", time: 8 }) + "\n");
+      mkdirSync(a.at("imports/removed"), { recursive: true });
+      writeFileSync(a.at("imports/removed/zz.jsonl"), '{"id":"zz"}\n');
+      a.start({ ENIL_TEST_RING_MS: "700", ENIL_TEST_KEY_WAIT_MS: "9000", ENIL_TEST_MIGRATION_WAIT_MS: "9000" }); // 測試把 10 秒以上的計時縮成 0.2 秒，上限要給在那之下
+      await a.until("開始聽", () => a.out().includes("👂"));
+      await a.until("拿到鑰匙", () => a.state().vault?.status === "ok");
+      const r = await a.request({ cmd: "importDelete", import: "zz" });
+      assert(r.ok, r.error);
+      assert(!readFileSync(a.at("archive.jsonl"), "utf8").includes("又一則舊版明文"), "還沒補完就動了批次");
+      for (const f of ["imports/removed/zz.jsonl", "imports/removed/zz.jsonl.plain-backup"]) assert(!existsSync(a.at(f)), f);
+    });
+  }
+  {
+    const all = span(1, last, now - HOUR, 3);
+    const a = account({ messages: all }, all, [], "keyring");
+    await check("補加密卡在保管處：批次指令有限等待、超時不執行；補加密停下後照常登入", a, async () => {
+      writeFileSync(a.at("archive.jsonl"), readFileSync(a.at("archive.jsonl"), "utf8") + JSON.stringify({ id: "8", chat: c(1), text: "又一則舊版明文", time: 8 }) + "\n");
+      mkdirSync(a.at("imports/removed"), { recursive: true });
+      writeFileSync(a.at("imports/removed/zz.jsonl"), '{"id":"zz"}\n');
+      a.start({ ENIL_TEST_RING_MS: "1500", ENIL_TEST_MIGRATION_WAIT_MS: "200", ENIL_TEST_KEY_WAIT_MS: "1200" });
+      await a.until("拿到鑰匙", () => a.state().vault?.status === "ok");
+      const r = await a.request({ cmd: "importDelete", import: "zz" });
+      assert.match(r.error ?? "", /正在補轉/);
+      for (const req of [{ cmd: "importRun", path: a.at("沒有這個檔.txt") }, { cmd: "importEdit", import: "zz" }]) assert.match((await a.request(req)).error ?? "", /還沒登入/, req.cmd); // 會寫檔的匯入要登入，登入等補加密做完
+      assert.equal((await a.ask({ cmd: "login" })).status, "starting");
+      await a.until("登入", () => a.log().includes("list"));
+      assert.match(a.out(), /保管處[^\n]*沒有回應/);
+      assert(existsSync(a.at("imports/removed/zz.jsonl")), "超時的指令不能事後再執行");
+    });
+  }
+  {
+    const all = span(1, last, now - HOUR, 3);
+    const a = account({ messages: all }, all, [], "keyring");
+    const backup = a.dir + ".enilkey";
+    await check("加密開著：啟動時補完明文；金鑰由 daemon 匯出；舊版 TUI 連進來會提醒一次", a, async () => {
+      try {
+        // 匯入的其中一批換不掉（這裡用同名目錄）：只講，不擋登入
+        mkdirSync(a.at("imports/bad.jsonl"), { recursive: true });
+        writeFileSync(a.at("imports/a.jsonl"), '{"id":"a"}\n{"text":"匯入的假訊息"}\n');
+        writeFileSync(a.at("archive.jsonl"), readFileSync(a.at("archive.jsonl"), "utf8") + JSON.stringify({ id: "9", chat: c(1), text: "舊版留下的明文", time: 9 }) + "\n");
+        a.start();
+        await a.until("登入", () => a.state().login?.status === "ok");
+        assert.deepEqual(a.leaks("舊版留下的明文"), ["archive.jsonl.plain-backup"]);
+        assert(!readFileSync(a.at("imports/a.jsonl"), "utf8").includes("假訊息"));
+        assert.match(a.out(), /bad\.jsonl 還有明文，這次沒轉成/);
+        assert.equal((await a.ask({ cmd: "search", query: "舊版留下的明文" })).total, 1);
+
+        assert.equal((await a.ask({ cmd: "state" })).vault.backup, "none");
+        await a.ask({ cmd: "export-key", path: backup, passphrase: PASS });
+        const { openBackup, readBackup } = await import("./vault-backup.js");
+        assert.equal(vaultOf(await openBackup(readBackup(backup), PASS)).kid, a.vault.kid);
+        assert.equal((await a.ask({ cmd: "state" })).vault.backup, "ok");
+        assert.equal((await a.request({ cmd: "export-key", path: a.at("in.enilkey"), passphrase: PASS })).ok, false, "放在自己的資料夾要拒絕");
+        assert(!a.out().includes(PASS));
+
+        await a.ask({ cmd: "state" }); // CLI 沒有 viewing，不算
+        await a.ask({ cmd: "state", viewing: null, sealed: true });
+        assert.doesNotMatch(a.out(), /TUI 可能太舊/);
+        for (let i = 0; i < 2; i++) await a.ask({ cmd: "state", viewing: null });
+        assert.equal(a.out().split("TUI 可能太舊").length, 2);
+        if (process.platform !== "win32") await a.until("通知", () => a.alerts().includes("TUI 可能太舊"));
+      } finally { rmSync(backup, { force: true }); }
     });
   }
   {
@@ -1066,12 +1150,10 @@ async function test() {
       await a.until("新提醒", () => a.ids().includes(fresh.id));
       await a.rounds(2);
       assert(lstatSync(a.at("state.enc")).isDirectory());
-      // 先寫好再一次換上去。刪掉目錄再寫檔的話，daemon 剛好在中間存檔會讀到「沒有這個檔」，
-      // 那是第一次跑的意思，就不會再等舊的提醒了；寫到一半被讀到則會當成壞檔搬走
-      writeFileSync(a.at("state.enc.next"), old);
-      renameSync(a.at("state.enc"), a.at("state.enc.gone"));
-      renameSync(a.at("state.enc.next"), a.at("state.enc"));
-      rmSync(a.at("state.enc.gone"), { recursive: true });
+      // 中間沒有檔案的空檔要很短：daemon 剛好在那時讀，會當成真的沒有
+      writeFileSync(a.at("old.enc"), old);
+      rmdirSync(a.at("state.enc"));
+      renameSync(a.at("old.enc"), a.at("state.enc"));
       const saved = () => { try { return JSON.parse(a.vault.open("state", readFileSync(a.at("state.enc"), "utf8"))).map((v: M) => v.id).join(); } catch { return ""; } };
       await a.until("合在一起存回去", () => saved() === [all[0].id, fresh.id].join());
       assert.deepEqual((await a.ask({ cmd: "state" })).vip.map((v: M) => v.id), [all[0].id, fresh.id]);

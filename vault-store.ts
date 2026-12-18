@@ -7,7 +7,7 @@ import { closeSync, existsSync, fstatSync, linkSync, openSync, readFileSync, rea
 import { randomUUID } from "node:crypto";
 import { userInfo } from "node:os";
 import { join } from "node:path";
-import { IS_WINDOWS, replaceFile, STATE_DIR } from "./paths.js";
+import { IS_WINDOWS, replaceFile, STATE_DIR, withLock } from "./paths.js";
 import { checkWrapped, keyId, unwrapKey, wrapKey, type Wrapped } from "./vault-format.js";
 
 export const STORES = ["keyring", "systemd", "file", "passphrase"] as const;
@@ -26,6 +26,10 @@ export interface VaultConfig {
   wrapped?: Wrapped;
   /** 最近一次匯出金鑰備份檔的是哪一把、什麼時候 */
   backup?: { kid: string; at: string };
+  /** 同意過鑰匙檔跟資料在同一顆硬碟（file 才有） */
+  acceptSameDisk?: true;
+  /** 明文備份是哪次開機留的（vault-migrate.ts） */
+  plainBoot?: string;
 }
 
 export interface StoreOpts {
@@ -210,29 +214,16 @@ export function writeVault(cfg: VaultConfig): void {
   }
 }
 
-/**
- * 改 vault.json 的程式都要拿這把鎖，而且在鎖裡面重讀設定再改。別的視窗正在改就直接丟錯，不等。
- * 借 sqlite 的檔案鎖：node 沒有自己的，而且程式中斷時作業系統會自動放開，不會留下過期的鎖。
- * vault.lock 永遠是空檔，不用刪。
- * 上鎖時才載入 sqlite：daemon 也會載入這個檔，沒用到鎖的人不該因為 node 舊就開不起來。
- */
-export async function withVaultLock<T>(run: () => Promise<T>): Promise<T> {
-  const { DatabaseSync } = await import("node:sqlite").catch(() => {
-    throw new Error("這個指令要 Node 22.13 以上");
-  });
-  const lock = new DatabaseSync(join(STATE_DIR, "vault.lock"));
-  try {
-    try {
-      lock.exec("BEGIN EXCLUSIVE");
-    } catch (err) {
-      if ((err as { errcode?: number }).errcode !== 5) throw err; // 5 = SQLITE_BUSY
-      throw new Error("另一個視窗正在改鑰匙的設定，等它做完再試一次");
-    }
-    return await run();
-  } finally {
-    lock.close();
-  }
-}
+/** 改 vault.json 的程式都要拿這把鎖，而且在鎖裡面重讀設定再改。別的視窗正在改就直接丟錯，不等。 */
+export const withVaultLock = <T>(run: () => Promise<T>): Promise<T> =>
+  withLock(join(STATE_DIR, "vault.lock"), 0, "另一個視窗正在改鑰匙的設定，等它做完再試一次", run);
+
+/** 改 vault.json 的一部分：上鎖、重讀、只換 change 給的。 */
+export const updateVault = (change: (now: VaultConfig) => VaultConfig): Promise<void> => withVaultLock(async () => {
+  const now = readVault();
+  if (!now) throw new Error("vault.json 不見了");
+  writeVault(change(now));
+});
 
 const bindOf = (id: string, kid: string) => `enil-vault 1 ${id} ${kid}`;
 
@@ -251,7 +242,7 @@ export const whyNoKey = (cfg: VaultConfig): Promise<VaultError | undefined> => l
   throw err;
 });
 
-async function fetchKey({ store, id, kid, wrapped }: VaultConfig, opts: StoreOpts): Promise<Buffer> {
+async function fetchKey({ store, id, kid, wrapped, acceptSameDisk }: VaultConfig, opts: StoreOpts): Promise<Buffer> {
   switch (store) {
     case "keyring": {
       const text = await keyringGet(await keyringEntry(id));
@@ -261,7 +252,7 @@ async function fetchKey({ store, id, kid, wrapped }: VaultConfig, opts: StoreOpt
     case "systemd":
       return decode(await systemdCreds(["decrypt", "--user", "--name=enil-key", "-", "-"], readCred(id)), "systemd 保管處");
     case "file":
-      return readKeyFile(opts);
+      return readKeyFile({ acceptSameDisk: acceptSameDisk || opts.acceptSameDisk });
     case "passphrase": {
       if (!wrapped) throw new VaultError("missing", "vault.json 裡沒有用密碼包住的鑰匙");
       try {

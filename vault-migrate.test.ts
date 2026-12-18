@@ -1,0 +1,665 @@
+// 開啟、關閉加密與轉換既有檔案的自我檢查：npx tsx vault-migrate.test.ts
+//
+// 只用假的鑰匙與假資料，全部在暫存資料夾。系統保管處是假的（旁邊的 ring.json），不碰真的那個。
+// 同一個檔有兩種身分：測試本身，與被它啟動的子程序（--import 時換掉保管處；帶 ENIL_TEST_KILL_AT 就在第幾次改檔案時強制結束）。
+import fs from "node:fs";
+import { registerHooks, syncBuiltinESMExports } from "node:module";
+import assert from "node:assert";
+import { spawn } from "node:child_process";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
+
+const { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } = fs;
+const PASS = "開機用的 假密碼 甲乙丙丁";
+
+if (process.env.ENIL_TEST_RING) {
+  const FAKE = "data:text/javascript," + encodeURIComponent(`import { readFileSync, writeFileSync } from "node:fs";
+    const file = process.env.ENIL_TEST_RING;
+    const ring = () => { try { return JSON.parse(readFileSync(file, "utf8")); } catch { return {}; } };
+    export class AsyncEntry {
+      constructor(service, id) { this.id = id; }
+      async getPassword() { return ring()[this.id] ?? null; }
+      async setPassword(v) { writeFileSync(file, JSON.stringify({ ...ring(), [this.id]: v })); }
+    }`);
+  registerHooks({ resolve: (name, ctx, next) => name === "@napi-rs/keyring" ? { url: FAKE, shortCircuit: true, format: "module" } : next(name, ctx) });
+  if (process.env.ENIL_TEST_TTY) process.stdin.isTTY = true;
+  const { ENIL_TEST_KILL_AT: killAt, ENIL_TEST_FAIL: fail } = process.env;
+  let n = 0;
+  for (const name of ["writeFileSync", "renameSync", "rmSync", "unlinkSync", "readFileSync"] as const) {
+    const real = fs[name] as (...a: any[]) => void;
+    (fs as any)[name] = (...args: any[]) => {
+      // 兩個程式都看到舊的 socket 時，拖慢刪除，讓它們真的撞在一起
+      if (process.env.ENIL_TEST_SLOW && String(args[0]).endsWith("/sock")) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400);
+      if (killAt && name !== "readFileSync" && ++n === Number(killAt)) {
+        if (name === "writeFileSync") real(args[0], Buffer.from(args[1], args[2]?.encoding).subarray(0, 40), { ...args[2], encoding: undefined }); // 寫到一半
+        process.kill(process.pid, "SIGKILL");
+      }
+      // fail：「函式 檔名」，那個檔的那一步丟錯
+      if (fail && name === fail.split(" ")[0] && [args[0], name === "renameSync" ? args[1] : undefined].some((a) => a !== undefined && basename(String(a)) === fail.split(" ")[1])) throw Object.assign(new Error("假的硬碟滿"), { code: "ENOSPC" });
+      return real(...args);
+    };
+  }
+  syncBuiltinESMExports();
+}
+
+const op = process.argv[1] === import.meta.filename ? process.argv[2] : "";
+if (op) {
+  const m = await import("./vault-migrate.js");
+  const { readVault } = await import("./vault-store.js");
+  const { openVault } = await import("./vault.js");
+  const { createVault, dropPlain, finishMigration, turnOff, turnOn } = m;
+  const pass = process.env.ENIL_TEST_STORE ? PASS : undefined;
+  const start = performance.now();
+  let out: unknown;
+  if (op === "on") {
+    if (!readVault()) await createVault((process.env.ENIL_TEST_STORE ?? "keyring") as any, { passphrase: pass, acceptSameDisk: true });
+    out = await turnOn(pass);
+  } else if (op === "off") out = await turnOff(pass);
+  else if (op === "delete") (await import("./archive.js")).deleteBatch(process.argv[3]);
+  else {
+    const failed = await openVault({ passphrase: pass, remember: false });
+    if (failed) throw failed;
+    out = op === "clean" ? dropPlain() : await finishMigration();
+  }
+  console.log("結果 " + JSON.stringify({ ms: performance.now() - start, out }));
+} else if (process.argv[1] === import.meta.filename) {
+  await test();
+}
+
+async function test() {
+  const { isBuiltin } = await import("node:module");
+  assert(isBuiltin("node:sqlite"), "要 Node 22.13 以上");
+  const { newKey, keyId, vaultOf } = await import("./vault-format.js");
+  const { bootId } = await import("./vault-migrate.js");
+  const root = mkdtempSync(join(tmpdir(), "enil-migrate-"));
+  const key = newKey();
+  const mine = vaultOf(key);
+  const other = vaultOf(newKey());
+  const msg = (id: number, text = `假訊息 ${id}`) => JSON.stringify({ id: String(id), chat: "c1", from: "u1", fromName: "人", text, time: id, contentType: "NONE" });
+  const HEAD = JSON.stringify({ id: "a", chat: "c1", file: "假的.txt", total: 2 });
+  const VIP = [{ id: "9", chat: "c1", name: "假名字", from: "假名字", text: "還沒讀的假提醒", time: 9 }];
+  let count = 0;
+
+  type Box = ReturnType<typeof box>;
+  /** 一個狀態資料夾。keyed：已經有鑰匙（關著），存檔混著各種行；否則是還沒開過的明文。 */
+  function box(keyed = false, foreign = keyed) {
+    const dir = join(root, String(++count));
+    const at = (f: string) => join(dir, f);
+    mkdirSync(at(join("imports", "removed")), { recursive: true });
+    const plain = [msg(1), msg(2, "第二則\n有換行"), msg(3)];
+    const torn = Buffer.from('{"id":"4","text":"寫到一半').subarray(0, -1); // 最後一個字也斷掉
+    writeFileSync(at("archive.jsonl"), keyed
+      ? Buffer.concat([Buffer.from([plain[0], mine.seal("archive", msg(5)), ...(foreign ? [other.seal("archive", msg(6)), "enil2.abc.xyz"] : []), "", plain[1], ...(foreign ? [mine.seal("archive", msg(7)).slice(0, 40)] : []), plain[2]].join("\n") + "\n"), torn])
+      : plain.join("\n") + "\n");
+    writeFileSync(at("storage.json"), JSON.stringify({ refreshToken: "假憑證" }));
+    writeFileSync(at("catchup.json"), JSON.stringify({ gaps: [], missing: [], checked: {} }));
+    writeFileSync(at(join("imports", "a.jsonl")), [HEAD, msg(11), msg(12)].join("\n") + "\n");
+    writeFileSync(at(join("imports", "removed", "b.jsonl")), [HEAD, msg(13)].join("\n") + "\n");
+    writeFileSync(at("state.json"), JSON.stringify({ me: null, updatedAt: 1, chats: [{ name: "假名字" }], vip: VIP }));
+    if (keyed) {
+      writeFileSync(at("vault.json"), JSON.stringify({ v: 1, id: "t", kid: keyId(key), store: "keyring", on: false }));
+      writeFileSync(`${dir}.ring`, JSON.stringify({ t: key.toString("base64") }));
+    }
+    return { dir, at };
+  }
+  const FILES = ["archive.jsonl", "storage.json", "catchup.json", join("imports", "a.jsonl"), join("imports", "removed", "b.jsonl")];
+  const cfg = (b: Box) => existsSync(b.at("vault.json")) ? JSON.parse(readFileSync(b.at("vault.json"), "utf8")) : undefined;
+  const ringKey = (b: Box) => Buffer.from(JSON.parse(readFileSync(`${b.dir}.ring`, "utf8"))[cfg(b).id], "base64");
+  /** 資料夾裡的每個檔。vault.lock 是空的鎖，不算。 */
+  const all = (b: Box) => readdirSync(b.dir, { recursive: true, withFileTypes: true }).filter((e) => e.isFile() && e.name !== "vault.lock").map((e) => join(e.parentPath, e.name)).sort();
+  const snapshot = (b: Box) => Object.fromEntries(all(b).map((f) => [f, readFileSync(f, "base64")]));
+  /** 每個檔解開後的每一行，解不開的照原樣。轉換前後、中斷時都要一模一樣。 */
+  function view(b: Box) {
+    const vault = cfg(b) ? vaultOf(ringKey(b)) : undefined;
+    const open = (purpose: any, text: string) => { try { return vault ? Buffer.from(vault.open(purpose, text)).toString("latin1") : text; } catch { return text; } };
+    const purposes = ["archive", "storage", "catchup", "import", "import"];
+    const files = FILES.map((f, i) => {
+      const raw = readFileSync(b.at(f), "latin1");
+      return purposes[i] === "archive" || purposes[i] === "import" ? raw.split("\n").map((r) => open(purposes[i], r)) : [open(purposes[i], raw)];
+    });
+    const vip = cfg(b)?.on ? JSON.parse(vault!.open("state", readFileSync(b.at("state.enc"), "utf8"))) : JSON.parse(readFileSync(b.at("state.json"), "utf8")).vip;
+    return { files, vip };
+  }
+  const sealedRows = (b: Box, f: string) => readFileSync(b.at(f), "latin1").split("\n").filter((r) => r.startsWith("enil")).length;
+  /** 資料夾裡含有這段文字的檔案，不算明文備份。 */
+  const leaks = (b: Box, text: string) => all(b).filter((f) => !f.includes("plain-backup") && readFileSync(f).includes(text)).map((f) => basename(f));
+
+  const env = (b: Box, extra: object = {}) => ({ ...process.env, ENIL_STATE_DIR: b.dir, ENIL_TEST_RING: `${b.dir}.ring`, NODE_NO_WARNINGS: "1", ...extra });
+  function run(b: Box, what: string, extra: object = {}, args: string[] = []) {
+    return new Promise<{ killed: boolean; code: number | null; text: string; ms: number; out: any }>((done) => {
+      const p = spawn(process.execPath, ["--import", "tsx", import.meta.filename, what, ...args], { cwd: import.meta.dirname, env: env(b, extra) });
+      let text = "";
+      for (const s of [p.stdout, p.stderr]) s.setEncoding("utf8").on("data", (d) => { text += d; });
+      p.on("close", (code, signal) => {
+        const result = /^結果 (.*)$/m.exec(text);
+        done({ killed: !result, code: signal ? null : code, text, ...(result ? JSON.parse(result[1]) : { ms: 0, out: undefined }) });
+      });
+    });
+  }
+  const ok = async (b: Box, what: string, extra?: object) => { const r = await run(b, what, extra); assert.equal(r.code, 0, r.text); return r; };
+
+  /** 用真的指令跑，假裝有終端機。看到提示才回答，順序要一樣。 */
+  function cli(b: Box, args: string[], answers: [RegExp, string][] = [], extra: object = {}) {
+    return new Promise<{ code: number | null; text: string }>((done) => {
+      const p = spawn(process.execPath, ["--import", "tsx", "--import", "./vault-migrate.test.ts", "vault-cli.ts", ...args], { cwd: import.meta.dirname, env: env(b, { ENIL_TEST_TTY: "1", ...extra }) });
+      let text = "", seen = 0;
+      const left = [...answers];
+      const timer = setTimeout(() => { text += "\n（等太久）"; p.kill(); }, 60_000);
+      const next = () => {
+        const hit = left.length ? left[0][0].exec(text.slice(seen)) : null;
+        if (!hit) return;
+        seen += hit.index + hit[0].length;
+        p.stdin.write(left.shift()![1] + "\n");
+        if (!left.length) p.stdin.end();
+      };
+      if (!left.length) p.stdin.end();
+      for (const s of [p.stdout, p.stderr]) s.setEncoding("utf8").on("data", (d) => { text += d; next(); });
+      p.on("close", (code) => { clearTimeout(timer); done({ code, text: left.length ? `${text}\n沒問到：${left[0][0]}` : text }); });
+    });
+  }
+  const failed: string[] = [];
+  async function check(name: string, body: () => Promise<void>) {
+    try { await body(); console.log("過　", name); } catch (err) { failed.push(name); console.log("沒過", name, "\n", (err as Error).stack?.slice(0, 2500)); }
+  }
+
+  /** 從第一次改檔案開始，每一步各強制結束一次，確認中斷時內容都在、重跑後完成。 */
+  async function killEverywhere(make: () => Box, what: string, done: (b: Box) => void) {
+    // 例外：vault.json 的暫存檔名是隨機的，會留著；裡面沒有明文
+    let steps = 0, finished = false;
+    const worker = async () => {
+      while (!finished) {
+        const at = ++steps;
+        const b = make();
+        const before = view(b);
+        const r = await run(b, what, { ENIL_TEST_KILL_AT: String(at) });
+        if (!r.killed) { finished = true; assert.equal(r.code, 0, r.text); steps = Math.min(steps, at); }
+        else assert.equal(r.code ?? 1, 1, r.text);
+        assert.deepEqual(view(b), before, `第 ${at} 步中斷後內容不一樣`);
+        // 開到一半的，重跑指令或讓 daemon 啟動都要能接著做完
+        await ok(b, what === "on" && at % 2 && cfg(b)?.on ? "finish" : what);
+        assert.deepEqual(view(b), before, `第 ${at} 步中斷、重跑後內容不一樣`);
+        assert.deepEqual(all(b).filter((f) => f.endsWith(".tmp") && !basename(f).startsWith("vault.json.")), [], `第 ${at} 步之後留下暫存檔`);
+        done(b);
+        rmSync(b.dir, { recursive: true, force: true });
+      }
+    };
+    await Promise.all(Array.from({ length: 6 }, worker));
+    assert(steps > 15, `只測到 ${steps} 步`);
+    console.log(`　　　${what}：${steps} 步`);
+  }
+  const isOn = (b: Box) => {
+    assert.equal(cfg(b).on, true);
+    for (const f of FILES.slice(1)) assert(!readFileSync(b.at(f), "utf8").includes("{"), `${f} 還有明文`);
+    assert.deepEqual(readFileSync(b.at("archive.jsonl"), "latin1").split("\n").filter((r) => r && !r.startsWith("enil") && r.includes("}")), []);
+  };
+  /** 開好的資料夾，關閉的測試從這裡開始。 */
+  async function opened(keyed = false) { const b = box(keyed, false); await ok(b, "on"); return b; }
+  const copy = (from: Box) => {
+    const dir = join(root, String(++count));
+    fs.cpSync(from.dir, dir, { recursive: true });
+    fs.copyFileSync(`${from.dir}.ring`, `${dir}.ring`);
+    return { dir, at: (f: string) => join(dir, f) };
+  };
+
+  try {
+    await check("全新安裝：沒有東西要轉也開得起來；建鑰匙失敗等於沒開過", async () => {
+      const b = box();
+      for (const f of readdirSync(b.dir)) rmSync(b.at(f), { recursive: true });
+      const r = await ok(b, "on");
+      assert.deepEqual([cfg(b).on, r.out.filter((x: any) => x.changed || x.error)], [true, []]);
+      // 建鑰匙失敗：等於沒開過
+      const c = box();
+      const before = snapshot(c);
+      writeFileSync(`${c.dir}.ring`, "{}");
+      assert((await run(c, "on", { ENIL_TEST_FAIL: `writeFileSync ${basename(c.dir)}.ring` })).killed);
+      assert.deepEqual(snapshot(c), before);
+    });
+
+    await check("有加密過的資料卻沒有設定檔：不換一把新鑰匙", async () => {
+      const b = box(true);
+      rmSync(b.at("vault.json"));
+      const before = snapshot(b);
+      const r = await run(b, "on");
+      assert.match(r.text, /import-key/);
+      assert.deepEqual(snapshot(b), before);
+    });
+
+    await check("明文存檔第一次開啟，再關掉：每個位元組都跟原本一樣", async () => {
+      const b = box();
+      const before = snapshot(b);
+      const content = view(b);
+      const r = await ok(b, "on");
+      assert.deepEqual(r.out.map((x: any) => x.error).filter(Boolean), []);
+      isOn(b);
+      assert.deepEqual(view(b), content);
+      for (const text of ["假訊息", "假憑證", "假名字", "還沒讀的假提醒"]) assert.deepEqual(leaks(b, text), []);
+      assert.equal(readFileSync(b.at("archive.jsonl.plain-backup"), "base64"), before[b.at("archive.jsonl")]);
+      if (process.platform !== "win32") assert.equal(fs.statSync(b.at("archive.jsonl.plain-backup")).mode & 0o777, 0o600);
+      await ok(b, "off");
+      for (const f of FILES) assert.equal(readFileSync(b.at(f), "base64"), before[b.at(f)], f);
+      assert.deepEqual(JSON.parse(readFileSync(b.at("state.json"), "utf8")).vip, VIP);
+      assert.deepEqual([cfg(b).on, existsSync(b.at("state.enc")), existsSync(`${b.dir}.ring`)], [false, false, true]);
+      // 再開：沿用同一把，同樣內容的明文備份不再多留一份
+      const { kid } = cfg(b);
+      await ok(b, "on");
+      assert.equal(cfg(b).kid, kid);
+      assert.equal(readdirSync(b.dir).filter((f) => f.includes("plain-backup")).length, 1);
+    });
+
+    await check("明文、加密、半行、別把鑰匙、未來版本混在一起：行數與內容不變", async () => {
+      const b = box(true);
+      const before = view(b);
+      const rows = readFileSync(b.at("archive.jsonl"), "latin1").split("\n");
+      const r = await ok(b, "on");
+      assert.deepEqual([r.out[0].changed, r.out[0].kept], [3, 4]); // 別把鑰匙、未來版本、斷掉的密文、斷掉的明文
+      const after = readFileSync(b.at("archive.jsonl"), "latin1").split("\n");
+      assert.equal(after.length, rows.length);
+      for (const i of [1, 2, 3, 4, 6, 8]) assert.equal(after[i], rows[i]); // 不用轉、看不懂的，一個位元組都不動
+      assert.deepEqual(view(b), before);
+      // 有解不開的密文：不能說關好了，也不動任何檔案
+      const on = snapshot(b);
+      const off = await cli(b, ["disable"], [[/輸入 disable 繼續/, "disable"]]);
+      assert.equal(off.code, 1);
+      assert.match(off.text, /archive\.jsonl：有 3 行解不開（第 3、4、7 行）/);
+      assert.match(off.text, /移到別的資料夾/);
+      assert.match(off.text, /放進另一個[\s\S]*import-key/, "要先放進要救的資料，import-key 才核對得了");
+      assert.doesNotMatch(off.text, /舊版也讀得到/);
+      assert.deepEqual(snapshot(b), on);
+      // 照說明把那幾行移走就關得掉
+      writeFileSync(b.at("archive.jsonl"), after.filter((_, i) => ![2, 3, 6].includes(i)).join("\n"), "latin1");
+      await ok(b, "off");
+      assert.equal(cfg(b).on, false);
+      assert.equal(sealedRows(b, "archive.jsonl"), 0);
+    });
+
+    await check("開啟時，每一步都強制結束一次", () => killEverywhere(() => box(true), "on", isOn));
+    const ready = await opened(true);
+    await check("關閉時，每一步都強制結束一次", () => killEverywhere(() => copy(ready), "off", (b) => {
+      assert.equal(cfg(b).on, false);
+      assert.equal(sealedRows(b, "archive.jsonl"), 0);
+    }));
+
+    await check("憑證是別把鑰匙加密的：不能說關好了，移走那個檔就關得掉", async () => {
+      const b = await opened();
+      writeFileSync(b.at("storage.json"), other.seal("storage", "{}"));
+      const before = snapshot(b);
+      const r = await ok(b, "off");
+      assert.match(r.out.find((x: any) => basename(x.file) === "storage.json").error, /解不開/);
+      assert.deepEqual(snapshot(b), before);
+      rmSync(b.at("storage.json"));
+      await ok(b, "off");
+      assert.equal(cfg(b).on, false);
+    });
+
+    await check("還沒讀的提醒讀不到、解不開：不當成沒有，停在原本的狀態", async () => {
+      const b = box();
+      const before = snapshot(b);
+      const r = await run(b, "on", { ENIL_TEST_FAIL: "readFileSync state.json" });
+      assert.match(r.text, /還沒讀的提醒/);
+      assert.deepEqual([cfg(b).on, readFileSync(b.at("state.json"), "base64")], [false, before[b.at("state.json")]]);
+      writeFileSync(b.at("state.json"), '{"vip":[{');
+      assert.match((await run(b, "on")).text, /還沒讀的提醒/);
+      assert.equal(readFileSync(b.at("state.json"), "utf8"), '{"vip":[{');
+      rmSync(b.at("state.json")); // 真的沒有這個檔才是沒有
+      await ok(b, "on");
+      for (const bad of [other.seal("state", "[]"), "enil2.abc.xyz"]) {
+        writeFileSync(b.at("state.enc"), bad);
+        const on = snapshot(b);
+        const off = await ok(b, "off");
+        assert.match(off.out.find((x: any) => basename(x.file) === "state.enc").error, /解不開/);
+        assert.deepEqual(snapshot(b), on);
+      }
+      const c = await opened();
+      assert.equal((await ok(c, "off", { ENIL_TEST_FAIL: "readFileSync state.enc" })).out.filter((x: any) => x.error).length, 1);
+      assert.equal(cfg(c).on, true);
+    });
+
+    await check("上次中斷留下的明文：查得到，重跑或重新啟動會清掉，別的檔案不碰", async () => {
+      for (const way of ["cli", "finish"]) {
+        const b = await opened();
+        const left = ["archive.jsonl.tmp", "archive.jsonl.plain-backup-1234567890123.tmp", join("imports", "c.jsonl.tmp"), join("imports", "removed", "a.jsonl.plain-backup.tmp")];
+        const mineOwn = ["archive.jsonl.plain-backup-我的.tmp", "我的.tmp", join("imports", "我的.txt.tmp")];
+        for (const f of [...left, ...mineOwn]) writeFileSync(b.at(f), "中斷的假訊息");
+        writeFileSync(b.at("state.json"), JSON.stringify({ chats: [{ name: "假名字" }], vip: [] }));
+        const status = await cli(b, ["status"]);
+        for (const f of [...left, "state.json"]) assert(status.text.includes(basename(f)), `status 沒有 ${f}\n${status.text}`);
+        if (way === "cli") {
+          const r = await cli(b, ["enable"], [[/輸入 enable 繼續/, "enable"], [/略過請輸入 skip/, "skip"]]);
+          assert.equal(r.code, 0, r.text);
+          assert(!existsSync(b.at("state.json")));
+        } else await ok(b, "finish"); // state.json 由 daemon 自己重寫
+        assert.deepEqual(left.filter((f) => existsSync(b.at(f))), []);
+        assert.deepEqual(mineOwn.filter((f) => !existsSync(b.at(f))), []);
+      }
+      if (process.platform === "win32") return;
+      const b = await opened(); // Linux 開著時是指到記憶體檔案的捷徑
+      writeFileSync(`${b.dir}.memory`, JSON.stringify({ chats: [{ name: "假名字" }], vip: [] }));
+      fs.symlinkSync(`${b.dir}.memory`, b.at("state.json"));
+      fs.appendFileSync(b.at("archive.jsonl"), msg(20) + "\n");
+      await ok(b, "on");
+      assert(fs.lstatSync(b.at("state.json")).isSymbolicLink());
+    });
+
+    await check("重跑時備份鑰匙：在自己這裡匯出，不會連到自己占住的位置", async () => {
+      const b = await opened();
+      fs.appendFileSync(b.at("archive.jsonl"), msg(20) + "\n");
+      const file = join(root, "重跑的.enilkey");
+      const r = await cli(b, ["enable"], [[/輸入 enable 繼續/, "enable"], [/略過請輸入 skip/, file], [/新密碼/, PASS], [/再輸入一次/, PASS]]);
+      assert.equal(r.code, 0, r.text);
+      assert(existsSync(file));
+      isOn(b);
+    });
+
+    await check("同時執行好幾個指令：只有一個能做", async () => {
+      const b = box();
+      if (process.platform !== "win32") { // 上次被強制結束，留下沒人聽的 socket
+        const p = spawn(process.execPath, ["-e", "require('net').createServer().listen(process.argv[1], () => process.kill(process.pid, 'SIGKILL'))", b.at("sock")]);
+        await new Promise((r) => p.once("close", r));
+        assert(existsSync(b.at("sock")));
+      }
+      const all = Array.from({ length: 4 }, () => {
+        const p = spawn(process.execPath, ["--import", "tsx", "--import", "./vault-migrate.test.ts", "vault-cli.ts", "enable", "--store", "keyring"],
+          { cwd: import.meta.dirname, env: env(b, { ENIL_TEST_TTY: "1", ENIL_TEST_SLOW: "1" }) });
+        const x = { p, text: "" };
+        for (const s of [p.stdout, p.stderr]) s.setEncoding("utf8").on("data", (d) => { x.text += d; });
+        return x;
+      });
+      try {
+        for (const end = Date.now() + 30_000; all.some((x) => !/輸入 enable 繼續|還在跑/.test(x.text)) && Date.now() < end;) await new Promise((r) => setTimeout(r, 50));
+        assert.equal(all.filter((x) => /輸入 enable 繼續/.test(x.text)).length, 1, all.map((x) => x.text).join("\n--\n"));
+        assert.equal(all.filter((x) => /還在跑/.test(x.text)).length, 3);
+      } finally { for (const { p } of all) if (p.exitCode === null) { const gone = new Promise((r) => p.once("close", r)); p.kill(); await gone; } }
+    });
+
+    await check("用過舊版又混進明文：daemon 啟動時補完", async () => {
+      const b = await opened();
+      fs.appendFileSync(b.at("archive.jsonl"), msg(20) + "\n");
+      const before = view(b);
+      const r = await ok(b, "finish");
+      assert.match(r.text, /archive\.jsonl 補加密了 1 筆/);
+      assert.deepEqual(view(b), before);
+      isOn(b);
+    });
+
+    await check("硬碟滿、檔案被占用：那個檔原封不動，其他照轉，之後能接著做完", async () => {
+      for (const fail of ["writeFileSync archive.jsonl.tmp", "renameSync archive.jsonl.tmp", "writeFileSync archive.jsonl.plain-backup.tmp"]) {
+        const b = box();
+        const before = snapshot(b);
+        const r = await ok(b, "on", { ENIL_TEST_FAIL: fail });
+        assert.match(r.out[0].error, /硬碟滿/);
+        assert.equal(readFileSync(b.at("archive.jsonl"), "base64"), before[b.at("archive.jsonl")]);
+        assert(!existsSync(b.at("archive.jsonl.tmp")));
+        assert.equal(sealedRows(b, "storage.json"), 1);
+        // daemon 那條也一樣：只講，不當掉
+        const again = await ok(b, "finish", { ENIL_TEST_FAIL: fail });
+        assert.match(again.text, /還有明文，這次沒轉成/);
+        await ok(b, "finish");
+        isOn(b);
+      }
+      const b = await opened();
+      const before = snapshot(b);
+      const r = await ok(b, "off", { ENIL_TEST_FAIL: "renameSync archive.jsonl.tmp" });
+      assert.match(r.out[0].error, /硬碟滿/);
+      assert.equal(cfg(b).on, true, "沒全部解回來不能關");
+      assert.equal(readFileSync(b.at("archive.jsonl"), "base64"), before[b.at("archive.jsonl")]);
+      await ok(b, "off");
+      if (process.platform === "win32") { // 真的被別的程式開著
+        const c = box();
+        const raw = readFileSync(c.at("archive.jsonl"), "base64");
+        const fd = fs.openSync(c.at("archive.jsonl"), "r");
+        const busy = await ok(c, "on");
+        fs.closeSync(fd);
+        assert.match(busy.out[0].error, /EPERM|EBUSY|EACCES/);
+        assert.equal(readFileSync(c.at("archive.jsonl"), "base64"), raw);
+      }
+    });
+
+    await check("明文備份：重開機後、全部解得開、內容都在，才刪", async () => {
+      const boot = bootId();
+      assert(boot && boot === bootId(), "這個平台查不出開機編號");
+      const b = await opened();
+      const plain = b.at("archive.jsonl.plain-backup");
+      const rebooted = (x: Box, plainBoot?: string) => writeFileSync(x.at("vault.json"), JSON.stringify({ ...cfg(x), plainBoot }));
+      assert.equal(cfg(b).plainBoot, boot);
+      assert.match((await ok(b, "finish")).text, /重開機後/);
+      rebooted(b); // 不知道是哪次開機留的：當成這次，不刪
+      await ok(b, "finish");
+      assert.equal(cfg(b).plainBoot, boot);
+      assert(existsSync(plain));
+      // 有一行解不開：不刪
+      const bad = copy(b);
+      fs.appendFileSync(bad.at("archive.jsonl"), other.seal("archive", msg(30)) + "\n");
+      rebooted(bad, "上一次開機");
+      assert.match((await ok(bad, "finish")).text, /有幾行解不開/);
+      assert(existsSync(bad.at("archive.jsonl.plain-backup")));
+      // 備份有存檔沒有的內容：自動的、clean 都不刪
+      const more = copy(b);
+      fs.appendFileSync(more.at("archive.jsonl.plain-backup"), msg(31) + "\n");
+      rebooted(more, "上一次開機");
+      assert.match((await ok(more, "finish")).text, /沒有刪/);
+      assert.equal((await ok(more, "clean")).out.kept.length, 1);
+      rmSync(more.at("archive.jsonl"));
+      assert.equal((await ok(more, "clean")).out.kept.length, 1);
+      assert(existsSync(more.at("archive.jsonl.plain-backup")));
+      assert.equal(fs.readdirSync(bad.at("imports")).filter((f) => f.includes("plain-backup")).length, 0, "匯入的批次自己解得開，不受存檔影響");
+      // 條件都到齊
+      rebooted(b, "上一次開機");
+      assert.match((await ok(b, "finish")).text, /已刪掉.*刪掉不等於清乾淨/);
+      assert(!existsSync(plain));
+    });
+
+    await check("匯入批次的明文備份：改對應、撤回都認得同一批；訊息不同就留著", async () => {
+      const b = await opened();
+      const vault = vaultOf(ringKey(b));
+      const write = (f: string, rows: string[]) => writeFileSync(b.at(join("imports", f)), rows.map((r) => vault.seal("import", r) + "\n").join(""));
+      const left = () => readdirSync(b.at("imports"), { recursive: true }).map(String).filter((f) => f.includes("plain-backup")).map((f) => basename(f)).sort();
+      assert.deepEqual(left(), ["a.jsonl.plain-backup", "b.jsonl.plain-backup"]);
+      write("a.jsonl", [HEAD, msg(11)]); // 少一則
+      assert.match((await ok(b, "clean")).out.kept.join(), /a\.jsonl/);
+      assert.deepEqual(left(), ["a.jsonl.plain-backup"]);
+      rmSync(b.at(join("imports", "a.jsonl"))); // 哪裡都沒有這一批
+      assert.equal((await ok(b, "clean")).out.kept.length, 1);
+      write(join("removed", "a.jsonl"), [HEAD.replace('"c1"', '"c2"'), msg(11), msg(12)]); // 改過對應，又撤回
+      writeFileSync(b.at("vault.json"), JSON.stringify({ ...cfg(b), plainBoot: "上一次開機" }));
+      await ok(b, "finish");
+      assert.deepEqual(left(), []);
+    });
+
+    await check("關閉做到一半硬碟滿：照實說哪些解回了，請人重跑", async () => {
+      const b = await opened();
+      const r = await cli(b, ["disable"], [[/輸入 disable 繼續/, "disable"]], { ENIL_TEST_FAIL: "writeFileSync catchup.json.tmp" });
+      assert.equal(r.code, 1, r.text);
+      assert.equal(cfg(b).on, true);
+      assert.equal(sealedRows(b, "archive.jsonl"), 0, "archive 先轉，已經解回了");
+      assert.match(r.text, /已解回[^\n]*archive\.jsonl/);
+      assert.match(r.text, /沒完成[^\n]*catchup\.json/);
+      assert.match(r.text, /再執行一次 disable/);
+      assert.doesNotMatch(r.text, /什麼都沒有改|移到別的資料夾/);
+      await ok(b, "off");
+      assert.equal(cfg(b).on, false);
+    });
+
+    for (const [fail, what] of [["writeFileSync state.json.tmp", "state.json"], ["renameSync vault.json", "vault.json"]]) {
+      await check(`關閉的最後一步（${what}）失敗：說哪些已解回、哪步沒完成，維持開著`, async () => {
+        const b = await opened();
+        const r = await cli(b, ["disable"], [[/輸入 disable 繼續/, "disable"]], { ENIL_TEST_FAIL: fail });
+        assert.equal(r.code, 1, r.text);
+        assert.equal(cfg(b).on, true);
+        assert.match(r.text, /已解回[^\n]*archive\.jsonl/);
+        assert.match(r.text, new RegExp(`沒完成[^\\n]*${what.replace(".", "\\.")}`));
+        assert.match(r.text, /再執行一次 disable/);
+        await ok(b, "off");
+        assert.equal(cfg(b).on, false);
+      });
+    }
+
+    await check("設定已關閉、存檔卻有別把鑰匙的密文：不叫人刪正式檔，原檔不動", async () => {
+      const b = box(true); // on=false，存檔混著明文、自己的密文與別把鑰匙的
+      const before = snapshot(b);
+      const r = await cli(b, ["disable"], [[/輸入 disable 繼續/, "disable"]]);
+      assert.equal(r.code, 1, r.text);
+      assert.match(r.text, /設定已關閉，但以下資料還沒解回/);
+      assert.match(r.text, /archive\.jsonl：有 \d+ 行解不開（第 /);
+      assert.match(r.text, /放進另一個[\s\S]*import-key/);
+      assert.doesNotMatch(r.text, /可以自己刪掉|舊版也讀得到/);
+      assert.deepEqual(snapshot(b), before);
+    });
+
+    await check("關閉後清 state.enc 失敗：說已關閉、清理沒完成", async () => {
+      const b = await opened();
+      const r = await cli(b, ["disable"], [[/輸入 disable 繼續/, "disable"]], { ENIL_TEST_FAIL: "rmSync state.enc" });
+      assert.equal(cfg(b).on, false);
+      assert.match(r.text, /已經關閉/);
+      assert.match(r.text, /清理沒完成[^\n]*state\.enc/);
+      assert.doesNotMatch(r.text, /還開著/);
+    });
+
+    await check("匯入批次的第一行解不開：備份留著；只改對應的照刪", async () => {
+      const b = await opened();
+      const [, ...rest] = readFileSync(b.at(join("imports", "a.jsonl")), "utf8").split("\n");
+      writeFileSync(b.at(join("imports", "a.jsonl")), [other.seal("import", HEAD), ...rest].join("\n"));
+      writeFileSync(b.at("vault.json"), JSON.stringify({ ...cfg(b), plainBoot: "上一次開機" }));
+      await ok(b, "finish");
+      assert(existsSync(b.at(join("imports", "a.jsonl.plain-backup"))), "第一行壞了，整批讀不了，明文是唯一能救的");
+      assert(!existsSync(b.at(join("imports", "removed", "b.jsonl.plain-backup"))));
+    });
+
+    await check("真的刪掉一批時備份刪不掉：正式檔留著，重試就刪乾淨", async () => {
+      const b = await opened();
+      const r = await run(b, "delete", { ENIL_TEST_FAIL: "rmSync b.jsonl.plain-backup" }, ["b"]);
+      assert.notEqual(r.code, 0);
+      assert(existsSync(b.at(join("imports", "removed", "b.jsonl"))), "備份沒刪掉之前不能先刪正式檔");
+      assert.equal((await run(b, "delete", {}, ["b"])).code, 0);
+      assert(!existsSync(b.at(join("imports", "removed", "b.jsonl"))));
+      assert(!existsSync(b.at(join("imports", "removed", "b.jsonl.plain-backup"))));
+    });
+
+    await check("真的刪掉一批：它的明文備份也刪，別批的不碰", async () => {
+      const b = await opened();
+      writeFileSync(b.at(join("imports", "removed", "bb.jsonl.plain-backup")), "別批");
+      writeFileSync(b.at(join("imports", "b.jsonl.plain-backup-1234567890123")), "同一批，撤回前留的");
+      assert.equal((await run(b, "delete", {}, ["b"])).code, 0);
+      assert(!existsSync(b.at(join("imports", "removed", "b.jsonl"))));
+      assert.deepEqual(readdirSync(b.at("imports"), { recursive: true }).map(String).filter((f) => f.includes("plain-backup")).map((f) => basename(f)).sort(),
+        ["a.jsonl.plain-backup", "bb.jsonl.plain-backup"]);
+    });
+
+    await check("匯入的其中一個資料夾列不出來：另一個照常處理", async () => {
+      const b = box(true, false); // 已經有鑰匙：還沒有鑰匙時看不全就不建新的，那是另一回事
+      rmSync(b.at(join("imports", "removed")), { recursive: true });
+      writeFileSync(b.at(join("imports", "removed")), "");
+      const r = await ok(b, "on");
+      assert.equal(r.out.filter((x: any) => x.error).length, 1);
+      assert.equal(sealedRows(b, join("imports", "a.jsonl")), 3);
+      assert.match((await cli(b, ["status"])).text, /a\.jsonl：明文 0 筆，加密 3 筆[\s\S]*讀不了/);
+    });
+
+    await check("查狀態：沒有設定卻有密文、資料夾還不存在", async () => {
+      const b = box(true);
+      rmSync(b.at("vault.json"));
+      const r = await cli(b, ["status"]);
+      assert.equal(r.code, 0);
+      assert.match(r.text, /沒有 vault\.json[\s\S]*import-key/);
+      assert.doesNotMatch(r.text, /都是明文/);
+      const none = { dir: join(root, "沒有"), at: (f: string) => join(root, "沒有", f) };
+      const empty = await cli(none, ["status"]);
+      assert.equal(empty.code, 0, empty.text);
+      assert(!existsSync(none.dir));
+    });
+
+    await check("五萬則在 Windows 五秒內轉完", async () => {
+      const b = box();
+      writeFileSync(b.at("archive.jsonl"), Array.from({ length: 50_000 }, (_, i) => msg(i, "假訊息".repeat(30)) + "\n").join(""));
+      const r = await ok(b, "on");
+      assert.equal(r.out[0].changed, 50_000);
+      console.log(`　　　${Math.round(r.ms)} 毫秒`);
+      if (process.platform === "win32") assert(r.ms < 5_000, `${r.ms} 毫秒`); // GitHub 的 Intel Mac 特別慢，只看有沒有轉完
+    });
+
+    await check("鑰匙檔在同一顆硬碟：要同意才收，同意記在設定裡", async () => {
+      if (process.platform === "win32") return;
+      const b = box();
+      const file = join(root, "key");
+      writeFileSync(file, key.toString("base64"), { mode: 0o600 });
+      const extra = { ENIL_KEY_FILE: file };
+      const before = snapshot(b);
+      const no = await cli(b, ["enable", "--store", "file"], [[/輸入 enable 繼續/, "enable"]], extra);
+      assert.equal(no.code, 1);
+      assert.match(no.text, /--accept-same-disk/);
+      assert.deepEqual(snapshot(b), before);
+      const yes = await cli(b, ["enable", "--store", "file", "--accept-same-disk"], [[/輸入 enable 繼續/, "enable"], [/略過請輸入 skip/, "skip"]], extra);
+      assert.equal(yes.code, 0, yes.text);
+      assert.deepEqual([cfg(b).on, cfg(b).acceptSameDisk], [true, true]);
+      await ok(b, "finish", extra); // daemon 不必再問一次
+      assert.match((await cli(b, ["status"], [], extra)).text, /拿得到嗎：可以/);
+    });
+
+    await check("指令：沒有確認不動檔案，開、查、備份、清、關整套走一遍", async () => {
+      const b = box();
+      const before = snapshot(b);
+      assert.match((await cli(b, ["status"])).text, /沒有開.*明文/);
+      const no = await cli(b, ["enable", "--store", "keyring"], [[/輸入 enable 繼續/, "y"]]);
+      assert.equal(no.code, 1);
+      for (const tool of [/TUI/, /jq/, /--follow/, /cc-mods-enil/, /state\.json/]) assert.match(no.text, tool);
+      assert.deepEqual([snapshot(b), existsSync(`${b.dir}.ring`)], [before, false]);
+      const yes = await cli(b, ["enable", "--store", "keyring"], [[/輸入 enable 繼續/, "enable"], [/略過請輸入 skip/, "skip"]]);
+      assert.equal(yes.code, 0, yes.text);
+      assert.match(yes.text, /刪掉不等於清乾淨/);
+      isOn(b);
+      const status = await cli(b, ["status"]);
+      assert.equal(status.code, 0);
+      for (const line of [/加密：開著/, /系統保管處/, /都擋不住/, /還沒有備份/, /archive\.jsonl：明文 0 筆，加密 3 筆/, /明文存檔還在/]) assert.match(status.text, line);
+      const file = join(root, "假的.enilkey");
+      const saved = await cli(b, ["export-key", file], [[/新密碼/, PASS], [/再輸入一次/, PASS]]);
+      assert.equal(saved.code, 0, saved.text);
+      assert.match((await cli(b, ["status"])).text, /金鑰備份：有/);
+      writeFileSync(b.at("vault.json"), JSON.stringify({ ...cfg(b), backup: { kid: "00000000", at: "2026-01-01" } }));
+      const old = await cli(b, ["status"]);
+      assert.match(old.text, /過期了/);
+      for (const t of [yes, status, old]) assert.doesNotMatch(t.text, /\b(?:rotate|move|reset|lock)\b/); // 還沒做的指令不能提到
+      assert.equal((await cli(b, ["clean"], [[/輸入 clean 繼續/, "n"]])).code, 1);
+      assert(existsSync(b.at("archive.jsonl.plain-backup")));
+      assert.equal((await cli(b, ["clean"], [[/輸入 clean 繼續/, "clean"]])).code, 0);
+      assert(!existsSync(b.at("archive.jsonl.plain-backup")));
+      assert.equal((await cli(b, ["disable"], [[/輸入 disable 繼續/, ""]])).code, 1);
+      assert.equal(cfg(b).on, true);
+      const off = await cli(b, ["disable"], [[/輸入 disable 繼續/, "disable"]]);
+      assert.equal(off.code, 0, off.text);
+      for (const f of FILES) assert.equal(readFileSync(b.at(f), "base64"), before[b.at(f)], f);
+      assert.equal((await cli(b, ["enable", "--accept-same-disk"])).code, 2);
+    });
+
+    await check("開機密碼：開、關都要輸入，設定裡找不到密碼", async () => {
+      const b = box();
+      const before = snapshot(b);
+      const boot: [RegExp, string] = [/開機密碼：/, PASS];
+      const on = await cli(b, ["enable", "--store", "passphrase"], [[/輸入 enable 繼續/, "enable"], [/新密碼/, PASS], [/再輸入一次/, PASS], [/略過請輸入 skip/, "skip"]]);
+      assert.equal(on.code, 0, on.text);
+      assert.match(on.text, /要執行 unlock/);
+      assert.deepEqual(leaks(b, PASS), []);
+      const wrong = await cli(b, ["disable"], [[/輸入 disable 繼續/, "disable"], [/開機密碼：/, "打錯的密碼"]]);
+      assert.equal(wrong.code, 1);
+      assert.equal(cfg(b).on, true);
+      const off = await cli(b, ["disable"], [[/輸入 disable 繼續/, "disable"], boot]);
+      assert.equal(off.code, 0, off.text);
+      for (const f of FILES) assert.equal(readFileSync(b.at(f), "base64"), before[b.at(f)], f);
+    });
+
+    await check("沒有桌面的 Linux：說明還沒支援並停住", async () => {
+      const b = box();
+      const before = snapshot(b);
+      const r = await cli(b, ["enable", "--store", "systemd"]);
+      assert.equal(r.code, 1);
+      assert.match(r.text, /還沒有完整支援/);
+      if (process.platform === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
+        const auto = await cli(b, ["enable"]);
+        assert.equal(auto.code, 1);
+        assert.match(auto.text, /還沒有完整支援.*\n.*--store passphrase/);
+      }
+      assert.deepEqual(snapshot(b), before);
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+  if (failed.length) { console.log(`沒過：${failed.join("、")}`); process.exitCode = 1; } else console.log("ok");
+}

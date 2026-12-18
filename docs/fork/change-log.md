@@ -15,6 +15,12 @@
 - 修正：daemon 收到很長的中文請求時，一個字被切在兩段之間會變成亂碼。
 - 驗證：Windows 11、Node 24，用假的 LINE 連線和編造的對話，含 40 萬則從上傳到匯入。沒有登入 LINE。
 
+## 2026-12-18　開啟、關閉加密，轉換既有的檔案
+
+- 程式 commit：`12c6a2d` 與後面的 fix、test（可送回主倉庫）。新增 `vault-migrate.ts`、`vault-migrate.test.ts`，指令多了 `status`、`enable`、`disable`、`clean`。
+- 沒開加密的人沒有變化。`vault.json` 多兩個可省略的欄位：`acceptSameDisk`、`plainBoot`。socket 多 `export-key`，TUI 的心跳多 `sealed`。
+- 審查後修正：提醒讀不到不當成空的；還有解不開的內容就不關；重跑 enable 時在本機匯出鑰匙；中斷留下的暫存檔與明文 state.json 會列出並清掉；指令與 daemon 互斥，daemon 占到 socket 才讀檔，補加密完才登入；匯入的批次也留明文備份。複審後：刪批次先刪備份、補加密時延後批次的移動與刪除、第一行解不開不刪備份、關閉做到一半照實說、舊版 node 照舊能接手舊 socket。第三輪：關閉的最後幾步失敗也照實說；補轉期間的批次指令最多等 10 秒，重拿鑰匙最多 15 秒。
+- 驗證：三個平台的自動測試，開啟與關閉的每一步都強制結束過一次；五萬則在 Windows 約 2 秒；Windows 終端機用開機密碼走過整套；舊版實際讀過關閉後的資料。沒有登入 LINE，沒有測真的斷電與重開機。
 ## 2026-12-18　匯入聊天記錄
 
 - feat commit 可送回主倉庫。新增 `imports.ts`、`import-merge.ts` 與測試；CLI 的 `import` 系列指令，daemon 的 `importPreview` 等八個指令。

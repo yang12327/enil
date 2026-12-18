@@ -9,7 +9,19 @@ import { once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expandHome, replaceFile, sockPaths } from "./paths.js";
+import { registerHooks } from "node:module";
+import { createServer } from "node:net";
+import { expandHome, listenAlone, replaceFile, sockPaths } from "./paths.js";
+
+// 子程序：裝成沒有 node:sqlite 的舊版 node，接手上次留下的 socket
+if (process.argv[2] === "old-node") {
+  registerHooks({ resolve: (name, ctx, next) => { if (name === "node:sqlite") throw new Error("No such built-in module: node:sqlite"); return next(name, ctx); } });
+  const server = createServer();
+  await listenAlone(server, process.argv[3]);
+  console.log("接手了");
+  server.close();
+  process.exit(0);
+}
 
 // 在 Windows 上跑時 join() 會給反斜線，換回來才能比。
 const slash = (p: string) => p.replaceAll("\\", "/");
@@ -36,6 +48,19 @@ try {
   replaceFile(join(tmp, "a"), join(tmp, "b")); // 覆蓋已存在的檔案
   assert.equal(readFileSync(join(tmp, "b"), "utf8"), "new");
   assert.throws(() => replaceFile(join(tmp, "沒有"), join(tmp, "b")), /ENOENT/);
+
+  if (process.platform !== "win32") {
+    // 舊版 node（沒有 sqlite）：上次被強制結束留下的 socket 也要能接手，沒開加密的人不能因此起不來
+    const sock = join(tmp, "sock");
+    const dead = spawn(process.execPath, ["-e", "require('net').createServer().listen(process.argv[1], () => process.kill(process.pid, 'SIGKILL'))", sock]);
+    await once(dead, "close");
+    const child = spawn(process.execPath, ["--import", "tsx", import.meta.filename, "old-node", sock], { cwd: import.meta.dirname });
+    let out = "";
+    for (const s of [child.stdout, child.stderr]) s.setEncoding("utf8").on("data", (d) => { out += d; });
+    const [code] = await once(child, "close");
+    assert.equal(code, 0, out);
+    assert.match(out, /接手了/);
+  }
 
   if (process.platform === "win32") {
     const DEFAULT = "\\\\.\\pipe\\enil-default";

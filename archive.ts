@@ -194,12 +194,29 @@ export function moveBatch(id: string, removed: boolean): void {
 /** 剛寫好、還沒交出去的一批，後面出錯時收回。 */
 export const discardBatch = (id: string): void => rmSync(batchFile(id, false), { force: true });
 
-/** 真的刪掉。只刪已經撤回的。 */
-export const deleteBatch = (id: string): void => rmSync(batchFile(id, true));
+/**
+ * 真的刪掉。只刪已經撤回的。開啟加密前留的明文備份也一起刪（在撤回前的位置也找），使用者要的就是這一批不見。
+ * 備份先刪：中途失敗時正式檔還在，這一批照樣列得出來，可以再刪一次。
+ */
+export function deleteBatch(id: string): void {
+  const backup = new RegExp(String.raw`^${id}\.jsonl\.plain-backup(?:-\d{13})?$`);
+  for (const dir of [IMPORTS_DIR, REMOVED_DIR]) for (const n of namesIn(dir)) if (backup.test(n)) rmSync(join(dir, n));
+  rmSync(batchFile(id, true));
+}
+
+/** 列出資料夾裡的檔名，資料夾不存在就是沒有。 */
+function namesIn(dir: string): string[] {
+  try { return readdirSync(dir); } catch (err) { if ((err as NodeJS.ErrnoException).code === "ENOENT") return []; throw err; }
+}
+
+/** 寫一批（或開啟加密時留明文備份）寫到一半留下的暫存檔。只認自己取的名字。 */
+const BATCH_TMP = /^[0-9a-z]+\.jsonl(?:\.plain-backup(?:-\d{13})?)?\.tmp$/;
+
+/** 匯入資料夾裡上次寫到一半的暫存檔。 */
+export const batchLeftovers = (): string[] =>
+  [IMPORTS_DIR, REMOVED_DIR].flatMap((dir) => { try { return namesIn(dir).filter((n) => BATCH_TMP.test(n)).map((n) => join(dir, n)); } catch { return []; } });
 
 /** 清掉上次寫到一半的暫存檔。只有 daemon 啟動時能叫。 */
 export function cleanBatches(): void {
-  let names: string[] = [];
-  try { names = readdirSync(IMPORTS_DIR); } catch { /* 還沒匯入過 */ }
-  for (const n of names) if (n.endsWith(".jsonl.tmp")) try { rmSync(join(IMPORTS_DIR, n), { force: true }); } catch { /* 正被占用，下次再清 */ }
+  for (const f of batchLeftovers()) try { rmSync(f, { force: true }); } catch { /* 正被占用，下次再清 */ }
 }

@@ -1,21 +1,29 @@
 // 加密鑰匙的指令。
 //
+//   npx tsx vault-cli.ts status                             有沒有開、鑰匙在哪、還剩多少明文
+//   npx tsx vault-cli.ts enable [--store 來源]              開啟加密，轉換既有的檔案
+//   npx tsx vault-cli.ts disable                            解回明文，鑰匙留著
+//   npx tsx vault-cli.ts clean                              刪掉開啟前留下的明文備份
 //   npx tsx vault-cli.ts export-key <檔案>                  用自訂密碼匯出金鑰備份檔
 //   npx tsx vault-cli.ts import-key <檔案> [--store 來源]   換電腦或鑰匙不見時，從備份檔救回
 //   npx tsx vault-cli.ts unlock [--no-remember]             用開機密碼保管時，輸入密碼讓 daemon 解鎖
 //
 // 密碼只在終端機輸入，不顯示。不收指令參數、環境變數或管線：那些會留在歷史紀錄或程序清單。
 // 成功 exit 0，失敗 exit 1，用法不對 exit 2。
-import { existsSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import { connect, createServer } from "node:net";
+import { basename, resolve as fullPath } from "node:path";
 import { parseArgs } from "node:util";
-import { checkMatches, checkTarget, exportKey, importKey, importNotice, openBackup, readBackup } from "./vault-backup.js";
+import { backupState, scanSealed, checkMatches, checkTarget, exportKey, importKey, importNotice, openBackup, readBackup } from "./vault-backup.js";
 import { checkPassphrase, suggestPassphrase } from "./vault-format.js";
-import { daemonAlive, expandHome, IS_WINDOWS, SOCK, sockPaths, STATE_DIR } from "./paths.js";
+import { ARCHIVE_FILE, daemonAlive, expandHome, listenAlone, SOCK, sockPaths, STATE_DIR } from "./paths.js";
 import { ask, CANCELLED } from "./prompt.js";
-import { loadKey, probeHost, readVault, recommend, storeFrom, type StoreName } from "./vault-store.js";
+import { openVault } from "./vault.js";
+import { countRows, createVault, dropPlain, leftovers, NOT_WIPED, plainBackups, turnOff, turnOn, type Converted } from "./vault-migrate.js";
+import { plainState } from "./state-file.js";
+import { loadKey, probeHost, readVault, recommend, storeFrom, whyNoKey, type StoreName, type VaultConfig } from "./vault-store.js";
 
-const USAGE = "用法：\n  export-key <檔案.enilkey>\n  import-key <檔案.enilkey> [--store keyring|systemd|passphrase]\n  unlock [--no-remember]";
+const USAGE = "用法：\n  status\n  enable [--store keyring|passphrase|file] [--accept-same-disk]\n  disable\n  clean\n  export-key <檔案.enilkey>\n  import-key <檔案.enilkey> [--store keyring|systemd|passphrase]\n  unlock [--no-remember]";
 
 /**
  * 訂一組新密碼：輸入兩次，或直接按 Enter 產生一組。不合格就說明原因，重新問。
@@ -45,11 +53,13 @@ async function askNew(what: string): Promise<string> {
 
 /** 占住 daemon 的 socket 再做事：這段期間 daemon 啟動會看到「已經有一個在跑」而停下。 */
 async function withoutDaemon(run: () => Promise<void>): Promise<void> {
-  if (await daemonAlive()) throw new Error("daemon 還在跑，請先停掉再執行");
-  const sock = sockPaths(STATE_DIR).at(-1)!;
-  if (!IS_WINDOWS) rmSync(sock, { force: true }); // 沒人在聽，是上次留下的
   const server = createServer((c) => c.destroy());
-  await new Promise<void>((resolve, reject) => server.once("error", reject).listen(sock, resolve));
+  try {
+    await listenAlone(server, sockPaths(STATE_DIR).at(-1)!);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EADDRINUSE") throw err;
+    throw new Error("daemon 還在跑（或另一個視窗正在執行加密的指令），請先停掉再執行");
+  }
   try { await run(); } finally { server.close(); }
 }
 
@@ -60,14 +70,22 @@ function writable(flag?: string): Exclude<StoreName, "file"> | undefined {
   return store;
 }
 
-async function runExport(file: string) {
+/** 用開機密碼保管的才要問。 */
+const askBoot = async (cfg: VaultConfig) => cfg.store === "passphrase" ? await ask("開機密碼：", true) : undefined;
+
+/** boot：已經知道的開機密碼，不用再問一次。local：在 enable 裡面，占著 socket 的是自己，不能去問 daemon。 */
+async function runExport(file: string, boot?: string, local = false) {
   const cfg = readVault();
   if (!cfg) throw new Error("這台還沒有開啟加密，沒有鑰匙可以備份");
   checkTarget(file);
   if (existsSync(file)) throw new Error(`已經有這個檔案，不覆蓋：${file}`);
-  const passphrase = cfg.store === "passphrase" ? await ask("開機密碼：", true) : undefined;
-  const key = await loadKey(cfg, { passphrase });
-  await exportKey(file, await askNew("備份檔的密碼"), cfg, key);
+  // daemon 開著就由它做：有些保管方式只有它拿得到鑰匙
+  if (!local && cfg.on && await daemonAlive()) {
+    await request({ cmd: "export-key", path: fullPath(file), passphrase: await askNew("備份檔的密碼") });
+  } else {
+    const key = await loadKey(cfg, { passphrase: boot ?? await askBoot(cfg) });
+    await exportKey(file, await askNew("備份檔的密碼"), cfg, key);
+  }
   console.log(`已匯出並確認打得開：${file}\n檔案和密碼請分開放，也不要只放在這台電腦。`);
 }
 
@@ -93,42 +111,219 @@ async function runImport(file: string, flag?: string) {
   console.log(`已匯入，鑰匙放在 ${store}。`);
 }
 
-/** 密碼經本機 socket 交給 daemon。留在記憶體的檔案只在 Linux 有，daemon 回報實際有沒有留。 */
-async function runUnlock(remember: boolean) {
-  if (readVault()?.store !== "passphrase") throw new Error("這台不是用開機密碼保管鑰匙，不用解鎖");
-  if (!await daemonAlive()) throw new Error("daemon 沒在跑，請先啟動再解鎖");
-  const passphrase = await ask("開機密碼：", true);
+/** 經本機 socket 請 daemon 做一件事。 */
+async function request(req: object): Promise<any> {
   const res = await new Promise<any>((resolve, reject) => {
     let buf = "";
-    const sock = connect(SOCK, () => sock.write(JSON.stringify({ cmd: "unlock", passphrase, remember }) + "\n"));
+    const sock = connect(SOCK, () => sock.write(JSON.stringify(req) + "\n"));
     sock.setEncoding("utf8").on("error", reject).on("data", (s) => {
       buf += s;
       if (buf.includes("\n")) { sock.destroy(); resolve(JSON.parse(buf)); }
     });
-    sock.on("close", () => reject(new Error("跟 daemon 的連線斷了，不知道有沒有解鎖")));
+    sock.on("close", () => reject(new Error("跟 daemon 的連線斷了，不知道有沒有做完")));
   });
   if (!res.ok) throw new Error(res.error);
-  console.log(res.data.remembered ? "已解鎖。daemon 重開不用再輸入，重開機後要再輸入一次。" : "已解鎖。daemon 每次重開都要再輸入一次。");
+  return res.data;
+}
+
+/** 密碼經本機 socket 交給 daemon。留在記憶體的檔案只在 Linux 有，daemon 回報實際有沒有留。 */
+async function runUnlock(remember: boolean) {
+  if (readVault()?.store !== "passphrase") throw new Error("這台不是用開機密碼保管鑰匙，不用解鎖");
+  if (!await daemonAlive()) throw new Error("daemon 沒在跑，請先啟動再解鎖");
+  const { remembered } = await request({ cmd: "unlock", passphrase: await ask("開機密碼：", true), remember });
+  console.log(remembered ? "已解鎖。daemon 重開不用再輸入，重開機後要再輸入一次。" : "已解鎖。daemon 每次重開都要再輸入一次。");
+}
+
+// ------------------------------------------------------------------ 開、關、查、清
+
+/** 各種保管方式擋不住什麼。只說「已加密」會讓人以為什麼都擋得住。 */
+const WEAKNESS: Record<StoreName, () => string> = {
+  keyring: () => "系統保管處。硬碟或資料夾被拿走時擋得住，前提是電腦的登入密碼夠強",
+  systemd: () => probeHost().tpm ? "systemd，有 TPM。硬碟被拿走時擋得住，整台被搬走時擋不住" : "systemd，沒有 TPM。資料夾被複製走時擋得住，硬碟被拿走時擋不住",
+  file: () => readVault()?.acceptSameDisk ? "外面給的鑰匙檔，你同意過它可能跟資料在同一顆硬碟。硬碟被拿走時擋不住" : "外面給的鑰匙檔（ENIL_KEY_FILE）。擋不擋得住，看那個檔放在哪裡",
+  passphrase: () => "開機密碼，每次開機由人輸入。整台被搬走時也擋得住，前提是密碼夠強",
+};
+
+async function runStatus() {
+  const cfg = readVault();
+  const rows = countRows();
+  console.log(cfg?.on ? "加密：開著" : cfg ? "加密：關著，鑰匙還留著"
+    : scanSealed().kids.size ? "加密：沒有 vault.json，但這裡有加密過的資料。有金鑰備份的話用 import-key 救回"
+    : "加密：沒有開。訊息和登入憑證都是明文");
+  if (cfg) {
+    console.log(`鑰匙：${WEAKNESS[cfg.store]()}。\n      用同一個帳號執行的程式都擋不住。`);
+    const alive = cfg.on && await daemonAlive();
+    const why = alive ? ((await request({ cmd: "state" })).vault ?? { error: "daemon 是舊版，請重新啟動它" }).error : (await whyNoKey(cfg))?.message;
+    console.log(`鑰匙現在拿得到嗎：${!why ? "可以" : !alive && cfg.store === "passphrase" ? "要由人輸入開機密碼" : `不行，${why}`}`);
+    console.log("金鑰備份：" + { none: "還沒有備份。這台壞了就讀不回來，請執行 export-key", outdated: "過期了，備份的是以前的鑰匙，請重新執行 export-key", ok: `有，${new Date(cfg.backup?.at ?? 0).toLocaleDateString()} 匯出` }[backupState(cfg)]);
+  }
+  for (const { file, plain, sealed, error } of rows) {
+    console.log(`${basename(file)}：${error ? `讀不了（${error}）` : `明文 ${plain} 筆，加密 ${sealed} 筆`}`);
+  }
+  if (cfg?.on && rows.some((r) => r.plain)) console.log("還有明文。重新啟動 daemon 會再轉一次；寫到一半斷掉的行看不懂，會原樣留著。");
+  for (const f of plainBackups()) console.log(`開啟加密前的明文存檔還在：${f}（可以用 clean 刪掉）`);
+  for (const f of leftovers()) console.log(`上次中斷留下的暫存檔，可能是明文：${f}（再執行一次 enable 或重新啟動 daemon 會刪掉）`);
+  if (cfg?.on && plainState()) console.log("state.json 還是開啟前的明文（有聊天室名稱與預覽）。再執行一次 enable 或重新啟動 daemon 會換掉");
+}
+
+/** 加密後要改用法的工具。偵測不到別台電腦上的，所以一律列出。 */
+const AFFECTED = `開啟之後，直接讀檔案的工具會讀不到內容，要先改好：
+- enil 的 TUI：要先更新到這一版。舊版搜尋會顯示找不到。${process.platform === "win32" ? "連進來時的提醒只寫在 daemon 的 log。" : ""}
+- 用 jq 讀 archive.jsonl 的指令或程式：改成 npx tsx cli.ts archive | jq …，條件不用改。
+- 用 tail -f 追 archive.jsonl 的：改成 npx tsx cli.ts archive --follow。
+- cc-mods-enil 的訊息搜尋：更新前會找不到，裝在別台電腦也一樣。
+${process.platform === "linux" ? "- 讀 state.json 的（例如 omarchy 外掛）：有記憶體資料夾（/run/user/…）就不用改，但 swap 沒加密的話內容可能被寫到硬碟；沒有的話只剩未讀數和登入狀態，要改用 npx tsx cli.ts state。"
+    : "- 讀 state.json 的：只剩未讀數和登入狀態，名稱與內容改用 npx tsx cli.ts state。"}
+- 舊版的 enil：讀不了加密過的資料。要換回去，先執行 disable。`;
+
+/** 現在正開著存檔的程式（只有 Linux 查得到，而且只看得到自己的）。 */
+function readers(): string[] {
+  if (process.platform !== "linux" || !existsSync(ARCHIVE_FILE)) return [];
+  const file = realpathSync(ARCHIVE_FILE);
+  return readdirSync("/proc").filter((pid) => /^\d+$/.test(pid)).flatMap((pid) => {
+    try {
+      const open = readdirSync(`/proc/${pid}/fd`).some((fd) => { try { return readlinkSync(`/proc/${pid}/fd/${fd}`) === file; } catch { return false; } });
+      return open ? [`${readFileSync(`/proc/${pid}/comm`, "utf8").trim()}（${pid}）`] : [];
+    } catch {
+      return []; // 別人的程式，或剛好結束了
+    }
+  });
+}
+
+/** 印出每個檔的結果。有沒轉成的就丟錯。 */
+function report(results: Converted[], did: string) {
+  for (const { file, changed, kept, error } of results) {
+    if (error) console.log(`  ${basename(file)}：${error}，原檔沒有動`);
+    else if (changed || kept) console.log(`  ${basename(file)}：${did} ${changed} 筆${kept ? `，${kept} 筆看不懂，原樣留著` : ""}`);
+  }
+}
+
+async function runEnable(flag?: string, acceptSameDisk = false) {
+  const old = readVault();
+  if (old && flag && storeFrom(flag, true) !== old.store) throw new Error(`這台已經有一把鑰匙，放在 ${old.store}。直接執行 enable 會沿用它`);
+  if (old?.on && !countRows().some((r) => r.plain || r.error) && !leftovers().length && !plainState()) return void console.log("已經開著，資料檔都轉完了。刻意留著的明文備份請看 status。");
+  let store = old?.store ?? storeFrom(flag, true);
+  const advice = old ? undefined : recommend(probeHost());
+  const notReady = new Error("沒有桌面的 Linux 還沒有完整支援：現在開的話，重開機後可能拿不到鑰匙。沒有更動任何檔案。\n" +
+    "可以先不開，或加上 --store passphrase，每次開機由人輸入密碼");
+  if (store === "systemd" || (advice && !store && process.platform === "linux" && advice.store !== "keyring")) throw notReady;
+
+  console.log(AFFECTED);
+  const open = readers();
+  if (open.length) console.log(`現在正開著 archive.jsonl 的程式：${open.join("、")}`);
+  if ((await ask("\n都處理好了就輸入 enable 繼續，其他的會取消：")).trim().toLowerCase() !== "enable") throw new Error("已取消，沒有更動任何檔案");
+
+  if (advice && !store) {
+    console.log(advice.text);
+    store = storeFrom((await ask(`鑰匙要放哪裡（keyring、passphrase、file，直接按 Enter 用 ${advice.store}）：`)).trim() || advice.store, true)!;
+    if (store === "systemd") throw notReady;
+  }
+  let passphrase: string | undefined;
+  if (old) {
+    passphrase = await askBoot(old);
+    await loadKey(old, { passphrase });
+  } else {
+    if (store === "passphrase") passphrase = await askNew("開機密碼");
+    await createVault(store!, { passphrase, acceptSameDisk }).catch((err: Error) => {
+      throw /同一顆硬碟/.test(err.message) ? new Error(`${err.message}\n可以接受的話，加上 --store file --accept-same-disk 再執行一次`) : err;
+    });
+  }
+  if (backupState(readVault()!) !== "ok") await offerBackup(passphrase);
+
+  console.log("開始轉換既有的檔案……");
+  const results = await turnOn(passphrase);
+  report(results, "加密了");
+  console.log(`加密已經開啟。鑰匙：${WEAKNESS[store!]()}。`);
+  if (store === "passphrase") console.log("啟動 daemon 之後要執行 unlock 輸入密碼，它才會登入。重開機後也要。");
+  if (store === "file") console.log("執行 daemon 的環境也要有同一個 ENIL_KEY_FILE，不然它拿不到鑰匙。");
+  const left = plainBackups();
+  if (left.length) console.log(`轉換前的明文存檔先留著：${left.join("、")}\n重開機後確認存檔都解得開，就會自動刪掉。想提早刪可以用 clean。`);
+  console.log(NOT_WIPED);
+  if (results.some((r) => r.error)) throw new Error("有檔案還是明文。排除原因後重新啟動 daemon，或再執行一次 enable，會接著轉完");
+}
+
+/** 開啟之前請人備份鑰匙。可以略過，但要明白說出來。 */
+async function offerBackup(boot?: string) {
+  console.log("請把金鑰備份到一個檔案，最好放在別的裝置。沒有備份的話，這台壞了或重灌後，存檔就讀不回來。");
+  for (;;) {
+    const file = (await ask("備份檔要存在哪裡（例如 D:\\enil.enilkey；略過請輸入 skip）：")).trim();
+    if (file.toLowerCase() === "skip") return void console.log("先不備份。之後可以用 export-key 匯出，status 會一直提醒。");
+    if (!file) continue;
+    try {
+      return await runExport(expandHome(file), boot, true);
+    } catch (err) {
+      if ((err as Error).message === CANCELLED) throw err;
+      console.log((err as Error).message);
+    }
+  }
+}
+
+async function runDisable() {
+  const cfg = readVault();
+  if (!cfg) return void console.log("這台沒有開過加密。");
+  if ((await ask("訊息和登入憑證會變回明文。輸入 disable 繼續，其他的會取消：")).trim().toLowerCase() !== "disable") throw new Error("已取消，沒有更動任何檔案");
+  const results = await turnOff(await askBoot(cfg));
+  report(results, "解回");
+  const errors = results.filter((r) => r.error);
+  const rescue = "要救的話：先把移出來的內容放進另一個資料夾，用 ENIL_STATE_DIR 指到那裡，再用那把鑰匙的備份執行 import-key";
+  if (errors.length && errors.every((r) => r.cleanup)) throw new Error(`加密已經關閉，舊版也讀得到，但清理沒完成：${errors.map((r) => basename(r.file)).join("、")}。可以自己刪掉，或再執行一次 disable`);
+  if (errors.length && readVault()?.on === false) throw new Error(`設定已關閉，但以下資料還沒解回：${errors.map((r) => basename(r.file)).join("、")}（行號見上面），原檔都留著。\n` +
+    `排除上面的原因後再執行一次 disable。解不開的可能是別把鑰匙加密的，或是寫到一半斷掉的。\n${rescue}`);
+  const done = results.filter((r) => !r.error && r.changed).map((r) => basename(r.file));
+  if (done.length && errors.length) throw new Error(`關閉沒做完，加密還開著。已解回：${done.join("、")}；沒完成：${errors.map((r) => basename(r.file)).join("、")}。\n` +
+    "排除上面的原因（例如硬碟空間不夠、檔案被占用）後再執行一次 disable。不關了的話，重新啟動 daemon 會把已解回的再加密");
+  if (errors.some((r) => r.undecryptable)) throw new Error("有內容解不開，所以加密還開著，什麼都沒有改。\n" +
+    "解不開的可能是別把鑰匙加密的，或是寫到一半斷掉的。不要了的話，把那個檔（或那幾行）移到別的資料夾，再執行一次 disable。\n" +
+    rescue);
+  if (errors.length) throw new Error("有檔案沒解回來，所以加密還開著，什麼都沒有改。排除上面的原因後再執行一次 disable");
+  console.log("加密已經關閉，舊版也讀得到。鑰匙還留著，之後再開會用同一把。");
+}
+
+async function runClean() {
+  if (!plainBackups().length) return void console.log("沒有留下明文備份。");
+  const cfg = readVault();
+  const failed = await openVault({ passphrase: cfg?.on ? await askBoot(cfg) : undefined, remember: false });
+  if (failed) throw failed;
+  if ((await ask(`會刪掉：\n${plainBackups().join("\n")}\n裡面的訊息現在的存檔都有，才會刪。輸入 clean 繼續，其他的會取消：`)).trim().toLowerCase() !== "clean") throw new Error("已取消，沒有刪掉任何檔案");
+  const { dropped, kept } = dropPlain();
+  if (dropped.length) console.log(`已刪掉：${dropped.join("、")}\n${NOT_WIPED}`);
+  if (kept.length) throw new Error(`裡面有現在的存檔沒有的內容，沒有刪，請自己看過：${kept.join("、")}`);
 }
 
 try {
-  const { values, positionals: [cmd, file, ...extra] } = parseArgs({ allowPositionals: true, options: { store: { type: "string" }, "no-remember": { type: "boolean" } } });
-  const { store, "no-remember": noRemember } = values;
-  const valid = cmd === "unlock" ? !file && !store
-    : file && !extra.length && !noRemember && (cmd === "import-key" || (cmd === "export-key" && store === undefined));
+  const { values, positionals: [cmd, file, ...extra] } = parseArgs({
+    allowPositionals: true,
+    options: { store: { type: "string" }, "no-remember": { type: "boolean" }, "accept-same-disk": { type: "boolean" } },
+  });
+  const { store } = values;
+  /** 每個指令要不要給檔案、可以帶哪些選項。 */
+  const commands: Record<string, { file?: true; options?: string[] }> = {
+    status: {}, enable: { options: ["store", "accept-same-disk"] }, disable: {}, clean: {},
+    "export-key": { file: true }, "import-key": { file: true, options: ["store"] }, unlock: { options: ["no-remember"] },
+  };
+  const known = Object.hasOwn(commands, cmd ?? "") ? commands[cmd] : undefined;
+  const valid = known && Boolean(file) === Boolean(known.file) && !extra.length && Object.keys(values).every((o) => known.options?.includes(o))
+    && (!values["accept-same-disk"] || store === "file");
   if (!valid) {
     console.error(USAGE);
     process.exitCode = 2;
+  } else if (cmd === "status") {
+    await runStatus();
   } else if (!process.stdin.isTTY) {
     throw new Error("要在終端機執行，密碼不能用管線送進來");
   } else if (cmd === "unlock") {
-    await runUnlock(!noRemember);
+    await runUnlock(!values["no-remember"]);
   } else if (!(await import("node:module")).isBuiltin?.("node:sqlite")) {
     throw new Error("這個指令要 Node 22.13 以上"); // 上鎖才用得到，先擋下，不要等輸入完密碼才說
   } else if (cmd === "export-key") {
     await runExport(expandHome(file!));
-  } else {
+  } else if (cmd === "import-key") {
     await withoutDaemon(() => runImport(expandHome(file!), store));
+  } else if (cmd === "enable") {
+    mkdirSync(STATE_DIR, { recursive: true }); // 全新安裝，daemon 還沒啟動過
+    await withoutDaemon(() => runEnable(store, values["accept-same-disk"]));
+  } else {
+    await withoutDaemon(cmd === "disable" ? runDisable : runClean);
   }
 } catch (err) {
   console.error((err as Error).message);
