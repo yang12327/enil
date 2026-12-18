@@ -141,7 +141,7 @@
   `enable` 遇到 250～255 指定 systemd、或還沒有鑰匙檔就選 file 時，依序印出要 sudo 的步驟並停住（`systemServiceSteps()`），開啟成功後印剩下的；enil 不提權。
 - 256 以上但加解密服務沒開時直接說服務沒開，不能拿假版本去呼叫 `recommend()`。互動選單依平台列（`choices()`），Windows／macOS 不出現 systemd。
 - 系統服務的鑰匙由 systemd 在啟動前交付：交不進來時 daemon 沒有啟動（status 243/CREDENTIALS），看不到 locked；systemd 會照 `Restart=on-failure` 一直重試，所以救回要先 `disable --now`。`import-key` 不能匯入成 `file`，文件推薦改 `--store passphrase`（不是唯一可能，256 以上的機器也可以 systemd）。只裝過系統服務的要先裝 user 單元。
-- 六步教學只給第一次 `enable`；`import-key`、`move` 指定 systemd 在 250～255 只提示 passphrase。開啟成功後的交付指令用實際的 `ENIL_KEY_FILE`，只有它就是教學暫存檔 `/dev/shm/enil-key` 才叫人刪。第 1 步用 noclobber，不覆寫還沒交付的鑰匙。`ENIL_KEY_FILE` 指到不存在的檔時在確認之前就報錯。
+- 六步教學只給第一次 `enable`；`import-key`、`move` 指定 systemd 在 250～255 只提示 passphrase。開啟成功後的交付指令用實際的 `ENIL_KEY_FILE`，只有它就是教學暫存檔 `/dev/shm/enil-key` 才叫人刪。第 1 步用 noclobber，不覆寫還沒交付的鑰匙。自訂路徑在指令裡用 `shellArg()` 包成一個單引號參數（含空格、單引號都對），測試用真的 sh 解析後比對。已有設定的 enable 補轉不印第一次的教學（傳 `!old`）。`ENIL_KEY_FILE` 指到不存在的檔時在確認之前就報錯。
 - `moveKey` 搬到 systemd 時，上次存好沒寫設定的同 id 憑證讀得出同一把就沿用，不會因為同名卡住。
 - CI（只在 fork）：`.github/linux/` 的 `inside.sh` 是情境步驟，`container.sh`（docker 裡跑完整 systemd，重開機＝整個容器重啟）、`host.sh`（runner 本機）、`vm.sh`（UEFI＋swtpm 的雲端映像 VM，真的重開機與換 TPM）、`vault.exp` 替指令回答提問。
 - 踩過的坑：docker 裡的 systemd 交不進 `/run/credentials`（255 是空的、252 權限不對），系統服務只能在主機或 VM 測；SeaBIOS 的 VM 看 TPM 是 partial，要 UEFI；systemd 256 起 linger 的 user manager 在 `loginctl` 算一個 manager 類 session；服務的 PATH 會被 `bash -l` 重設，模擬 systemd 沒準備好要換掉指令本身；qemu 結束會刪 pid 檔。
