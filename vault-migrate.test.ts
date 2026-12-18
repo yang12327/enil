@@ -481,6 +481,13 @@ async function test() {
       writeFileSync(b.at("archive.jsonl"), [mine.seal("archive", msg(50)), mine.seal("archive", msg(51)).slice(0, 32), '{"torn":'].join("\n"));
       const r = await cli(b, ["rotate"], [[/輸入 rotate 繼續/, "rotate"], [/略過請輸入 skip/, "skip"]]);
       assert.match(r.text, /archive\.jsonl：換成新鑰匙 1 筆，2 筆沒換、原樣留著/);
+      // 續跑：完整的新鑰匙密文不重算，同編號卻截斷的照樣算進原樣留著
+      const fresh = vaultOf(ringKey(b));
+      const rows = [fresh.seal("archive", msg(60)), fresh.seal("archive", msg(61)).slice(0, 32)];
+      writeFileSync(b.at("archive.jsonl"), rows.join("\n"));
+      const again = await cli(b, ["rotate"], [[/略過請輸入 skip/, "skip"]]);
+      assert.match(again.text, /archive\.jsonl：換成新鑰匙 0 筆，1 筆沒換、原樣留著/);
+      assert.equal(readFileSync(b.at("archive.jsonl"), "latin1"), rows.join("\n"));
     });
 
     await check("沒有設定檔、加密過的行是末行且沒有換行：仍然算加密過，不換新鑰匙、不寫明文", async () => {
