@@ -10,6 +10,9 @@
 #
 # 直接 cp 會留下字面上的 @REPO@，systemd 起不來並回報找不到工作目錄。
 #
+# 沒有桌面的機器要開 linger（sudo loginctl enable-linger $USER）：沒開的話登出後 daemon 就停了，
+# 開機後也要有人登入才會啟動。加密的鑰匙怎麼放見 README 的「沒有桌面的 Linux」。
+#
 # 第一次登入不需要終端機：daemon 會把 QR 寫進 state，用 bar 上的 LINE 外掛掃。
 # headless 想要 QR 圖片的話要先裝 qrencode；沒裝就只會拿到登入網址。
 [Unit]

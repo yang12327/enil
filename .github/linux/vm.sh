@@ -24,7 +24,7 @@ users:
     ssh_authorized_keys: ["$(cat key.pub)"]
   - name: enil
     shell: /bin/bash
-packages: [expect, jq]
+packages: [expect, jq, tpm2-tools]
 UD
 cloud-localds seed.img user-data
 
@@ -47,7 +47,7 @@ trap 'tail -n 40 serial.log 2>/dev/null || true' EXIT
 
 start_tpm; start_vm; wait_ssh
 "${SSH[@]}" sudo cloud-init status --wait >/dev/null || true
-"${SSH[@]}" sudo systemd-creds has-tpm2 && echo "VM 裡看得到 TPM"
+"${SSH[@]}" sudo systemd-analyze has-tpm2 || { echo "::error::VM 裡的 TPM 不完整"; exit 1; }
 node_home=$(dirname "$(dirname "$(command -v node)")")
 tar -C "$node_home" -cf - . | "${SSH[@]}" 'sudo mkdir -p /opt/node && sudo tar -xf - -C /opt/node && for b in node npx npm; do sudo ln -sf /opt/node/bin/$b /usr/local/bin/$b; done'
 tar -C "$GITHUB_WORKSPACE" --exclude=.git -cf - . | "${SSH[@]}" 'sudo mkdir -p /home/enil/enil && sudo tar -xf - -C /home/enil/enil && sudo chown -R enil:enil /home/enil/enil'

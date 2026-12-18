@@ -68,6 +68,28 @@ jobs:
       - run: npm ci
       - run: .github/linux/container.sh "${{ matrix.image }}" ${{ matrix.kind }}
 
+  # runner 本身就是開著 systemd、沒有桌面的 Linux：不經容器再跑一次（不能重開機）
+  host:
+    name: 沒有桌面的 Linux（${{ matrix.os }} 主機，${{ matrix.steps }}）
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-26.04, steps: "user-setup user-not-ready" }
+          - { os: ubuntu-24.04, steps: system-setup }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: .github/linux/host.sh ${{ matrix.steps }}
+
   tpm:
     name: 沒有桌面的 Linux（VM，模擬 TPM，真的重開機）
     runs-on: ubuntu-24.04

@@ -9,7 +9,7 @@ STATE=$H/.local/state/enil
 UID_=$(id -u $U)
 as() { runuser -u $U -- env HOME=$H LANG=C.UTF-8 PATH=/usr/local/bin:/usr/bin:/bin XDG_RUNTIME_DIR=/run/user/$UID_ "$@"; }
 in_repo() { as bash -c "cd $REPO && $*"; }
-user_ctl() { systemctl --user -M $U@ "$@"; }
+user_ctl() { as systemctl --user "$@"; }
 status() { in_repo "npx tsx cli.ts state 2>/dev/null" | jq -r '.vault.status // empty' 2>/dev/null || true; }
 # 等到 vault 的狀態是 $1，最多 $2 秒
 wait_for() {
@@ -20,7 +20,13 @@ wait_for() {
     sleep 3
   done
   echo "::error::等不到 vault 狀態 $want，最後是「$now」"
-  journalctl --no-pager -n 80 || true
+  journalctl --no-pager -n 60 | grep -v 'runuser\|pam_unix' || true
+  if [ -d /run/credentials ]; then
+    echo "-- /run/credentials"; ls -laR /run/credentials 2>&1 | head -20
+    findmnt -R /run/credentials 2>&1 | head; command -v getfacl >/dev/null && getfacl -R /run/credentials 2>&1 | head -20
+    pid=$(systemctl show -p MainPID --value enil 2>/dev/null || echo 0)
+    [ "${pid:-0}" != 0 ] && { echo "-- 服務看到的"; nsenter -t "$pid" -m ls -la /run/credentials/enil.service 2>&1; nsenter -t "$pid" -m findmnt /run/credentials/enil.service 2>&1; }
+  fi
   return 1
 }
 fake_archive() {
@@ -28,10 +34,11 @@ fake_archive() {
   as bash -c "umask 077; echo '{\"id\":\"ci-1\",\"chat\":\"ci-chat\",\"from\":\"ci\",\"text\":\"CI 用的假訊息\",\"at\":1}' > $STATE/archive.jsonl"
 }
 sealed() { head -c 4 $STATE/archive.jsonl | grep -q '^enil' || { echo "::error::archive.jsonl 沒有加密"; exit 1; }; }
+# 只看 enil 這個帳號：VM 是經 SSH 用另一個帳號操作的
 no_login() {
-  local n; n=$(loginctl list-sessions --no-legend 2>/dev/null | wc -l)
-  [ "$n" = 0 ] || { echo "::error::有人登入（$n 個 session），不算沒有桌面登入"; exit 1; }
-  echo "沒有任何登入 session"
+  local n; n=$(loginctl list-sessions --no-legend 2>/dev/null | awk -v u=$U '$3 == u' | wc -l)
+  [ "$n" = 0 ] || { echo "::error::$U 有登入（$n 個 session），不算沒有登入"; loginctl list-sessions; exit 1; }
+  echo "$U 沒有任何登入 session，daemon 是開機時由 linger 或系統服務啟動的"
 }
 fingerprint() { sha256sum $STATE/vault.json $STATE/key-*.cred 2>/dev/null; }
 

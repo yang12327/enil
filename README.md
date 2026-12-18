@@ -289,11 +289,33 @@ npx tsx vault-cli.ts reset               # 鑰匙找不回來時：舊檔改名�
 | | 用在 | 擋不住什麼 |
 |---|---|---|
 | `keyring` | Windows、macOS、有桌面的 Linux | 電腦登入密碼太弱時，硬碟被拿走也擋不住 |
+| `systemd` | 沒有桌面的 Linux，systemd 256 以上。開機自己解開，見下面 | 能自動開機，root 就拿得到；整台被搬走也擋不住。沒有 TPM 的話硬碟被拿走也擋不住 |
 | `passphrase` | 任何平台。每次開機由人用 `unlock` 輸入，不能無人開機 | 密碼太弱 |
 | `file` | 自己用 `ENIL_KEY_FILE` 給一個鑰匙檔（32 bytes 的 base64），daemon 的環境也要設。Windows 不能用 | 看那個檔放在哪。跟資料在同一顆硬碟會被拒絕，可以接受的話加 `--accept-same-disk` |
 
-不管哪一種，用同一個帳號執行的程式都讀得到。沒有桌面的 Linux 還沒有完整支援，`enable` 會停下來說明，
-要用的話加 `--store passphrase`。
+不管哪一種，用同一個帳號執行的程式都讀得到。
+
+**沒有桌面的 Linux（伺服器、NAS）**。先看 systemd 的版本（`systemctl --version`）：
+
+- **256 以上**：鑰匙交給 systemd，開機自己解開。
+  1. 照上面「開機自動啟動」裝好 `enil.service`。
+  2. 開 linger，沒有人登入也會啟動：`sudo loginctl enable-linger $USER`。
+     **沒開 linger 的話，登出後 daemon 就停了**，開機後也要有人登入才會啟動。
+  3. 停掉 daemon（`systemctl --user stop enil`），執行 `npx tsx vault-cli.ts enable --store systemd`，照指示備份鑰匙。
+  4. `systemctl --user start enil`。之後重開機會自己解鎖。
+- **250～255**：一般使用者不能請 systemd 保管鑰匙，改用系統服務 `enil-system.service`，由 systemd 解開後交給 enil。資料位置不變。
+  1. 停掉 daemon。產生一把鑰匙，放在關機就消失的地方：`(umask 077; head -c 32 /dev/urandom | base64 > /dev/shm/enil-key)`
+  2. `ENIL_KEY_FILE=/dev/shm/enil-key npx tsx vault-cli.ts enable --store file`，照指示備份鑰匙。
+  3. 交給 systemd 加密，再刪掉明文的：
+     `sudo mkdir -p -m 700 /etc/credstore.encrypted && sudo systemd-creds encrypt --name=enil-key /dev/shm/enil-key /etc/credstore.encrypted/enil-key && rm /dev/shm/enil-key`
+  4. 停用 user service（`systemctl --user disable --now enil`），裝系統服務：
+     `sed -e "s|@REPO@|$PWD|g" -e "s|@USER@|$USER|g" enil-system.service | sudo tee /etc/systemd/system/enil.service`，
+     再 `sudo systemctl daemon-reload && sudo systemctl enable --now enil`。
+- **249 以下，或沒有 systemd（例如容器）**：用 `--store passphrase`，每次開機由人執行 `unlock` 輸入密碼。
+
+前兩種都是**能自動開機，root 就拿得到**，整台被搬走也一樣。擋得住的是資料夾或硬碟被複製走；
+沒有 TPM 的機器連硬碟被拿走都擋不住（解鎖用的鑰匙在同一顆硬碟）。開機時 systemd 還沒準備好的話，daemon 會一直重試，不會當成鑰匙不見。
+換過主機板、清過 TPM、重灌或改過使用者名稱之後就解不開了，要用金鑰備份檔 `import-key` 救回。
 
 **一定要備份鑰匙。** 電腦壞了或重灌之後，沒有備份檔和它的密碼，存檔就讀不回來。備份檔和電腦分開放。
 
