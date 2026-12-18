@@ -59,14 +59,14 @@ tar -C "$node_home" -cf - . | "${SSH[@]}" 'sudo mkdir -p /opt/node && sudo tar -
 tar -C "$GITHUB_WORKSPACE" --exclude=.git -cf - . | "${SSH[@]}" 'sudo mkdir -p /home/enil/enil && sudo tar -xf - -C /home/enil/enil && sudo chown -R enil:enil /home/enil/enil'
 # 重開前後的 boot_id 要不一樣，才算真的重開過（只等到 SSH 連得上，可能根本沒重開）
 boot_id() { "${SSH[@]}" cat /proc/sys/kernel/random/boot_id; }
+# 兩次 boot_id 都要讀得到而且不同
+changed_boot() { [ -n "$1" ] && [ -n "$2" ] && [ "$1" != "$2" ] || { echo "::error::boot_id 沒變或讀不到（$1 → $2），VM 沒有真的重開"; exit 1; }; echo "boot_id：$1 → $2"; }
 reboot_vm() {
   echo "== 真的重開機（TPM 不變）"
   local before; before=$(boot_id)
   "${SSH[@]}" sudo systemctl reboot || true
   sleep 10; wait_ssh
-  local after; after=$(boot_id)
-  echo "boot_id：$before → $after"
-  [ -n "$after" ] && [ "$before" != "$after" ] || { echo "::error::boot_id 沒變，VM 沒有真的重開"; exit 1; }
+  changed_boot "$before" "$(boot_id)"
   step boot-wait
 }
 swap_tpm() {
@@ -77,7 +77,7 @@ swap_tpm() {
   pkill -x swtpm || true
   rm -rf tpm
   start_tpm; start_vm; wait_ssh
-  [ "$before" != "$(boot_id)" ] || { echo "::error::boot_id 沒變"; exit 1; }
+  changed_boot "$before" "$(boot_id)"
   step boot-wait
 }
 step boot-wait

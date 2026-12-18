@@ -126,11 +126,11 @@ case "$1" in
 
   # 換過 TPM：systemd 交不出鑰匙，系統服務根本起不來；改用開機密碼救回
   system-tpm-swapped)
-    for _ in $(seq 20); do [ "$(systemctl show -p Result --value enil)" != success ] && break; sleep 3; done
-    st=$(systemctl show -p ActiveState -p Result enil | tr '\n' ' ')
-    echo "換 TPM 後的系統服務：$st"
-    case $st in *ActiveState=active*Result=success* | *Result=success*ActiveState=active*) echo "::error::換了 TPM 系統服務還起得來，鑰匙沒有綁 TPM"; exit 1 ;; esac
-    journalctl --no-pager -u enil -n 15 | grep -v 'runuser\|pam_unix' || true
+    # 要看到的是鑰匙交不進來（243/CREDENTIALS），別的啟動故障不算
+    for _ in $(seq 20); do journalctl --no-pager -u enil -b | grep -q 'status=243/CREDENTIALS' && break; sleep 3; done
+    journalctl --no-pager -u enil -b -n 15 | grep -v 'runuser\|pam_unix' || true
+    journalctl --no-pager -u enil -b | grep -q 'status=243/CREDENTIALS' || { echo "::error::換了 TPM 卻沒看到 243/CREDENTIALS"; exit 1; }
+    echo "換 TPM 後系統服務交不到鑰匙（243/CREDENTIALS），systemd 一直重試"
     systemctl disable --now enil
     in_repo ".github/linux/vault.exp import-passphrase $H/backup.enilkey"
     jq -e '.store == "passphrase"' $STATE/vault.json >/dev/null
