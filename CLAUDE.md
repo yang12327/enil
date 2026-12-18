@@ -153,6 +153,8 @@ linejs 3.4.2 會自己重連一般的斷線（記成 `LegyPusherError`，4 秒�
   不能用「有 locked 檔」來判斷中斷過：那可能是以前做的。「還有沒有資料靠舊鑰匙」讀不到檔時是不知道，回 `locked`，不能當成可以 reset。
 - daemon 的 `lock` 清掉鑰匙後 `exit(1)` 讓 systemd 重開：已經登入的連線和記憶體裡的內容沒辦法在同一個 process 裡乾淨地收回來。
   上鎖後（`closing`）一律拒絕新請求，`openVault` 也不再收（晚到的解鎖結果不留），lock 的回應寫完才結束。
+- 沒有桌面的 Linux：systemd 256 以上用 `--store systemd`（daemon 自己跑 `systemd-creds decrypt --user`，不夠新就說明並停住，不改存別處）；
+  250～255 由 `enil-system.service` 的 `LoadCredentialEncrypted` 交鑰匙檔（`--store file`）。docker 裡的 systemd 交不進 `/run/credentials`，要測系統服務得用 VM。
 - `drop` 記著來源（`from`）：只有換鑰匙留下的，再跑 rotate 才只清理；刪不掉要先講，不能先印完成。
 
 ## 不是新訊息的推送
