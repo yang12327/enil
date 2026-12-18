@@ -140,8 +140,8 @@ export async function exportHeld(file: string, passphrase: string): Promise<void
   cfg = readVault();
 }
 
-/** 下載的備份等確認：編號 → 哪一把、哪一天。只能用一次，逾時就丟。 */
-const awaiting = new Map<string, { id: string; kid: string; at: string; timer: NodeJS.Timeout }>();
+/** 下載的備份等確認：編號 → 哪一把、哪一天、什麼時候失效。只能用一次。計時器只是清記憶體，失效看 until。 */
+const awaiting = new Map<string, { id: string; kid: string; at: string; until: number; timer: NodeJS.Timeout }>();
 const confirmKeep = () => Number(process.env.ENIL_TEST_EXPORT_KEY_MS) || 10 * 60_000;
 
 /** 給網頁下載的金鑰備份：內容與確認編號。收到完整檔案後要用 confirmExport 回報，才算備份過。 */
@@ -152,19 +152,22 @@ export async function exportForDownload(passphrase: string): Promise<{ content: 
   const confirm = randomUUID();
   const timer = setTimeout(() => awaiting.delete(confirm), confirmKeep());
   timer.unref();
-  awaiting.set(confirm, { id: cfg!.id, kid: cfg!.kid, at: created, timer });
+  awaiting.set(confirm, { id: cfg!.id, kid: cfg!.kid, at: created, until: Date.now() + confirmKeep(), timer });
   return { content: text, confirm };
 }
 
 /** 網頁說檔案已經完整存下來了：記進 vault.json。編號用過、逾時、或鑰匙已經換掉都不記。 */
 export async function confirmExport(confirm: string): Promise<void> {
   const got = awaiting.get(confirm);
-  if (!got) throw new Error("這個確認編號不對、已經用過或過期了，請重新匯出");
   awaiting.delete(confirm);
-  clearTimeout(got.timer);
+  if (got) clearTimeout(got.timer);
+  // 事件迴圈忙的時候計時器會晚到，不能只靠它
+  if (!got || Date.now() > got.until) throw new Error("這個確認編號不對、已經用過或過期了，請重新匯出");
   await withVaultLock(async () => {
     const now = readVault();
     if (now?.id !== got.id || now.kid !== got.kid) throw new Error("鑰匙在匯出之後換過了，這份備份不算數，請重新匯出");
+    // 同一把先後下載好幾份、回報順序顛倒時，留較新的日期
+    if (now.backup?.kid === got.kid && now.backup.at >= got.at) return;
     writeVault({ ...now, backup: { kid: got.kid, at: got.at } });
   });
   cfg = readVault();
