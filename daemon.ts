@@ -24,7 +24,7 @@ import { APNS_FILE, CATCHUP_FILE, expandHome, IS_WINDOWS, listenAlone, MEDIA_DIR
 import { appendArchive, archiveLines, cleanBatches, readArchive, roomOf, unreadableLines } from "./archive.js";
 import { historyPage } from "./import-merge.js";
 import { uploadCancel, uploadChunk, uploadStart } from "./import-upload.js";
-import { deleteImport, editImport, importedChats, importedLines, importedView, isImportedChat, listImports, missingImports, moveImport, previewImport, runImport, withImports } from "./imports.js";
+import { backupContent, deleteImport, editImport, exportMessages, importedChats, importedLines, importedView, isImportedChat, hasRestored, listImports, missingImports, moveImport, previewImport, restoreBackup, runImport, withImports, withRestored } from "./imports.js";
 import { archiveFrom, latest, searchArchive } from "./search.js";
 import { checkCommand } from "./request.js";
 import { loadVip, saveVip, stateHidden, writeStateFile } from "./state-file.js";
@@ -250,7 +250,7 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
     return await line.squares();
   },
   async squareChats(line) {
-    return sure(squareChats(readArchive(), line.squareChats())).map(({ last, ...c }) =>
+    return sure(squareChats(withRestored(readArchive()), line.squareChats())).map(({ last, ...c }) =>
       last ? { ...c, lastTime: last.time, lastText: previewOf(last), lastFrom: last.fromName } : c);
   },
   async squareRead(line, req) {
@@ -258,12 +258,14 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
     if (!chat.startsWith("m")) throw new Error("缺 chat（squareChatMid，m 開頭）");
     const recent = await line.squareRecent(chat);
     const before = req.before === undefined ? undefined : String(req.before);
-    const lines = readArchive();
+    const lines = withRestored(readArchive());
     const view = importedView(chat);
     view?.serve(recent);
     return sure(squarePage(view ? view.sync(lines).list() : latest(lines), recent, chat, req.count ?? 20, before, (id) => line.timeOf(id) !== undefined));
   },
   async history(line, req) {
+    /** 有沒有從備份還原的訊息。讀不了就當沒有：跟下面的 archiveLines 一樣，LINE 給的照樣要能看。 */
+    const restoredIn = (chat: string) => { try { return hasRestored(chat); } catch { return false; } };
     if (!req.chat) throw new Error("缺 chat");
     const chat = String(req.chat);
     const count = req.count ?? 20;
@@ -280,10 +282,12 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
     // 伺服器給不滿（只留約兩週、或翻到底了）：從自己存的 archive 補更舊的。
     // 有匯入的聊天室，落在這一頁期間的也要一起給。
     const view = importedView(chat);
-    if (msgs.length >= count && !view) return msgs;
+    // 從備份還原的訊息可能落在 LINE 給的這一頁中間，那時也要合在一起排
+    if (msgs.length >= count && !view && !restoredIn(chat)) return msgs;
     view?.serve(msgs);
     const before = req.before === undefined ? undefined : String(req.before);
-    const lines = archiveLines();
+    let lines = archiveLines();
+    try { lines = withRestored(lines); } catch { /* 跟 archiveLines 一樣：讀不了也要能看 LINE 給的 */ }
     return sure(historyPage(view ? view.sync(lines).list() : roomOf(lines, chat), msgs, count, before, line.timeOf(before ?? "")));
   },
   async search(_line, req) {
@@ -307,6 +311,29 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
   importDelete: (_line, req) => afterMigration(() => deleteImport(req.import)),
   /** 「另外放」的聊天室。readOnly：不能對它傳訊息。 */
   async importedChats() { return importedChats(); },
+  // 匯出與完整備份，見 export.ts。檔案由 CLI 寫，這裡只給內容；只能在這台電腦用（request.ts）。
+  async exportTxt(_line, req) {
+    const chat = req.chat === undefined ? undefined : String(req.chat);
+    const names = new Map<string, string>([
+      ...state.chats.map((c) => [c.mid, c.name] as [string, string]),
+      ...importedChats().map((c) => [c.mid, c.name] as [string, string]),
+      ...(line?.squareChats() ?? []).map((c) => [c.mid, c.name] as [string, string]),
+    ]);
+    const { chats, unreadable } = exportMessages(chat);
+    return { chats: [...chats].map(([mid, messages]) => ({ mid, name: names.get(mid) || mid, direct: mid.startsWith("u"), messages })), unreadable: unreadable || undefined };
+  },
+  // 等鑰匙時 state.me 還是空的：先講加密鎖著，不要說成沒登入過
+  async exportBackup(_line, req) {
+    requireVault();
+    if (!state.me) throw new Error("這台還沒登入過 LINE，不知道是哪個帳號的資料。請先登入");
+    const chat = req.chat === undefined ? undefined : String(req.chat);
+    return { meta: { account: state.me.mid, chat: chat ?? null, created: Date.now() }, content: backupContent(chat) };
+  },
+  // 會寫 imports/：跟撤回一樣要等補加密做完（afterMigration 先看鑰匙）
+  importBackup: (_line, req) => afterMigration(() => {
+    if (!state.me) throw new Error("這台還沒登入過 LINE，不知道要還原到哪個帳號。請先登入同一個帳號再還原");
+    return restoreBackup(state.me.mid, { path: req.path, passphrase: req.passphrase === undefined ? undefined : String(req.passphrase), preview: Boolean(req.preview) });
+  }),
   async download(line, req) {
     // 用 messageId 而不是 id：請求信封本身有一個對帳用的 id，
     // 兩個都叫 id 會互相覆蓋，回應就對不回原本的請求。
@@ -998,10 +1025,10 @@ const sha = (s: string) => createHash("sha256").update(s).digest();
 // 先雜湊再比：timingSafeEqual 要兩邊等長，而且長度本身也不該漏出去。
 const tokenOk = (t: unknown) => typeof t === "string" && timingSafeEqual(sha(t), sha(REMOTE_TOKEN));
 
-const NO_SESSION = new Set(["state", "login", "unlock", "export-key", "file", "push-register", "vip", "search", "archive", "imports", "importRemove", "importRestore", "importDelete", "importedChats", "importUploadStart", "importUploadChunk", "importUploadCancel"]);
+const NO_SESSION = new Set(["state", "login", "unlock", "export-key", "file", "push-register", "vip", "search", "archive", "imports", "importRemove", "importRestore", "importDelete", "importedChats", "importUploadStart", "importUploadChunk", "importUploadCancel", "exportTxt", "exportBackup", "importBackup"]);
 
 /** 回應裡有匯入訊息的指令。 */
-const WITH_IMPORTS = new Set(["history", "squareRead", "search"]);
+const WITH_IMPORTS = new Set(["history", "squareRead", "search", "exportTxt"]);
 
 const onConn = (remote: boolean) => (sock: Socket) => {
   let authed = !remote;

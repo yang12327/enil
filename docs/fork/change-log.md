@@ -2,6 +2,13 @@
 
 新的放上面。
 
+## 2026-12-18　匯出聊天記錄與完整備份
+
+- feat 與 test commit 可送回主倉庫。新增 `export.ts`、`export-cli.ts` 與測試；CLI 的 `export`、`backup`、`restore`，daemon 的 `exportTxt`、`exportBackup`、`importBackup`。
+- 還原的放進 `imports/`，可以預覽、撤回；`archive.jsonl` 不動。沒用這些指令的人，存檔、搜尋、匯入照舊。
+- 修正測試：daemon 測試裡「傳的時候不寫檔」在 Windows 上偶爾不過，原因是登入後 daemon 背景寫的檔，不是上傳寫了檔。
+- 驗證：Windows 11、Node 24，用編造的對話與暫存的狀態目錄。沒有登入 LINE。
+
 ## 2026-12-18　網頁傳檔匯入
 
 - feat 與 fix commit 可送回主倉庫。新增 `import-upload.ts` 與測試，daemon 的 `importUploadStart`、`importUploadChunk`、`importUploadCancel`；`importPreview`、`importRun` 可以用 `upload` 取代 `path`。

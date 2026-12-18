@@ -10,6 +10,9 @@
 //   npx tsx cli.ts search <詞...> [--chat <mid>] [--limit N]   搜尋存檔，新到舊
 //   npx tsx cli.ts archive [--chat <mid>] [--since 時間] [--follow | --imported]  存檔原樣輸出，一行一則
 //   npx tsx cli.ts import <檔案> [--yes] …        匯入官方 LINE 匯出的 txt，沒有 --yes 只預覽
+//   npx tsx cli.ts export <chat> <檔案> | --all <資料夾>   匯出成官方格式的 txt（沒有加密）
+//   npx tsx cli.ts backup <chat> <檔案> | --all <檔案>     完整備份 .enilbackup，建議設密碼
+//   npx tsx cli.ts restore <檔案> [--yes]         從完整備份還原，沒有 --yes 只預覽
 //   npx tsx cli.ts login                          沒有快取憑證時觸發 QR 登入
 //   npx tsx cli.ts state
 //
@@ -22,6 +25,7 @@ import { readArchive, unreadableLines } from "./archive.js";
 import { importedLines, missingImports, withImports } from "./imports.js";
 import { expandHome, SOCK } from "./paths.js";
 import { runBroadcast } from "./broadcast.js";
+import { EXPORT_USAGE, runExportCommand } from "./export-cli.js";
 import { ask as askHuman } from "./prompt.js";
 import { archiveFrom, searchArchive } from "./search.js";
 import { openVault } from "./vault.js";
@@ -104,6 +108,7 @@ const USAGE = "用法：\n" +
   "  import-remove | import-restore | import-delete <id>（撤回、放回來、刪掉已撤回的）\n" +
   "  import-edit <id> [--chat mid | --separate] [--me 名字] [--person 名字=mid]… [--yes]（改對應，沒有 --yes 只預覽）\n" +
   "  importedchats        （另外放的聊天室，只能看）\n" +
+  EXPORT_USAGE + "\n" +
   "  squares              （加入的 OpenChat，不在 chats 裡）\n" +
   "  squarechats          （社群裡的聊天室，m 開頭）\n" +
   "  squareread <squareChatMid> [count] [before]（以存檔為主，可往前翻）\n" +
@@ -158,6 +163,20 @@ if (cmd === "broadcast" && !readonlyBlocked) {
       console.error((err as Error).message);
       process.exitCode = 1;
     }
+  }
+}
+
+// 匯出、備份、還原：只有要問密碼或 yes 的時候才需要終端機，參數都給齊了就照常跑。
+const onExport = cmd === "export" || cmd === "backup" || cmd === "restore";
+if (onExport) {
+  try {
+    process.exitCode = await runExportCommand(cmd, rest, ask, (q, hidden) => {
+      if (!process.stdin.isTTY) throw new Error("這一步要有人打密碼或確認，請在終端機裡跑");
+      return askHuman(q, hidden, process.stderr);
+    });
+  } catch (err) {
+    console.error((err as Error).message);
+    process.exitCode = 1;
   }
 }
 
@@ -259,7 +278,7 @@ function importReq(): object | undefined {
   }
 }
 
-const req = (cmd === "broadcast" || onArchive || readonlyBlocked ? undefined : (() => {
+const req = (cmd === "broadcast" || onArchive || onExport || readonlyBlocked ? undefined : (() => {
   switch (cmd) {
     case "import":
     case "import-edit":
@@ -312,7 +331,7 @@ const req = (cmd === "broadcast" || onArchive || readonlyBlocked ? undefined : (
   }
 })());
 
-if (!req && cmd !== "broadcast" && !onArchive && !readonlyBlocked) {
+if (!req && cmd !== "broadcast" && !onArchive && !onExport && !readonlyBlocked) {
   console.error(USAGE);
   process.exitCode = 2;
 }
