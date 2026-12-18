@@ -458,7 +458,7 @@ async function test() {
         assert.equal(cfg(b).old, undefined);
         const after = readFileSync(b.at("archive.jsonl"), "latin1");
         if (outcome === "torn") {
-          assert.match(r.text, /archive\.jsonl：換成新鑰匙 \d+ 筆，1 筆看不懂，原樣留著/);
+          assert.match(r.text, /archive\.jsonl：換成新鑰匙 \d+ 筆，\d+ 筆沒換、原樣留著/);
           assert(after.endsWith("\n" + tail));
         } else assert(!after.includes(`enil1.${keyId(key)}.`), "還有舊鑰匙的行");
         if (outcome === "rotated") assert(!after.endsWith("\n"), "末行被補了換行");
@@ -475,6 +475,13 @@ async function test() {
         assert.deepEqual(view(c), content);
       });
     }
+
+    await check("換鑰匙：截斷的密文和寫到一半的明文都算進原樣留著的筆數", async () => {
+      const b = await opened(true);
+      writeFileSync(b.at("archive.jsonl"), [mine.seal("archive", msg(50)), mine.seal("archive", msg(51)).slice(0, 32), '{"torn":'].join("\n"));
+      const r = await cli(b, ["rotate"], [[/輸入 rotate 繼續/, "rotate"], [/略過請輸入 skip/, "skip"]]);
+      assert.match(r.text, /archive\.jsonl：換成新鑰匙 1 筆，2 筆沒換、原樣留著/);
+    });
 
     await check("沒有設定檔、加密過的行是末行且沒有換行：仍然算加密過，不換新鑰匙、不寫明文", async () => {
       const b = box();
