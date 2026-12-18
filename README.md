@@ -252,9 +252,13 @@ npx tsx vault-cli.ts clean               # 刪掉開啟前留下的明文備份
 npx tsx vault-cli.ts export-key <檔案>   # 用自訂密碼備份鑰匙（daemon 開著也能用）
 npx tsx vault-cli.ts import-key <檔案>   # 換電腦或鑰匙不見時，從備份救回
 npx tsx vault-cli.ts unlock              # 用開機密碼保管時，daemon 啟動後輸入
+npx tsx vault-cli.ts lock                # 清掉 daemon 手上的鑰匙，之後要再 unlock（只有開機密碼保管的有用）
+npx tsx vault-cli.ts move --store <來源> # 換保管方式（keyring、passphrase），存檔不重寫
+npx tsx vault-cli.ts rotate              # 換一把新鑰匙，所有加密過的檔案重寫
+npx tsx vault-cli.ts reset               # 鑰匙找不回來時：舊檔改名保留，再用 enable 重新開始
 ```
 
-要 Node 22.13 以上，除了 `status` 都要在終端機執行。
+要 Node 22.13 以上，除了 `status`、`lock` 都要在終端機執行。
 
 **鑰匙放哪裡**，`enable` 會問，也可以用 `--store` 指定：
 
@@ -288,6 +292,21 @@ npx tsx vault-cli.ts unlock              # 用開機密碼保管時，daemon 啟
 做到一半遇到硬碟滿或檔案被占用時，會說哪些已解回、哪些沒完成，排除原因後再執行一次 `disable`。
 開啟或關閉被中斷時留下的暫存檔可能是明文，`status` 會列出來，再執行一次 `enable` 或重新啟動 daemon 會清掉。
 開關加密的指令與 daemon 不能同時跑，同一個資料夾一次只能有一個。
+
+**換鑰匙（`rotate`）** 會把所有加密過的檔案（含匯入、撤回的批次與提醒）改用新鑰匙重寫。做到一半斷掉時兩把都留著、都讀得到，
+再執行一次會接著做。全部換完後會請你重新匯出金鑰備份，匯出了才刪舊鑰匙；在那之前 `status` 顯示備份已過期。
+舊的備份只打得開換之前留下的檔案副本，拿去匯入現在的資料會說明原因、不改檔案。換鑰匙只保護之後的檔案，別人已經拿走的舊副本救不回來。
+鑰匙放在 `file` 的不能換，先 `move` 到別的保管方式。
+
+**換保管方式（`move`）** 是同一把鑰匙，存檔不重寫，金鑰備份也不用重新匯出。新的存好、讀回來對得上才改設定，改好才刪舊的；中途失敗舊的照樣能用。
+
+**鑰匙找不回來（`reset`）**：有金鑰備份檔和密碼的話用 `import-key`，全部救得回來。真的沒有才用 `reset`：
+鑰匙拿得到、或只是暫時讀不到時不能用，要輸入 `reset` 確認。加密過的檔案（含登入憑證，之後要重新掃 QR）與 `vault.json`
+會改名成 `原名.locked-日期` 留著，不刪任何東西；之後執行 `enable` 用新鑰匙重新開始。
+日後找到備份和密碼，把改名的檔改回原名放進另一個資料夾，用 `ENIL_STATE_DIR` 指到那裡再 `import-key`，就解得開。
+
+**上鎖（`lock`）** 只對開機密碼保管的有用：daemon 會清掉手上的鑰匙並結束，由 systemd 之類重新啟動後停在等待解鎖。
+沒有服務管理員的話它會停下，要自己再啟動。
 
 ## 手機入口
 
