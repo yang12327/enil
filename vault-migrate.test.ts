@@ -63,6 +63,11 @@ if (op) {
   else if (op === "delete") (await import("./archive.js")).deleteBatch(process.argv[3]);
   else if (op === "rotate" && !readVault()!.old && readVault()!.drop?.some((d: any) => d.from === "rotate")) out = await m.dropPending(); // 跟指令一樣：上次換好了，只差刪舊的
   else if (op === "blocked") out = await m.resetBlocked();
+  else if (op === "append") { // daemon 收到新訊息時的寫法
+    const failed = await openVault({ passphrase: pass, remember: false }); // daemon 啟動時一定先做
+    if (failed) throw failed;
+    out = (await import("./archive.js")).appendArchive(JSON.parse(process.argv[3]));
+  }
   else if (op === "remember") out = await openVault({ passphrase: PASS, remember: true });
   else if (op === "dump") { // 用 enil 自己的讀法把每個檔解開：開機密碼保管的鑰匙只在 vault.json 裡，測試這邊拿不到
     const failed = await openVault({ passphrase: pass, remember: false });
@@ -195,8 +200,7 @@ async function test() {
     try { await body(); console.log("過　", name); } catch (err) { failed.push(name); console.log("沒過", name, "\n", (err as Error).stack?.slice(0, 2500)); }
   }
 
-  /** 從第一次改檔案開始，每一步各強制結束一次，確認中斷時內容都在、重跑後完成。 */
-  /** 第 1、2、3……步各強制結束一次，直到有一次沒被中斷。attempt 回傳有沒有被中斷，after 檢查並重跑。 */
+  /** 從第一次改檔案開始，第 1、2、3……步各強制結束一次，直到有一次沒被中斷。attempt 回傳有沒有被中斷，after 檢查並重跑。 */
   async function eachStep(make: () => Box, attempt: (b: Box, at: number) => Promise<boolean>, after: (b: Box, killed: boolean, at: number) => Promise<void>, min = 3) {
     let at = 0;
     for (let killed = true; killed;) {
@@ -431,21 +435,55 @@ async function test() {
       assert.deepEqual([cfg(b).drop, ringHas(b, "t")], [undefined, false]);
     });
 
-    await check("換完後殘缺的末行：原樣留著、計數；真的匯出新備份，在沒有設定的資料夾匯回解得開", async () => {
-      const b = await opened(true);
-      fs.appendFileSync(b.at("archive.jsonl"), "\n" + mine.seal("archive", msg(20)).slice(0, 80)); // 斷電留下的末行，沒有換行
-      const content = view(b);
-      const file = join(root, `殘行-${count}.enilkey`);
-      const r = await cli(b, ["rotate"], [[/輸入 rotate 繼續/, "rotate"], [/略過請輸入 skip/, file], [/新密碼/, PASS], [/再輸入一次/, PASS]]);
-      assert.equal(r.code, 0, r.text);
-      assert.match(r.text, /archive\.jsonl：換成新鑰匙 \d+ 筆，1 筆看不懂，原樣留著/);
-      assert.deepEqual(view(b), content);
-      const c = copy(b);
-      rmSync(c.at("vault.json"));
-      writeFileSync(`${c.dir}.ring`, "{}");
-      const back = await cli(c, ["import-key", file, "--store", "keyring"], [[/備份檔的密碼/, PASS]]);
-      assert.equal(back.code, 0, back.text);
-      assert.deepEqual(view(c), content);
+    // 末行沒有換行：只看格式決定是不是殘行。25、80 字是斷掉的；83 字與整行格式完整，要照常核對
+    for (const [name, cut, outcome] of [["25 字", 25, "torn"], ["80 字", 80, "torn"], ["83 字", 83, "blocked"], ["完整無換行", undefined, "rotated"]] as const) {
+      await check(`換鑰匙時末行沒有換行（${name}）：殘的原樣留著、完整的照常換或擋住；續寫一則後新備份在沒有設定的資料夾匯回解得開`, async () => {
+        const b = await opened(true);
+        const tail = mine.seal("archive", msg(20)).slice(0, cut);
+        const body = readFileSync(b.at("archive.jsonl"), "latin1");
+        fs.appendFileSync(b.at("archive.jsonl"), "\n" + tail); // 斷電留下的末行，沒有換行
+        const file = join(root, `末行-${count}.enilkey`);
+        const answers: [RegExp, string][] = [[/輸入 rotate 繼續/, "rotate"], [/略過請輸入 skip/, file], [/新密碼/, PASS], [/再輸入一次/, PASS]];
+        let r = await cli(b, ["rotate"], outcome === "blocked" ? answers.slice(0, 1) : answers);
+        if (outcome === "blocked") {
+          assert.equal(r.code, 1, r.text);
+          assert.match(r.text, /1 行看起來完整，舊鑰匙卻解不開/);
+          assert(cfg(b).old && ringHas(b, "t"));
+          writeFileSync(b.at("archive.jsonl"), body, "latin1"); // 人照說明把那行移走
+          r = await cli(b, ["rotate"], answers.slice(1));
+        }
+        assert.equal(r.code, 0, r.text);
+        assert.equal(cfg(b).old, undefined);
+        const after = readFileSync(b.at("archive.jsonl"), "latin1");
+        if (outcome === "torn") {
+          assert.match(r.text, /archive\.jsonl：換成新鑰匙 \d+ 筆，1 筆看不懂，原樣留著/);
+          assert(after.endsWith("\n" + tail));
+        } else assert(!after.includes(`enil1.${keyId(key)}.`), "還有舊鑰匙的行");
+        if (outcome === "rotated") assert(!after.endsWith("\n"), "末行被補了換行");
+        // 續寫一則：沒有換行的末行要先補換行，不能黏在一起
+        assert.equal((await run(b, "append", {}, [msg(21)])).code, 0);
+        const content = view(b);
+        assert.equal(content.files[0].filter((x) => x.includes(`"id":"21"`)).length, 1);
+        if (outcome === "rotated") assert.equal(content.files[0].filter((x) => x.includes(`"id":"20"`)).length, 1);
+        const c = copy(b);
+        rmSync(c.at("vault.json"));
+        writeFileSync(`${c.dir}.ring`, "{}");
+        const back = await cli(c, ["import-key", file, "--store", "keyring"], [[/備份檔的密碼/, PASS]]);
+        assert.equal(back.code, 0, back.text);
+        assert.deepEqual(view(c), content);
+      });
+    }
+
+    await check("沒有設定檔、加密過的行是末行且沒有換行：仍然算加密過，不換新鑰匙、不寫明文", async () => {
+      const b = box();
+      rmSync(b.at("vault.json"), { force: true });
+      writeFileSync(b.at("archive.jsonl"), msg(1) + "\n" + mine.seal("archive", msg(2)));
+      const before = snapshot(b);
+      assert.match((await run(b, "on")).text, /import-key/);
+      const w = await run(b, "append", {}, [msg(3)]);
+      assert.notEqual(w.code, 0, w.text);
+      assert.match((await cli(b, ["status"])).text, /有加密過的資料/);
+      assert.deepEqual(snapshot(b), before);
     });
 
     await check("看起來完整、舊鑰匙卻解不開的行：說清楚並擋住收尾，舊鑰匙留著", async () => {
@@ -571,6 +609,42 @@ async function test() {
         assert(readdirSync(dirname(b.at(f))).some((n) => n.startsWith(`${basename(f)}.locked-`)), `${f} 沒有留下`);
       }
     });
+
+    // 確認過的清單先存起來：中斷後重跑只續這次的，不重問；做完清掉，只剩 locked 檔的不再准 reset
+    for (const kind of ["只缺舊鑰匙", "沒有設定"] as const) {
+      await check(`重新開始（${kind}）：每一步中斷後重跑只續確認過的檔，做完清掉進度；歷史的 locked 檔不放行`, async () => {
+        const t = await opened(true);
+        if (kind === "只缺舊鑰匙") {
+          assert.equal((await cli(t, ["rotate"], [[/輸入 rotate 繼續/, "rotate"]], { ENIL_TEST_FAIL: "writeFileSync catchup.json.tmp" })).code, 1);
+          const ring = JSON.parse(readFileSync(`${t.dir}.ring`, "utf8"));
+          delete ring.t;
+          writeFileSync(`${t.dir}.ring`, JSON.stringify(ring));
+        } else {
+          rmSync(t.at("vault.json"));
+          writeFileSync(`${t.dir}.ring`, "{}");
+        }
+        const before = Object.values(snapshot(t)).sort();
+        let killedAfterSave = false;
+        await eachStep(() => copy(t), async (b, at) => (await cli(b, ["reset"], [[/輸入 reset 繼續/, "reset"]], { ENIL_TEST_KILL_AT: String(at) })).code !== 0, async (b, killed) => {
+          if (killed) {
+            const pending = existsSync(b.at("reset.json"));
+            killedAfterSave ||= pending;
+            const again = await cli(b, ["reset"], pending ? [] : [[/輸入 reset 繼續/, "reset"]]);
+            assert.equal(again.code, 0, again.text);
+            if (pending) assert.match(again.text, /上次確認過的 reset 沒做完/);
+          }
+          assert(!existsSync(b.at("reset.json")), "進度沒清掉");
+          const names = all(b).map((f) => basename(f));
+          assert.deepEqual(names.filter((n) => /\.locked-[\d-]+-\d+$/.test(n) && !/\.locked-\d{4}-\d\d-\d\d$/.test(n)), [], "同一個檔改名兩次");
+          assert.deepEqual(Object.values(snapshot(b)).sort(), before, "內容不一樣");
+          for (const f of FILES) assert(!existsSync(b.at(f)), `${f} 沒改名`);
+          const later = await cli(b, ["reset"]);
+          assert.equal(later.code, 1, later.text);
+          assert.match(later.text, /沒有加密過的資料，不用 reset/);
+        });
+        assert(killedAfterSave, "沒有測到存了進度之後的中斷");
+      });
+    }
 
     await check("跨指令中斷：換鑰匙中斷後，換保管方式與 reset 擋住，重跑做完；換保管方式中斷後，換鑰匙照常做完", async () => {
       await killEverywhere(() => copy(ready), "rotate", (b) => assert.equal(needs(b, keyId(key)), 0), async (b) => {
