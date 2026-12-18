@@ -493,6 +493,18 @@ async function test() {
       });
     }
 
+    await check("設定已關閉、存檔卻有別把鑰匙的密文：不叫人刪正式檔，原檔不動", async () => {
+      const b = box(true); // on=false，存檔混著明文、自己的密文與別把鑰匙的
+      const before = snapshot(b);
+      const r = await cli(b, ["disable"], [[/輸入 disable 繼續/, "disable"]]);
+      assert.equal(r.code, 1, r.text);
+      assert.match(r.text, /設定已關閉，但以下資料還沒解回/);
+      assert.match(r.text, /archive\.jsonl：有 \d+ 行解不開（第 /);
+      assert.match(r.text, /放進另一個[\s\S]*import-key/);
+      assert.doesNotMatch(r.text, /可以自己刪掉|舊版也讀得到/);
+      assert.deepEqual(snapshot(b), before);
+    });
+
     await check("關閉後清 state.enc 失敗：說已關閉、清理沒完成", async () => {
       const b = await opened();
       const r = await cli(b, ["disable"], [[/輸入 disable 繼續/, "disable"]], { ENIL_TEST_FAIL: "rmSync state.enc" });
