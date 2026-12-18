@@ -134,7 +134,8 @@ case "$1" in
     systemctl disable --now enil
     in_repo ".github/linux/vault.exp import-passphrase $H/backup.enilkey"
     jq -e '.store == "passphrase"' $STATE/vault.json >/dev/null
-    in_repo "setsid nohup npx tsx daemon.ts > $H/daemon.log 2>&1 < /dev/null &"
+    # 經 SSH 時背景程序會讓連線一直不結束，所以交給 systemd 另外跑
+    systemd-run --quiet --uid=$U --setenv=HOME=$H --setenv=LANG=C.UTF-8 -p WorkingDirectory=$REPO /usr/local/bin/npx tsx daemon.ts
     wait_for need-passphrase 60
     in_repo ".github/linux/vault.exp unlock"
     wait_for ok ;;
