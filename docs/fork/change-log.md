@@ -2,6 +2,13 @@
 
 新的放上面。
 
+## 2026-12-18　換鑰匙、換保管方式、上鎖、重新開始
+
+- 程式 commit 可送回主倉庫。`vault-cli.ts` 多 `rotate`、`move --store`、`lock`、`reset`；daemon 多 `lock`（遠端不能用）。
+- 沒開加密、只用 enable／disable 的人沒有變化。`vault.json` 多三個可省略的欄位：`old`、`retired`、`drop`。
+- `reset` 只把加密過的檔與 `vault.json` 改名保留，之後由人執行 `enable`；`lock` 讓 daemon 清掉鑰匙後結束，由 systemd 重開。
+- 驗證：Windows 11、Node 24 的自動測試，換鑰匙每一步（32 步）都強制結束過再重跑，換保管方式與重新開始也中斷過；三個平台的 CI。沒有登入 LINE，沒有碰真的保管處。
+
 ## 2026-12-18　網頁傳檔匯入
 
 - feat 與 fix commit 可送回主倉庫。新增 `import-upload.ts` 與測試，daemon 的 `importUploadStart`、`importUploadChunk`、`importUploadCancel`；`importPreview`、`importRun` 可以用 `upload` 取代 `path`。
