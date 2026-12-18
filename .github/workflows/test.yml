@@ -23,7 +23,8 @@ jobs:
       fail-fast: false # 一個平台壞了，另外兩個的結果照樣要看得到
       matrix:
         # macOS 用 Intel 機器：GitHub 的 ARM 機器（macos-latest）容量不足，排隊 15 分鐘就被取消
-        os: [windows-latest, macos-26-intel, ubuntu-latest]
+        # Linux 三個版本：systemd 259（26.04）、255（24.04）、249（22.04），vault 的建議與 --store systemd 的說明各不同
+        os: [windows-latest, macos-26-intel, ubuntu-latest, ubuntu-26.04, ubuntu-22.04]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -33,6 +34,19 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
+      - name: systemd 249：印出版本，--store systemd 要說太舊並停住
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          systemctl --version | head -1
+          systemctl --version | head -1 | grep -qx 'systemd 249 .*' || { echo "::error::不是 systemd 249"; exit 1; }
+          sudo apt-get install -y -q --no-install-recommends expect >/dev/null
+          export ENIL_STATE_DIR=$RUNNER_TEMP/enil-249
+          set +e; out=$(.github/linux/vault.exp enable-systemd-refused 2>&1); code=$?; set -e
+          echo "$out"
+          [ $code = 1 ] || { echo "::error::應該停住（exit 1），實際 $code"; exit 1; }
+          echo "$out" | grep -q '這台的 systemd 是 249' || { echo "::error::沒說是 249"; exit 1; }
+          echo "$out" | grep -q 'systemd 249 太舊' || { echo "::error::沒說太舊"; exit 1; }
+          [ ! -e "$ENIL_STATE_DIR/vault.json" ] || { echo "::error::被拒絕卻建了 vault.json"; exit 1; }
       - name: 跑全部 *.test.ts
         shell: bash
         run: |
@@ -42,6 +56,74 @@ jobs:
             npx tsx "$t" || failed+=("$t")
           done
           if (( ${#failed[@]} )); then echo "::error::沒過：${failed[*]}"; exit 1; fi
+
+  headless:
+    name: 沒有桌面的 Linux（${{ matrix.image }}，${{ matrix.kind }}）
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: "ubuntu:26.04", kind: user }      # systemd 259：user service ＋ linger
+          - { image: "debian:trixie", kind: user }     # systemd 257
+          - { image: "debian:trixie", kind: plain }    # 沒有 systemd、沒有 D-Bus：開機密碼
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: .github/linux/container.sh "${{ matrix.image }}" ${{ matrix.kind }}
+
+  # runner 本身就是開著 systemd、沒有桌面的 Linux：不經容器再跑一次（不能重開機）
+  host:
+    name: 沒有桌面的 Linux（${{ matrix.os }} 主機，${{ matrix.steps }}）
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-26.04, steps: "user-setup user-not-ready" }
+          - { os: ubuntu-24.04, steps: system-setup }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: .github/linux/host.sh ${{ matrix.steps }}
+
+  # 系統服務的鑰匙（LoadCredentialEncrypted）在容器裡交不進去（systemd 掛不了 /run/credentials），所以用 VM
+  vm:
+    name: 沒有桌面的 Linux（VM，${{ matrix.flow }}，真的重開機）
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        flow: [user, system] # user：26.04 模擬 TPM、換 TPM；system：24.04 系統服務
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm swtpm-tools cloud-image-utils
+          sudo chmod 666 /dev/kvm
+      - run: .github/linux/vm.sh ${{ matrix.flow }}
 
   tui:
     name: TUI（${{ matrix.os }}）

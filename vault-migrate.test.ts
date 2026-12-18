@@ -5,7 +5,7 @@
 import fs from "node:fs";
 import { registerHooks, syncBuiltinESMExports } from "node:module";
 import assert from "node:assert";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
@@ -1131,19 +1131,115 @@ async function test() {
       for (const f of FILES) assert.equal(readFileSync(b.at(f), "base64"), before[b.at(f)], f);
     });
 
-    await check("沒有桌面的 Linux：說明還沒支援並停住", async () => {
+    // 真的 systemd：只有 systemd 256 以上、服務有開的 Linux 會走到開啟那條（CI 的 ubuntu-26.04），其餘的要講清楚並停住。
+    await check("systemd：夠新就交給它保管，不夠就說明並停住", async () => {
       const b = box();
       const before = snapshot(b);
+      const host = (await import("./vault-store.js")).probeHost();
+      if ((host.systemd ?? 0) >= 256 && host.userCreds) {
+        const on = await cli(b, ["enable", "--store", "systemd"], [[/輸入 enable 繼續/, "enable"], [/略過請輸入 skip/, "skip"]]);
+        assert.equal(on.code, 0, on.text);
+        assert.equal(cfg(b).store, "systemd");
+        assert.ok(existsSync(b.at(`key-${cfg(b).id}.cred`)));
+        const off = await cli(b, ["disable"], [[/輸入 disable 繼續/, "disable"]]);
+        assert.equal(off.code, 0, off.text);
+        for (const f of FILES) assert.equal(readFileSync(b.at(f), "base64"), before[b.at(f)], f);
+        return;
+      }
       const r = await cli(b, ["enable", "--store", "systemd"]);
       assert.equal(r.code, 1);
-      assert.match(r.text, /還沒有完整支援/);
-      if (process.platform === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
-        const auto = await cli(b, ["enable"]);
-        assert.equal(auto.code, 1);
-        assert.match(auto.text, /還沒有完整支援.*\n.*--store passphrase/);
-      }
+      assert.match(r.text, process.platform === "linux" ? /鑰匙不能放在 systemd。沒有更動任何檔案。\n.*passphrase/s : /只有 Linux 有/);
       assert.deepEqual(snapshot(b), before);
     });
+
+    // 假的 systemctl 報版本，其他都是這台真的狀況。只在 Linux 跑。
+    if (process.platform === "linux") {
+      const bin = mkdtempSync(join(tmpdir(), "enil-fake-systemctl-"));
+      const as = (v: number) => { writeFileSync(join(bin, "systemctl"), `#!/bin/sh\necho "systemd ${v} (假的)"\n`, { mode: 0o755 }); return { PATH: `${bin}:${process.env.PATH}`, ENIL_KEY_FILE: "", CREDENTIALS_DIRECTORY: "" }; };
+      const steps = [/1\. 準備鑰匙.*\n.*set -o noclobber.*head -c 32.*> \/dev\/shm\/enil-key\)/, /2\. 開啟加密.*\n.*enable --store file/, /3\. .*交給 systemd.*\n.*sudo systemd-creds encrypt --name=enil-key/, /4\. 停掉原本的 user service.*\n.*disable --now enil/, /5\. 安裝系統服務.*\n.*enil-system\.service \| sudo tee \/etc\/systemd\/system\/enil\.service/, /6\. 啟用.*\n.*sudo systemctl enable --now enil/];
+      const inOrder = (text: string, from = 0) => { let at = -1; for (const s of steps.slice(from)) { const m = s.exec(text); assert.ok(m && m.index > at, `步驟順序不對：${s}\n${text}`); at = m!.index; } };
+
+      await check("systemd 255：--store systemd 與沒有鑰匙檔的 --store file 都印出 sudo 步驟並停住", async () => {
+        const b = box();
+        const before = snapshot(b);
+        const sd = await cli(b, ["enable", "--store", "systemd"], [], as(255));
+        assert.equal(sd.code, 1);
+        assert.match(sd.text, /systemd 是 255，一般使用者要 256 以上/);
+        inOrder(sd.text);
+        const file = await cli(b, ["enable", "--store", "file"], [], as(252));
+        assert.equal(file.code, 1);
+        assert.match(file.text, /還沒有鑰匙檔，沒有更動任何檔案/);
+        inOrder(file.text);
+        assert.doesNotMatch(sd.text + file.text, /輸入 enable 繼續/); // 還沒問就停
+        assert.deepEqual(snapshot(b), before);
+      });
+
+      // 開啟成功後印的交付指令要用實際的鑰匙檔：教學暫存檔才叫人刪，自訂的不刪
+      const enableWith = async (key: string) => {
+        const b = box();
+        writeFileSync(key, Buffer.alloc(32, 7).toString("base64") + "\n", { mode: 0o600, flag: "wx" }); // 已經有就失敗，不覆寫
+        try {
+          const on = await cli(b, ["enable", "--store", "file"], [[/輸入 enable 繼續/, "enable"], [/略過請輸入 skip/, "skip"]], { ...as(255), ENIL_KEY_FILE: key });
+          assert.equal(on.code, 0, on.text);
+          assert.equal(cfg(b).store, "file");
+          inOrder(on.text, 2);
+          assert.doesNotMatch(on.text, /1\. 準備鑰匙/);
+          const deliver = /3\. .*\n(.*)/.exec(on.text)![1];
+          // 交給真的 sh 解析：sudo 換成印出參數的函式，來源要是一個參數、而且等於原路徑
+          const run = deliver.slice(deliver.indexOf("sudo systemd-creds")).replace(/ && rm .*$/, "");
+          const args = execFileSync("sh", ["-c", `sudo() { printf '%s\\0' "$@"; }; ${run}`], { encoding: "utf8" }).split("\0").slice(0, -1);
+          assert.deepEqual(args, ["systemd-creds", "encrypt", "--name=enil-key", key, "/etc/credstore.encrypted/enil-key"], deliver);
+          return { b, deliver };
+        } finally { rmSync(key, { force: true }); }
+      };
+      await check("systemd 255：用教學的暫存鑰匙檔開啟，交付這個檔後刪掉", async () => {
+        if (existsSync("/dev/shm/enil-key")) throw new Error("/dev/shm/enil-key 已經存在，不覆寫，這項沒跑");
+        const { deliver } = await enableWith("/dev/shm/enil-key");
+        assert.match(deliver, /&& rm \/dev\/shm\/enil-key$/);
+      });
+      for (const [what, name] of [["含空格", "enil test key"], ["含單引號", "enil's key"]]) {
+        await check(`systemd 255：自訂鑰匙檔的路徑${what}，交付指令還是同一個參數`, async () => {
+          const { deliver } = await enableWith(join("/dev/shm", `${name}-${process.pid}`));
+          assert.doesNotMatch(deliver, /rm /);
+        });
+      }
+      await check("systemd 255：用自訂的鑰匙檔開啟，交付那個檔、不叫人刪；之後 move、import-key 到 systemd 不給六步", async () => {
+        const key = join("/dev/shm", `enil-test-key-${process.pid}`);
+        const { b, deliver } = await enableWith(key);
+        assert.doesNotMatch(deliver, /rm /);
+        assert.doesNotMatch(deliver, /\/dev\/shm\/enil-key\b/);
+        const before = snapshot(b);
+        for (const args of [["move", "--store", "systemd"], ["import-key", join(b.dir, "沒有這個.enilkey"), "--store", "systemd"]]) {
+          const r = await cli(b, args, [], as(255));
+          assert.equal(r.code, 1, r.text);
+          assert.match(r.text, /systemd 是 255.*\n這裡可以改用 --store passphrase/);
+          assert.doesNotMatch(r.text, /準備鑰匙|開啟加密（/);
+        }
+        assert.deepEqual(snapshot(b), before);
+      });
+      await check("ENIL_KEY_FILE 指到不存在的檔：先報錯，不問確認、不教重建", async () => {
+        const b = box();
+        const before = snapshot(b);
+        const r = await cli(b, ["enable", "--store", "file"], [], { ...as(255), ENIL_KEY_FILE: join(b.dir, "不存在的鑰匙") });
+        assert.equal(r.code, 1);
+        assert.match(r.text, /ENIL_KEY_FILE 指到的檔不存在/);
+        assert.doesNotMatch(r.text, /輸入 enable 繼續|準備鑰匙/);
+        assert.deepEqual(snapshot(b), before);
+      });
+
+      if (!existsSync("/run/systemd/io.systemd.Credentials")) {
+        await check("systemd 259 但加解密服務沒開：說服務沒開，不說版本太舊", async () => {
+          const b = box();
+          const before = snapshot(b);
+          const r = await cli(b, ["enable", "--store", "systemd"], [], as(259));
+          assert.equal(r.code, 1);
+          assert.match(r.text, /systemd 259 夠新，但它的加解密服務沒有開/);
+          assert.doesNotMatch(r.text, /太舊|255/);
+          assert.deepEqual(snapshot(b), before);
+        });
+      }
+      rmSync(bin, { recursive: true, force: true });
+    }
   } finally {
     rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }

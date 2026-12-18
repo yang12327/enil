@@ -2,8 +2,18 @@
 
 新的放上面。
 
+## 2026-12-18　沒有桌面的 Linux
+
+- 程式 commit 可送回主倉庫（`.github/` 底下的不送）。`vault-cli.ts` 的 `enable`、`move`、`import-key` 接受 `--store systemd`；新增 `enil-system.service`；README 加完整步驟（含 linger）。
+- 有桌面、Windows、macOS、沒開加密的人沒有變化；原本 `--store systemd` 一律停住，現在 systemd 夠新才放行，不夠一樣停住並說明。
+- 驗證：GitHub Actions 上的 Ubuntu 26.04／24.04／22.04、Debian 13 容器、沒有 systemd 的容器，以及有模擬 TPM 的 VM（真的重開機、換 TPM 後用備份救回）。沒有登入 LINE，資料都是假的。
+- 審查後修正：250～255 依序印出 sudo 步驟並停住；保留真實 systemd 版本；選單依平台列；系統服務補 RuntimeDirectory 與 TPM 說明；README 分開兩條路的救回步驟；驗收腳本比對 boot_id、loginctl 失敗直接失敗、249 斷言訊息；系統服務換 TPM 後的救回也在 VM 跑過。
+- 第二輪複審後修正：自訂鑰匙檔路徑含空格或單引號時，交付指令仍是一個參數；已有設定的補轉不印第一次的教學。
+- 複審後修正：交付指令用實際的鑰匙檔、只有教學暫存檔才叫人刪，第 1 步不覆寫；六步只給第一次 enable，import-key／move 只提示 passphrase；不存在的 ENIL_KEY_FILE 在確認前報錯；文件改成 daemon 沒啟動、systemd 會一直重試，先 disable --now。
+
 ## 2026-12-18　網頁匯出金鑰備份
 
+- 審查與 QA 後合進 develop（#17，cbd3862）：確認時直接比對截止時間；回報順序顛倒時留較新的備份日期。
 - 程式 commit 可送回主倉庫。daemon 的 `export-key` 多 `download: true`（回內容與確認編號），新請求 `export-key-confirm`；兩者都只能在這台電腦用。原本寫檔的用法不變。
 
 ## 2026-12-18　換鑰匙、換保管方式、上鎖、重新開始

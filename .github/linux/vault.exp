@@ -1,0 +1,64 @@
+#!/usr/bin/expect -f
+# 只屬於這個 fork：替 CI 回答 vault-cli.ts 的提問（它要求在終端機執行）。
+# 密碼都是測試用的假值，跟任何真資料無關。用法：vault.exp <模式> [備份檔]
+set timeout 180
+set mode [lindex $argv 0]
+set backup [lindex $argv 1]
+set pass "ci-fake-backup-passphrase-0001"
+set boot "ci-fake-boot-passphrase-0002"
+proc newpass {p} {
+  expect "新密碼"
+  send "$p\r"
+  expect "再輸入一次"
+  send "$p\r"
+}
+proc finish {} {
+  expect {
+    "按 Enter 繼續" { send "\r"; exp_continue }
+    eof
+  }
+  lassign [wait] pid id os code
+  exit $code
+}
+switch $mode {
+  enable-systemd - enable-file - enable-passphrase {
+    spawn npx tsx vault-cli.ts enable --store [string range $mode 7 end]
+    expect "輸入 enable 繼續"
+    send "enable\r"
+    if {$mode eq "enable-passphrase"} { newpass $boot }
+    expect "略過請輸入 skip"
+    send "$backup\r"
+    newpass $pass
+    finish
+  }
+  enable-systemd-refused {
+    spawn npx tsx vault-cli.ts enable --store systemd
+    finish
+  }
+  unlock {
+    spawn npx tsx vault-cli.ts unlock
+    expect "開機密碼："
+    send "$boot\r"
+    finish
+  }
+  import-systemd {
+    spawn npx tsx vault-cli.ts import-key $backup --store systemd
+    expect "備份檔的密碼："
+    send "$pass\r"
+    finish
+  }
+  import-passphrase {
+    spawn npx tsx vault-cli.ts import-key $backup --store passphrase
+    expect "備份檔的密碼："
+    send "$pass\r"
+    # 原本的鑰匙拿不到時會先說明，按 Enter 才問新的開機密碼
+    expect {
+      "按 Enter 繼續" { send "\r"; exp_continue }
+      "新密碼" { send "$boot\r" }
+    }
+    expect "再輸入一次"
+    send "$boot\r"
+    finish
+  }
+  default { puts "不認得的模式：$mode"; exit 2 }
+}
