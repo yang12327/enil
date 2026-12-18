@@ -693,6 +693,15 @@ async function test() {
       assert.match(r.text, /原名又出現了新的檔[\s\S]*沒有更動任何檔案/);
       assert.deepEqual(snapshot(a), before);
 
+      // 已經改好的新名被換掉（例如從副本還原錯版本）：不能當成保存好了
+      const d = await stopped(lost, 1);
+      writeFileSync(all(d).find((f) => /\.locked-/.test(f))!, msg(41) + "\n");
+      const before3 = snapshot(d);
+      const r3 = await cli(d, ["reset"]);
+      assert.equal(r3.code, 1, r3.text);
+      assert.match(r3.text, /改名後的 \S+ 換過內容[\s\S]*沒有更動任何檔案/);
+      assert.deepEqual(snapshot(d), before3);
+
       const c = await stopped(lost, 0);
       writeFileSync(c.at("storage.json"), JSON.stringify({ refreshToken: "確認後才放進來的假憑證" }));
       const before2 = snapshot(c);
