@@ -99,13 +99,17 @@
   不然舊備份打不開。`vault.json` 走同一個 `checkWrapped()`。
 - 匯入用新的 id 存鑰匙，不蓋掉也不刪保管處原有的。不用輸入密碼就拿得到鑰匙時不匯入。備份的 `vault` 只用來辨認，不拿來比對。
 - 用開機密碼保管的那台可以匯入（忘記密碼時要靠它救回），但會換掉舊的開機密碼。畫面先說明，按 Enter 才繼續。
-- 資料和 `vault.json` 只要出現不同的鑰匙編號就不匯入。D4 的 `rotate` 做到一半會同時有兩把，那時要另外處理。
+- 資料和 `vault.json` 只要出現不同的鑰匙編號就不匯入。`rotate` 做到一半時兩把都在，所以那時 `import-key` 會停住；先把 `rotate` 做完。
+  換掉的編號記在 `retired`，舊備份拿來時才能說「這是換鑰匙之前的」。
 - 改 `vault.json` 一律用 `withVaultLock()`，在鎖裡重讀再改。借 `node:sqlite` 的檔案鎖，程式中斷會自動放開。
   daemon 的 socket 不能當寫入鎖：匯出時 daemon 可以開著，而且 Unix 上清掉舊 socket 的那一刻有空檔。
 - 產生的密碼只在輸出是終端機時才有，顯示前先確認。PowerShell 的 `Start-Transcript` 這類錄下畫面的工具偵測不到。
 - 會改檔案的指令都占住 daemon 的 socket（`withoutDaemon()`）。
-- D4 分三個 PR：一、讀寫與解鎖（已做）；二、開啟、關閉、狀態、清理與遷移（已做）；三、換鑰匙、換保管處、上鎖、重設。
-  第三個合進去之前，`status`、README 與錯誤訊息不能提到那幾個指令，`vault-migrate.test.ts` 有檢查。
+- D4 分三個 PR：一、讀寫與解鎖；二、開啟、關閉、狀態、清理與遷移；三、換鑰匙、換保管處、上鎖、重設（都已做）。
+- `vault.json` 新欄位：`old`（換鑰匙還沒做完時舊的那把）、`retired`、`drop`（保管處裡等著刪的舊鑰匙）。沒用到這幾個指令的不會出現。
+- `move` 不提供 `file`（鑰匙檔由外面給，enil 寫不了）與 `systemd`（D4L）。`rotate` 不提供 `file`：要先 `move` 走。
+- `reset` 只改名、不建新鑰匙，之後由人執行 `enable`。規劃書寫的是「新鑰匙重新開始」，拆成兩步是為了重用 `enable` 的確認與備份流程。
+- `lock` 只對 `passphrase` 有用；daemon 清掉鑰匙後 `exit(1)`，靠 systemd 重開。Windows 沒有服務管理員時它就停了。
 - `enable` 不提供 systemd（不管哪一版），沒有桌面的 Linux 沒指定 `--store` 就停住。D4L 做完要改 `vault-cli.ts` 的 `notReady`。
 - 匯入的批次也留明文備份（規劃第 2 節共用規則 0）。只比訊息行，撤回的到 removed/ 找。使用者真正刪掉一批時，它的備份要一起刪，等 #11 合併時接上。
 - 中斷留下的暫存檔只認自己取的名字（`vault-migrate.ts` 的 `OWN_TMP`、`IMPORT_TMP`），完全相符才刪。

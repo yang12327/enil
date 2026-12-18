@@ -4,9 +4,9 @@
 // 該有鑰匙卻沒有：兩個都丟 VaultError。絕不退回明文，也不能當成「沒有資料」。
 import { chmodSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { backupState, exportKey, scanSealed } from "./vault-backup.js";
-import { keyId, vaultOf, type Purpose, type Vault } from "./vault-format.js";
-import { inMemory, loadKey, readVault, VaultError, type VaultConfig } from "./vault-store.js";
+import { anySealed, backupState, exportKey, scanSealed, stillNeeded } from "./vault-backup.js";
+import { keyId, vaultOf, vaultsOf, type Purpose, type Vault } from "./vault-format.js";
+import { inMemory, loadKey, oldOf, readVault, VaultError, type VaultConfig } from "./vault-store.js";
 
 let cfg: VaultConfig | undefined;
 let vault: Vault | undefined;
@@ -30,10 +30,11 @@ const noConfig = () => new VaultError("missing", "這裡有加密過的資料，
 
 /** 沒開加密時，是不是還有加密過的內容。 */
 function stillSealed(now: VaultConfig | undefined): boolean {
-  const { kids, unread } = scanSealed();
+  const scan = scanSealed();
+  const { unread } = scan;
   // 開過加密的：可能還有沒解回來的，等讀得到再說
   if (now && unread.size) throw new VaultError("locked", `不確定還有沒有加密過的資料，有檔案讀不了：${[...unread.values()][0].message}`);
-  if (kids.size) return true;
+  if (anySealed(scan)) return true;
   // 沒開過的：別的檔案照常用，只有讀不了的那個先不寫
   unsure = new Set(unread.keys());
   return false;
@@ -44,6 +45,7 @@ function stillSealed(now: VaultConfig | undefined): boolean {
  * passphrase：store 是 passphrase 時由人輸入的。remember：解開後放一份在記憶體檔案，程式重開不用再輸入，重開機就沒了。
  */
 export async function openVault({ passphrase, remember = true }: { passphrase?: string; remember?: boolean } = {}): Promise<VaultError | undefined> {
+  if (shut) return why;
   if (vault && passphrase === undefined) return undefined;
   try {
     const now = readVault();
@@ -59,11 +61,28 @@ export async function openVault({ passphrase, remember = true }: { passphrase?: 
       why ??= new VaultError("locked", "還在向保管處拿鑰匙");
       since ??= Date.now();
     }
-    const got = passphrase === undefined && now.store === "passphrase" ? recall(now) ?? await loadKey(now) : await loadKey(now, { passphrase });
-    if (passphrase !== undefined) keepInMemory(now, remember ? got : undefined);
+    const fetch = async (c: VaultConfig) => passphrase === undefined && c.store === "passphrase" ? recall(now, c.kid) ?? await loadKey(c) : await loadKey(c, { passphrase });
+    const got = await fetch(now);
+    const oldCfg = oldOf(now); // 換鑰匙還沒做完
+    let old: Buffer | undefined;
+    if (oldCfg) {
+      try {
+        old = await fetch(oldCfg);
+      } catch (err) {
+        // 舊的確定拿不到、也沒有資料要靠它：用新的就夠了。暫時讀不到的要等，不能當成不需要
+        const left = stillNeeded(oldCfg.kid);
+        if (!(err instanceof VaultError) || err.code === "locked" || left !== 0) {
+          const many = left === undefined ? "有檔案讀不了，不確定還有沒有資料" : `還有 ${left} 筆`;
+          throw new VaultError(err instanceof VaultError ? err.code : "locked", `換鑰匙還沒做完，${many}要靠舊鑰匙（${oldCfg.kid}），舊鑰匙拿不到：${(err as Error).message}。` +
+            "新鑰匙加密的資料只要舊鑰匙回來就讀得到；確定找不回來的話，有換鑰匙之前的金鑰備份可以救回舊的那幾筆，沒有就只能 reset");
+        }
+      }
+    }
+    if (shut) return why; // 等保管處的期間被鎖上了，拿到的不能留
+    if (passphrase !== undefined) keepInMemory(now, remember ? [got, ...(old ? [old] : [])] : []);
     cfg = now;
     key = got;
-    vault = vaultOf(got);
+    vault = vaultsOf(vaultOf(got), old && vaultOf(old));
     why = since = undefined;
     return undefined;
   } catch (err) {
@@ -85,8 +104,9 @@ export function requireVault(): void {
 export function seal(purpose: Purpose, text: string): string {
   requireVault();
   if (unsure.has(purpose)) {
-    const { kids, unread } = scanSealed();
-    if (kids.size) throw noConfig();
+    const scan = scanSealed();
+    const { unread } = scan;
+    if (anySealed(scan)) throw noConfig();
     if (unread.has(purpose)) throw new VaultError("locked", `原本的檔案讀不了，不確定有沒有加密，所以不寫：${unread.get(purpose)!.message}`);
     unsure.delete(purpose);
   }
@@ -171,22 +191,45 @@ const keyFile = (c: VaultConfig) => {
   return dir && join(dir, `${c.id}-key`);
 };
 
-/** 留一份鑰匙在記憶體檔案，key 沒給就是不要留。 */
-function keepInMemory(c: VaultConfig, key?: Buffer): void {
+/** 留一份鑰匙在記憶體檔案（換鑰匙做到一半時兩把），keys 是空的就是不要留。 */
+function keepInMemory(c: VaultConfig, keys: Buffer[]): void {
   const file = keyFile(c);
   if (!file) return;
   rmSync(file, { force: true });
-  if (key) writeFileSync(file, key.toString("base64"), { mode: 0o600, flag: "wx" });
+  if (keys.length) writeFileSync(file, keys.map((k) => k.toString("base64")).join("\n"), { mode: 0o600, flag: "wx" });
 }
 
-function recall(c: VaultConfig): Buffer | undefined {
+function recall(c: VaultConfig, kid: string): Buffer | undefined {
   try {
-    const key = Buffer.from(readFileSync(keyFile(c)!, "utf8"), "base64");
-    return keyId(key) === c.kid ? key : undefined;
+    return readFileSync(keyFile(c)!, "utf8").split("\n").map((t) => Buffer.from(t, "base64")).find((k) => keyId(k) === kid);
   } catch {
     return undefined; // 沒留過，或重開機了
   }
 }
 
+/** 記憶體檔案裡留的那一把（kid），沒有就 undefined。檔名跟著 c.id。 */
+export const memoryKey = (c: VaultConfig, kid: string): Buffer | undefined => recall(c, kid);
+
+/** 刪掉這個 id 留在記憶體檔案系統的鑰匙與 state.json（上鎖、換鑰匙之後）。 */
+export function forget(id: string): void {
+  const dir = memoryDir();
+  for (const name of ["key", "state.json"]) if (dir) rmSync(join(dir, `${id}-${name}`), { force: true });
+}
+
+let shut = false;
+/**
+ * 清掉手上的鑰匙，之後要再 unlock。只有開機密碼保管的才有意義：別的保管方式 daemon 會自己再拿回來。
+ * 之後這個程式不再拿鑰匙（晚到的解鎖結果也不留），要重新啟動。換鑰匙做到一半時新舊兩個 id 都清。
+ */
+export function lockVault(c: VaultConfig | undefined = cfg): void {
+  if (c?.store !== "passphrase") throw new Error("這台不是用開機密碼保管鑰匙，daemon 會自己再拿回來，lock 沒有用");
+  if (!c.on && !anySealed(scanSealed())) throw new Error("加密已經關了，也沒有加密過的資料，lock 沒有用");
+  shut = true;
+  for (const id of [c.id, c.old?.id]) if (id) forget(id);
+  vault = key = undefined;
+  why = new VaultError("need-passphrase", "已經鎖上");
+  since = Date.now();
+}
+
 /** 解鎖過的鑰匙有沒有留著：daemon 重開要不要再輸入密碼。 */
-export const remembered = (): boolean => Boolean(cfg && recall(cfg));
+export const remembered = (): boolean => Boolean(cfg && recall(cfg, cfg.kid));

@@ -69,6 +69,23 @@ export function vaultOf(key: Buffer): Vault {
   };
 }
 
+/**
+ * 格式上就看得出寫到一半的密文：這一版的行，內容短得放不下驗證碼，或不是完整的 base64url。
+ * 用哪把鑰匙都解不開，所以不算任何一把的資料。新版的（enil2 以後）看不懂，不當成壞的。
+ */
+export function tornSeal(row: string): boolean {
+  const [, version, id, body] = /^enil(\d+)\.([^.]*)\.(.*)$/s.exec(row) ?? [];
+  if (version !== "1") return /^enil1\./.test(row); // 連編號後面的點都沒寫完
+  const data = Buffer.from(body, "base64url");
+  return !/^[0-9a-f]{8}$/.test(id) || data.length < NONCE + TAG || data.toString("base64url") !== body;
+}
+
+/** 換鑰匙（rotate）做到一半：用 now 加密，兩把加密的都解得開。 */
+export function vaultsOf(now: Vault, old?: Vault): Vault {
+  if (!old) return now;
+  return { ...now, open: (purpose, sealed) => (/^enil\d+\.([^.]*)\./.exec(sealed)?.[1] === old.kid ? old : now).open(purpose, sealed) };
+}
+
 // ------------------------------------------------------------------ 用密碼包住主鑰
 
 export interface Wrapped {

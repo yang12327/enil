@@ -30,7 +30,7 @@ import { backupNameOf, fileNameOf, makeBackup, toLineTxt } from "./export.js";
 import { archiveFrom, latest, searchArchive } from "./search.js";
 import { checkCommand } from "./request.js";
 import { loadVip, saveVip, stateHidden, writeStateFile } from "./state-file.js";
-import { exportHeld, limitRefetch, openVault, remembered, requireVault, vaultState } from "./vault.js";
+import { exportHeld, limitRefetch, lockVault, openVault, remembered, requireVault, vaultState } from "./vault.js";
 import { finishMigration } from "./vault-migrate.js";
 import { readVault, VaultError } from "./vault-store.js";
 import { squareChats, squarePage } from "./square.js";
@@ -206,6 +206,12 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
     if (failed) throw failed;
     wake?.();
     return { remembered: remembered() };
+  },
+  /** 清掉手上的鑰匙，結束並交給 systemd 重開：重開後停在等待解鎖。登入中的連線與記憶體裡的內容一起放掉。 */
+  async lock() {
+    lockVault();
+    closing = true; // 之後的請求一律拒絕，回應寫完就結束（onConn）
+    return { locked: true };
   },
   /** 把金鑰備份到檔案。path 是這台電腦上的完整路徑。 */
   async "export-key"(_line, req) {
@@ -1050,10 +1056,13 @@ const sha = (s: string) => createHash("sha256").update(s).digest();
 // 先雜湊再比：timingSafeEqual 要兩邊等長，而且長度本身也不該漏出去。
 const tokenOk = (t: unknown) => typeof t === "string" && timingSafeEqual(sha(t), sha(REMOTE_TOKEN));
 
-const NO_SESSION = new Set(["state", "login", "unlock", "export-key", "file", "push-register", "vip", "search", "archive", "imports", "importRemove", "importRestore", "importDelete", "importedChats", "importUploadStart", "importUploadChunk", "importUploadCancel", "exportTxt", "exportBackup", "exportChunk", "exportCancel", "importBackup"]);
+const NO_SESSION = new Set(["state", "login", "unlock", "lock", "export-key", "file", "push-register", "vip", "search", "archive", "imports", "importRemove", "importRestore", "importDelete", "importedChats", "importUploadStart", "importUploadChunk", "importUploadCancel", "exportTxt", "exportBackup", "exportChunk", "exportCancel", "importBackup"]);
 
 /** 回應裡有匯入訊息的指令。 */
 const WITH_IMPORTS = new Set(["history", "squareRead", "search", "exportTxt"]);
+
+/** 已經上鎖、正要結束：手上沒有鑰匙了，記憶體裡的狀態也不能再給出去。 */
+let closing = false;
 
 const onConn = (remote: boolean) => (sock: Socket) => {
   let authed = !remote;
@@ -1067,6 +1076,7 @@ const onConn = (remote: boolean) => (sock: Socket) => {
       buf = buf.slice(nl + 1);
       if (!raw.trim()) continue;
       let reply: string;
+      let exitAfter = false;
       let reqId: unknown;
       try {
         const req = JSON.parse(raw);
@@ -1081,6 +1091,7 @@ const onConn = (remote: boolean) => (sock: Socket) => {
           continue;
         }
         checkCommand(req.cmd, remote);
+        if (closing) throw new Error("已經上鎖，daemon 正在結束");
         // subscribe 要的是這條連線本身，handlers 拿不到，所以在這層處理。
         // 登入前就能訂：訂閱者不必等 daemon 登入完再重連。
         if (req.cmd === "subscribe") {
@@ -1110,11 +1121,13 @@ const onConn = (remote: boolean) => (sock: Socket) => {
         // 有一批匯入的讀不了：照樣給其他的，但要講少了哪一批。
         const missing = WITH_IMPORTS.has(req.cmd) || (req.cmd === "archive" && req.imported) ? missingImports(req.chat) : [];
         reply = JSON.stringify({ ok: true, id: reqId, data, ...(missing.length && { missingImports: missing }) });
+        exitAfter = req.cmd === "lock";
       } catch (err) {
         const code = err instanceof VaultError ? `vault-${err.code}` : undefined;
         reply = JSON.stringify({ ok: false, id: reqId, error: (err as Error)?.message ?? String(err), code });
       }
-      sock.write(reply + "\n");
+      // lock 的回應寫完才結束
+      sock.write(reply + "\n", exitAfter ? () => stop(1) : undefined);
     }
   });
   sock.on("error", () => { /* client 斷線不是 daemon 的問題 */ });
@@ -1341,12 +1354,11 @@ process.on("unhandledRejection", (err) => {
   process.exit(1);
 });
 
-for (const sig of ["SIGINT", "SIGTERM"] as const) {
-  process.on(sig, () => {
-    flushOpStats(); // systemd 重啟時別把最後十分鐘的統計丟掉
-    server.close();
-    clearQr();
-    try { unlinkSync(SOCK); } catch { /* 已經沒了 */ }
-    process.exit(0);
-  });
+function stop(code: number) {
+  flushOpStats(); // systemd 重啟時別把最後十分鐘的統計丟掉
+  server.close();
+  clearQr();
+  try { unlinkSync(SOCK); } catch { /* 已經沒了 */ }
+  process.exit(code);
 }
+for (const sig of ["SIGINT", "SIGTERM"] as const) process.on(sig, () => stop(0));

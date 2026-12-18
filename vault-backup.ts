@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { closeSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { ARCHIVE_FILE, CATCHUP_FILE, STATE_DIR, STORAGE_FILE } from "./paths.js";
-import { checkWrapped, keyId, unwrapKey, vaultOf, wrapKey, type Purpose, type Wrapped } from "./vault-format.js";
+import { checkWrapped, keyId, tornSeal, unwrapKey, vaultOf, wrapKey, type Purpose, type Wrapped } from "./vault-format.js";
 import { readVault, saveKey, whyNoKey, withVaultLock, writeVault, type StoreName, type StoreOpts, type VaultConfig } from "./vault-store.js";
 
 /** 備份檔的內容。box 以外的欄位都綁進驗證，改了就打不開。 */
@@ -115,7 +115,19 @@ export const importFiles = (failed: (dir: string, err: Error) => void): string[]
   }
 });
 
-/** 狀態目錄裡加密過的資料：用到哪幾把鑰匙，以及最多 20 筆樣本。unread 是讀不了、不知道有沒有的。一次只讀一個檔，讀完就放掉。 */
+/**
+ * 一個檔裡加密過的行與它的鑰匙編號。torn：格式上就確定是寫到一半的（tornSeal），用哪把都解不開、原樣留著，不算任何一把的資料。
+ * 只看格式、不看有沒有換行：少了換行的完整密文照樣是那把鑰匙的資料，之後續寫補上換行也不會改變判斷。
+ * 掃描、換鑰匙、匯入核對都用這一個判斷。
+ */
+export function sealedRows(text: string): { row: string; kid: string; torn: boolean }[] {
+  return text.split("\n").flatMap((row) => {
+    const kid = /^enil\d+\.([^.]*)\./.exec(row)?.[1] ?? (/^enil1\./.test(row) ? "" : undefined);
+    return kid === undefined ? [] : [{ row, kid, torn: tornSeal(row) }];
+  });
+}
+
+/** 狀態目錄裡加密過的資料：用到哪幾把鑰匙（counts 是各幾行）、最多 20 筆樣本，寫到一半的行數另外算。unread 是讀不了、不知道有沒有的。一次只讀一個檔，讀完就放掉。 */
 export function scanSealed() {
   const unread = new Map<Purpose, Error>();
   const read = <T>(purpose: Purpose, get: () => T, none: T): T => {
@@ -127,17 +139,28 @@ export function scanSealed() {
   const batches = importFiles((_dir, err) => unread.set("import", err));
   const files = [...DATA_FILES, ...batches.map((f): [Purpose, string] => ["import", f])];
   const kids = new Set<string>();
+  const counts = new Map<string, number>();
   const samples: { purpose: Purpose; text: string }[] = [];
+  let torn = 0;
   for (const [purpose, file] of files) {
-    for (const text of read(purpose, () => readFileSync(file, "utf8"), "").split("\n")) {
-      const kid = /^enil\d+\.([^.]*)\./.exec(text)?.[1];
-      if (kid === undefined) continue;
+    for (const { row, kid, torn: cut } of sealedRows(read(purpose, () => readFileSync(file, "utf8"), ""))) {
+      if (cut) { torn++; continue; }
       kids.add(kid);
-      if (samples.length < 20) samples.push({ purpose, text });
+      counts.set(kid, (counts.get(kid) ?? 0) + 1);
+      if (samples.length < 20) samples.push({ purpose, text: row });
     }
   }
-  return { kids, samples, unread };
+  return { kids, counts, samples, torn, unread };
 }
+
+/** 還有幾行是這把鑰匙的資料。有檔案讀不了就是 undefined：不知道，不能當成沒有。 */
+export function stillNeeded(kid: string): number | undefined {
+  const { counts, unread } = scanSealed();
+  return unread.size ? undefined : counts.get(kid) ?? 0;
+}
+
+/** 有沒有加密過的內容，連寫到一半的也算：用來擋住「當成從沒加密過」的動作（建新鑰匙、寫明文）。 */
+export const anySealed = (scan: Pick<ReturnType<typeof scanSealed>, "kids" | "torn">): boolean => scan.kids.size > 0 || scan.torn > 0;
 
 /**
  * 這把鑰匙是不是這台的：vault.json 與所有加密過的資料都要是同一個編號，而且抽查解得開。
@@ -150,6 +173,9 @@ export function checkMatches(key: Buffer, cfg: VaultConfig | undefined): number 
   if (cfg) kids.add(cfg.kid);
   if (!kids.size) throw new Error("這台沒有加密過的資料可以核對。請先把 archive.jsonl 和 imports 放進 enil 的資料夾");
   const list = [...kids].join("、");
+  if (!kids.has(vault.kid) && cfg?.retired?.includes(vault.kid)) {
+    throw new Error(`這份備份是換鑰匙（rotate）之前的那把（${vault.kid}）：打得開換鑰匙之前留下的檔案副本，打不開現在的資料（現在用的是 ${list}）。請用換鑰匙之後匯出的備份`);
+  }
   if (!kids.has(vault.kid)) throw new Error(`這份備份是別把鑰匙（備份是 ${vault.kid}，這台用的是 ${list}）`);
   if (kids.size > 1) throw new Error(`這台的資料或設定混了不只一把鑰匙（${list}），這份備份只有 ${vault.kid}。可能是合併過別台的檔案，請只留同一台的再試`);
   const opened = samples.filter((d) => { try { vault.open(d.purpose, d.text); return true; } catch { return false; } }).length;
