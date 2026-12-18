@@ -222,7 +222,7 @@ npx tsx cli.ts import-edit <id> --person 舊名=<mid> # 改對到哪個聊天室
 - 時間照這台電腦的時區讀，差幾個整數小時可以用 `--shift-hours` 調整，不支援差半小時的時區。
 - TUI 在 daemon 開著時搜得到匯入的；daemon 沒開時它自己讀存檔，搜不到匯入的（CLI 的 `search` 可以）。
 
-要拿到別處看，或換一台電腦，可以匯出或做完整備份（daemon 要開著、登入過，只能在這台電腦做）：
+要拿到別處看，或換一台電腦，可以匯出或做完整備份（daemon 要開著，只能在這台電腦做，手機的遠端入口不行）：
 
 ```bash
 npx tsx cli.ts export <mid> 小明.txt            # 一個聊天室匯出成官方格式的 txt
@@ -232,10 +232,18 @@ npx tsx cli.ts restore ~/LINE.enilbackup         # 預覽會還原多少；加 -
 ```
 
 - txt 沒有加密，也沒有訊息編號：給人看、給別的程式讀，再匯入只能比分鐘與內容。txt 和沒密碼的備份都是明文，要自己收好或用完刪掉。
-- 完整備份有存檔的原始資料（編輯前後的版本都在）、每一批匯入與它的對應結果，檔尾有總則數與檢查碼。
-  不含登入憑證、E2EE 私鑰、加密鑰匙、照片影片的原檔。密碼至少 12 個字，忘了就打不開；不設密碼要用 `--no-password` 並再確認一次。
-- 還原整份核對過才寫：密碼錯、檔案被截斷或改過都報錯，什麼都不寫。別的 LINE 帳號的備份不收。
-- 還原的放在 `imports/`，跟匯入的一樣可以撤回；存檔那部分是一批，用原本的訊息編號去掉重複，匯入的每批用原本的編號，同一份還原兩次不會多。
+- txt 匯出時存檔有幾行解不開的話，照樣匯出其他的，但會講出來並 exit 1。
+- 完整備份有存檔的原始資料（編輯前後的版本都在）、每一批匯入（含撤回的）與它的對應結果，檔尾有總則數與檢查碼。
+  有密碼時，除了「這是哪一版的備份、怎麼解開」，帳號、聊天室和內容全部加密。
+  不含登入憑證、E2EE 私鑰、加密鑰匙、照片影片的原檔。密碼至少 12 個字，忘了就打不開；不設密碼要用 `--no-password` 並再確認一次（加 `--yes` 就不問）。
+- 存檔有解不開或壞掉的行、有讀不了的匯入批次時，完整備份會停下來，講是哪幾批、幾行，不會做出缺東西的備份。
+- 一份備份最大 400 MB，寫的時候就檢查，寫得出來就還原得了；太大的話改成一個聊天室一個備份。
+- 這台要先登入過 LINE 才能備份或還原：還原前請先登入備份時的同一個帳號，別的帳號的備份不收。
+- 還原整份核對過才寫：密碼錯、檔案被截斷或改過都報錯，什麼都不寫。
+- 還原的放在 `imports/`，跟匯入的一樣可以撤回；存檔那部分是一批，用原本的訊息編號去掉重複。匯入的批次用原本的編號放回去，
+  撤回的還是撤回的；這裡已經有同一個編號的（含撤回的）就略過，不會自己放回來。同一份還原兩次不會多。
+- 還原寫好幾批時，程式在中間被強制結束（斷電、kill）會留下前面幾批。這時再還原同一份一次就會補齊，已經有的會略過。
+- 只有要打密碼或 yes 的時候才需要終端機；參數都給齊了（txt 匯出、沒密碼的還原、`--no-password --yes`）可以在程式裡跑。
 
 ## VIP
 
@@ -346,9 +354,9 @@ omarchy plugin add https://github.com/Unayung/omarchy-line.git --enable
 | `importUploadCancel` | 選填 `upload` | 不傳了，回 `{canceled: true}`。不給 `upload` 就取消正在收的那個。預覽或匯入正在用、或沒有這次上傳時不取消，回 `{canceled: false, reason}` |
 | `importRemove` `importRestore` `importDelete` | `import` | 撤回、放回來、刪掉（只刪撤回的）。`import` 是匯入的 `id` |
 | `importEdit` | `import`，`chat` 或 `separate`、`me` `people`、`preview` | 改對應，沒給的不變。`people` 給空字串是取消對應。換聊天室時自動對到的會重新對；手動指定、但不是新聊天室現在成員的也重新對（社群查不到成員，一律算不是），列在 `confirm: [{name,was}]`，請人確認。`preview: true` 只看結果，不寫 |
-| `exportTxt` | 選填 `chat` | 匯出 txt 用的內容 `[{mid,name,direct,messages}]`，去掉重複、舊到新；不給 `chat` 是全部。只能在這台電腦用 |
-| `exportBackup` | 選填 `chat` | 完整備份用的內容 `{account,chat,content:{archive,batches}}`，沒加密，檔案由呼叫的人寫。只能在這台電腦用 |
-| `importBackup` | `path`，選填 `passphrase` `preview` | 從 `.enilbackup` 還原。回 `{total, archive:{added,duplicates,id}, imports:{added,duplicates}}`；`preview: true` 只算不寫。`archive.id` 是存檔那批的匯入 `id`，可以 `importRemove` |
+| `exportTxt` | 選填 `chat` | 匯出 txt 用的內容 `{chats:[{mid,name,direct,messages}], unreadable?}`，去掉重複、舊到新；不給 `chat` 是全部。`unreadable` 是存檔有幾行解不開、沒算進去。只能在這台電腦用 |
+| `exportBackup` | 選填 `chat` | 完整備份用的內容 `{meta:{account,chat,created},content:{archive,batches}}`，沒加密，檔案由呼叫的人寫。有讀不了的行或批次就回錯誤。這台沒登入過 LINE 也回錯誤。只能在這台電腦用 |
+| `importBackup` | `path`，選填 `passphrase` `preview` | 從 `.enilbackup` 還原，帳號要跟這台登入過的一樣。回 `{total, archive:{added,duplicates,id}, imports:{added,duplicates}}`；`preview: true` 只算不寫。`archive.id` 是存檔那批的匯入 `id`，可以 `importRemove` |
 | `importedChats` | — | 另外放的聊天室 `[{mid,name,lastTime,readOnly:true}]`，`mid` 是 `imported-` 開頭。`history` 讀得到，傳訊息會回錯誤 |
 | `vip` | `chat` `on` | VIP 名單 `[mid]`。帶 `chat` 就是設定（`on: true`）或取消，不帶只讀 |
 | `subscribe` | — | 見下 |
