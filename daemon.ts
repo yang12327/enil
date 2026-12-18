@@ -23,6 +23,7 @@ import { Backlog, type Last, type Latest, type Missing, within } from "./catchup
 import { APNS_FILE, CATCHUP_FILE, expandHome, IS_WINDOWS, listenAlone, MEDIA_DIR, PUSH_DEVICES_FILE, REMOTE_TOKEN_FILE, sockPaths, STATE_DIR } from "./paths.js";
 import { appendArchive, archiveLines, cleanBatches, readArchive, roomOf, unreadableLines } from "./archive.js";
 import { historyPage } from "./import-merge.js";
+import { uploadCancel, uploadChunk, uploadStart } from "./import-upload.js";
 import { deleteImport, editImport, importedChats, importedLines, importedView, isImportedChat, listImports, missingImports, moveImport, previewImport, runImport, withImports } from "./imports.js";
 import { archiveFrom, latest, searchArchive } from "./search.js";
 import { checkCommand } from "./request.js";
@@ -295,8 +296,11 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
   },
   // 匯入官方 LINE 的 txt，見 imports.ts。預覽不寫任何檔案。
   importPreview: previewImport,
-  importRun: runImport,
+  importRun: runImport, // 會寫檔的匯入要登入，登入又等補加密做完，所以不會跟補加密交錯
   importEdit: editImport,
+  importUploadStart: async (_line, req) => uploadStart(req),
+  importUploadChunk: async (_line, req) => uploadChunk(req),
+  importUploadCancel: async (_line, req) => uploadCancel(req),
   async imports() { return listImports(); },
   importRemove: (_line, req) => afterMigration(() => moveImport(req.import, true)),
   importRestore: (_line, req) => afterMigration(() => moveImport(req.import, false)),
@@ -994,7 +998,7 @@ const sha = (s: string) => createHash("sha256").update(s).digest();
 // 先雜湊再比：timingSafeEqual 要兩邊等長，而且長度本身也不該漏出去。
 const tokenOk = (t: unknown) => typeof t === "string" && timingSafeEqual(sha(t), sha(REMOTE_TOKEN));
 
-const NO_SESSION = new Set(["state", "login", "unlock", "export-key", "file", "push-register", "vip", "search", "archive", "imports", "importRemove", "importRestore", "importDelete", "importedChats"]);
+const NO_SESSION = new Set(["state", "login", "unlock", "export-key", "file", "push-register", "vip", "search", "archive", "imports", "importRemove", "importRestore", "importDelete", "importedChats", "importUploadStart", "importUploadChunk", "importUploadCancel"]);
 
 /** 回應裡有匯入訊息的指令。 */
 const WITH_IMPORTS = new Set(["history", "squareRead", "search"]);
@@ -1002,6 +1006,7 @@ const WITH_IMPORTS = new Set(["history", "squareRead", "search"]);
 const onConn = (remote: boolean) => (sock: Socket) => {
   let authed = !remote;
   let buf = "";
+  sock.setEncoding("utf8"); // 一個字可能被切在兩段之間，要等湊齊再變成文字
   sock.on("data", async (chunk) => {
     buf += chunk;
     let nl: number;

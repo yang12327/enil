@@ -168,8 +168,9 @@ if (WORLD) {
 async function test() {
   const assert = (await import("node:assert")).default;
   const { spawn } = await import("node:child_process");
-  const { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } = await import("node:fs");
+  const { chmodSync, statSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } = await import("node:fs");
   const { connect } = await import("node:net");
+  const { createHash } = await import("node:crypto");
   const { once } = await import("node:events");
   const { newKey, vaultOf, wrapKey, keyId } = await import("./vault-format.js");
   const { tmpdir } = await import("node:os");
@@ -687,6 +688,18 @@ async function test() {
     await a.until("登入", () => a.state().login?.status === "ok" && listed() > n);
   };
   const minute = (t: number) => Math.floor(t / 60_000) * 60_000;
+  /** 像網頁一樣分段傳上去，回傳 upload 的 id。傳的時候狀態目錄不能多出任何檔。 */
+  const upload = async (a: Account, path: string) => {
+    const bytes = readFileSync(path);
+    const files = () => (readdirSync(a.dir, { recursive: true }) as string[]).filter((f) => !f.startsWith("world.json")).sort();
+    const before = files();
+    const s = await a.ask({ cmd: "importUploadStart", name: "聊天.txt", size: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") });
+    for (let at = 0; at < bytes.length; at += s.chunk) {
+      await a.ask({ cmd: "importUploadChunk", upload: s.upload, offset: at, b64: bytes.subarray(at, at + s.chunk).toString("base64") });
+    }
+    assert.deepEqual(files(), before, "傳的時候不寫檔");
+    return s.upload as string;
+  };
   {
     const u = people(1);
     const base = minute(now - 200 * HOUR);
@@ -706,10 +719,13 @@ async function test() {
       await a.rounds(1);
       const events = a.subscribe();
       const saved = readFileSync(a.at("archive.jsonl"));
-      const p = await a.ask({ cmd: "importPreview", path, chat: u });
+      const sent = await upload(a, path); // 網頁傳來的，跟指令走同一套預覽與匯入
+      const p = await a.ask({ cmd: "importPreview", upload: sent, chat: u });
       assert.deepEqual([p.total, p.duplicates, p.added, p.me], [34, 3, 31, "我"]);
       assert.ok(!existsSync(a.at("imports")), "預覽不寫檔");
-      const done = await a.ask({ cmd: "importRun", path, chat: u });
+      const done = await a.ask({ cmd: "importRun", upload: sent, chat: u });
+      assert.equal(done.file, "聊天.txt");
+      await assert.rejects(a.ask({ cmd: "importPreview", upload: sent }), /過期/, "匯入完就丟掉");
 
       const found = await a.ask({ cmd: "search", query: "舊7" });
       assert.deepEqual(found.messages.map((m: any) => [m.text, m.imported, m.timePrecision]), [["舊7", done.id, "minute"]]);
@@ -776,6 +792,25 @@ async function test() {
     });
   }
   {
+    const a = account({ messages: [] }, []);
+    await check("很長的中文請求，分兩次送、在一個字的中間切開，也不會變成亂碼", a, async () => {
+      await up(a);
+      const name = "中文指令".repeat(20_000);
+      const bytes = Buffer.from(JSON.stringify({ cmd: name }) + "\n");
+      const s = connect(/👂 (.+)\n/.exec(a.out())![1].trim());
+      await once(s, "connect");
+      let got = "";
+      s.setEncoding("utf8"); // 收回應時一樣會切到字
+      s.on("data", (d) => got += d);
+      s.write(bytes.subarray(0, 100_001)); // 一個中文字 3 bytes，從字中間切
+      await sleep(100);
+      s.write(bytes.subarray(100_001));
+      await a.until("回應", () => got.includes("\n"));
+      s.destroy();
+      assert.equal(JSON.parse(got).error, `不認得的指令：${name}`);
+    });
+  }
+  {
     const u = people(4);
     const base = minute(now - 3 * HOUR);
     const [had, unsaved, newest] = [[10, "好"], [30, "好"], [90, "最新"]].map(([sec, text]) => msg(1, base + Number(sec) * 1000, { chat: u, text: String(text) }));
@@ -833,7 +868,8 @@ async function test() {
       const events = a.subscribe();
       await a.until("訂閱好了", () => events.length > 0); // 不然第一則可能比訂閱早到
       let done = false;
-      const run = a.ask({ cmd: "importRun", path, chat: u }).finally(() => done = true);
+      assert.ok(statSync(path).size < 32 * 1024 * 1024, "網頁傳得上去");
+      const run = a.ask({ cmd: "importRun", upload: await upload(a, path), chat: u }).finally(() => done = true); // 網頁傳來的
       const sent: M[] = [];
       while (!done) {
         sent.push(msg(1, Date.now(), { chat: u, text: `途中${sent.length}` }));
@@ -931,7 +967,7 @@ async function test() {
       await sleep(1_000); // 重試過幾次
       const s = (await a.request({ cmd: "state" })).data;
       assert.deepEqual([s.login.status, s.vault.status, s.login.qrPng], ["idle", "missing", undefined]);
-      for (const cmd of ["search", "archive", "history", "login", "send", "importPreview", "importRun", "imports", "importRemove", "importRestore", "importDelete", "importEdit", "importedChats"]) {
+      for (const cmd of ["search", "archive", "history", "login", "send", "importPreview", "importRun", "imports", "importRemove", "importRestore", "importDelete", "importEdit", "importedChats", "importUploadStart", "importUploadChunk"]) {
         const r = await a.request({ cmd, query: "x", chat: c(1) });
         assert.deepEqual([r.ok, r.code], [false, "vault-missing"], cmd);
       }
@@ -981,10 +1017,11 @@ async function test() {
       writeFileSync(a.at("archive.jsonl"), readFileSync(a.at("archive.jsonl"), "utf8") + JSON.stringify({ id: "8", chat: c(1), text: "又一則舊版明文", time: 8 }) + "\n");
       mkdirSync(a.at("imports/removed"), { recursive: true });
       writeFileSync(a.at("imports/removed/zz.jsonl"), '{"id":"zz"}\n');
-      a.start({ ENIL_TEST_RING_MS: "1500", ENIL_TEST_MIGRATION_WAIT_MS: "200", ENIL_TEST_KEY_WAIT_MS: "400" });
+      a.start({ ENIL_TEST_RING_MS: "1500", ENIL_TEST_MIGRATION_WAIT_MS: "200", ENIL_TEST_KEY_WAIT_MS: "1200" });
       await a.until("拿到鑰匙", () => a.state().vault?.status === "ok");
       const r = await a.request({ cmd: "importDelete", import: "zz" });
       assert.match(r.error ?? "", /正在補轉/);
+      for (const req of [{ cmd: "importRun", path: a.at("沒有這個檔.txt") }, { cmd: "importEdit", import: "zz" }]) assert.match((await a.request(req)).error ?? "", /還沒登入/, req.cmd); // 會寫檔的匯入要登入，登入等補加密做完
       assert.equal((await a.ask({ cmd: "login" })).status, "starting");
       await a.until("登入", () => a.log().includes("list"));
       assert.match(a.out(), /保管處[^\n]*沒有回應/);

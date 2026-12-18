@@ -2,6 +2,12 @@
 
 新的放上面。
 
+## 2026-12-18　網頁傳檔匯入
+
+- feat 與 fix commit 可送回主倉庫。新增 `import-upload.ts` 與測試，daemon 的 `importUploadStart`、`importUploadChunk`、`importUploadCancel`；`importPreview`、`importRun` 可以用 `upload` 取代 `path`。
+- 修正：daemon 收到很長的中文請求時，一個字被切在兩段之間會變成亂碼。
+- 驗證：Windows 11、Node 24，用假的 LINE 連線和編造的對話，含 40 萬則從上傳到匯入。沒有登入 LINE。
+
 ## 2026-12-18　開啟、關閉加密，轉換既有的檔案
 
 - 程式 commit：`12c6a2d` 與後面的 fix、test（可送回主倉庫）。新增 `vault-migrate.ts`、`vault-migrate.test.ts`，指令多了 `status`、`enable`、`disable`、`clean`。

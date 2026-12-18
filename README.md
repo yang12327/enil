@@ -373,14 +373,20 @@ omarchy plugin add https://github.com/Unayung/omarchy-line.git --enable
 | `file` | `path` | `{b64}`：媒體快取裡某個檔案的內容。給不在同一台機器上的消費者（手機）用 |
 | `sendData` | `chat` `name` `b64` | `sendFile` 的遠端版，檔案內容跟著請求來 |
 | `push-register` | `token` `sandbox` | 登記手機的 VoIP 推播 token |
-| `importPreview` | `path`，其他選填：`chat` 或 `separate`、`me` `people:{名字:mid}` `names` `dateOrder` `shiftHours` | 匯入的預覽，不寫檔：對到的 `chat` 或 `candidates`、`people`、`total` `duplicates` `added` `from` `to`、`unknown`（讀不懂的行）、`warnings`、`sample`。`questions` 不是空的要先回答；有 `refused` 就不能匯入；`already` 是匯入過同一個檔 |
+| `importPreview` | `path` 或 `upload`（只能給一個），其他選填：`chat` 或 `separate`、`me` `people:{名字:mid}` `names` `dateOrder` `shiftHours` | 匯入的預覽，不寫檔：對到的 `chat` 或 `candidates`、`people`、`total` `duplicates` `added` `from` `to`、`unknown`（讀不懂的行）、`warnings`、`sample`。`questions` 不是空的要先回答；有 `refused` 就不能匯入；`already` 是匯入過同一個檔 |
 | `importRun` | 同上，加 `again` | 匯入，多回一個 `id`。同一個檔匯入過就回錯誤，`again: true` 才會再匯入 |
 | `imports` | — | 匯入紀錄，新的在前。`removed: true` 是撤回的，有 `error` 的讀不了 |
+| `importUploadStart` | `size`（位元組）、`sha256`（整個檔，十六進位），選填 `name` | 網頁傳檔匯入的第一步。回 `{upload, received, size, chunk, done}`。同一個檔（大小與雜湊都一樣）還留著時，回同一個 `upload` 和已經收到多少，從 `received` 接著傳。超過 32 MB 會拒絕，請在電腦上用 `cli.ts import`。一次只收一個檔，正在收別的會拒絕 |
+| `importUploadChunk` | `upload`、`offset`、`b64` | 傳一段，解開 base64 後最多 `chunk`（1 MB），`offset` 要等於已收到的 `received`，不對時錯誤會講要從哪裡接。回應同上；收齊時核對 `sha256`，對不上就整個丟掉、回錯誤。收齊後把 `upload` 放進 `importPreview`、`importRun` 取代 `path`，匯入完就丟掉 |
+| `importUploadCancel` | 選填 `upload` | 不傳了，回 `{canceled: true}`。不給 `upload` 就取消正在收的那個。預覽或匯入正在用、或沒有這次上傳時不取消，回 `{canceled: false, reason}` |
 | `importRemove` `importRestore` `importDelete` | `import` | 撤回、放回來、刪掉（只刪撤回的）。`import` 是匯入的 `id` |
 | `importEdit` | `import`，`chat` 或 `separate`、`me` `people`、`preview` | 改對應，沒給的不變。`people` 給空字串是取消對應。換聊天室時自動對到的會重新對；手動指定、但不是新聊天室現在成員的也重新對（社群查不到成員，一律算不是），列在 `confirm: [{name,was}]`，請人確認。`preview: true` 只看結果，不寫 |
 | `importedChats` | — | 另外放的聊天室 `[{mid,name,lastTime,readOnly:true}]`，`mid` 是 `imported-` 開頭。`history` 讀得到，傳訊息會回錯誤 |
 | `vip` | `chat` `on` | VIP 名單 `[mid]`。帶 `chat` 就是設定（`on: true`）或取消，不帶只讀 |
 | `subscribe` | — | 見下 |
+
+上傳的檔只放在記憶體，10 分鐘沒動靜就丟掉。重新計時的時機：同一個檔再 `importUploadStart`、每收到一段、每次預覽或匯入用完（成功的匯入除外）。
+預覽或匯入正在用的時候不會過期，也不能取消；匯入成功才丟掉，失敗了可以修正後再匯入同一個 `upload`。
 
 `subscribe` 把那條連線變成推送用的：先回一行 `{ok:true}`，之後每有事件就寫一行
 `{"event":…,"data":…}`，直到連線關閉。登入前就能訂。請求照舊另開連線，不要跟訂閱共用。

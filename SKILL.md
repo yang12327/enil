@@ -213,6 +213,9 @@ npx tsx cli.ts import-edit <id> [--chat mid | --separate] [--me 名字] [--perso
 npx tsx cli.ts importedchats                   # 另外放的聊天室，只能看
 ```
 
+網頁傳檔走 socket 的 `importUploadStart` → `importUploadChunk`（每段 1 MB、base64）→ `importPreview`／`importRun` 帶 `upload`，格式見 README。
+內容只在記憶體，10 分鐘沒動靜就丟掉；超過 32 MB 要在電腦上用指令。
+
 - 先看預覽的 `questions`，有東西就要先問使用者，**不要自己猜**：
   `chat` 用 `--chat <mid>`（從 `candidates` 挑）或 `--separate`；`me` 用 `--me <名字>`（`suggestedMe` 只是建議，都不是就給空字串）；
   `names` 用 `--name <名字>`，可以給好幾個；`dateOrder` 用 `--date-order mdy` 或 `dmy`。
