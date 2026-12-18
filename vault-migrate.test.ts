@@ -623,8 +623,8 @@ async function test() {
           rmSync(t.at("vault.json"));
           writeFileSync(`${t.dir}.ring`, "{}");
         }
-        // 用原名對內容；vault.lock 與被強制結束時 SQLite 留下的 journal 不算
-        const named = (b: Box) => Object.fromEntries(Object.entries(snapshot(b)).filter(([g]) => !basename(g).startsWith("vault.lock")).map(([g, d]) => [g.slice(b.dir.length).replace(/\.locked-[\d-]+$/, ""), d]));
+        // 用原名對內容；鎖（vault.lock、sock.lock 與被強制結束時留下的 journal）不算
+        const named = (b: Box) => Object.fromEntries(Object.entries(snapshot(b)).filter(([g]) => !/^(vault|sock)\.lock/.test(basename(g))).map(([g, d]) => [g.slice(b.dir.length).replace(/\.locked-[\d-]+$/, ""), d]));
         const before = named(t);
         let killedAfterSave = false;
         await eachStep(() => copy(t), async (b, at) => (await cli(b, ["reset"], [[/輸入 reset 繼續/, "reset"]], { ENIL_TEST_KILL_AT: String(at) })).code !== 0, async (b, killed) => {
