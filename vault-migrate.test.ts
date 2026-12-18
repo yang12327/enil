@@ -138,8 +138,8 @@ async function test() {
   const FILES = ["archive.jsonl", "storage.json", "catchup.json", join("imports", "a.jsonl"), join("imports", "removed", "b.jsonl")];
   const cfg = (b: Box) => existsSync(b.at("vault.json")) ? JSON.parse(readFileSync(b.at("vault.json"), "utf8")) : undefined;
   const ringKey = (b: Box) => Buffer.from(JSON.parse(readFileSync(`${b.dir}.ring`, "utf8"))[cfg(b).id], "base64");
-  /** 資料夾裡的每個檔。vault.lock 是空的鎖，不算。 */
-  const all = (b: Box) => readdirSync(b.dir, { recursive: true, withFileTypes: true }).filter((e) => e.isFile() && e.name !== "vault.lock").map((e) => join(e.parentPath, e.name)).sort();
+  /** 資料夾裡的每個檔。鎖（含被強制結束時 SQLite 留下的附檔）不算。 */
+  const all = (b: Box) => readdirSync(b.dir, { recursive: true, withFileTypes: true }).filter((e) => e.isFile() && !LOCKS.test(e.name)).map((e) => join(e.parentPath, e.name)).sort();
   const snapshot = (b: Box) => Object.fromEntries(all(b).map((f) => [f, readFileSync(f, "base64")]));
   /** 每個檔解開後的每一行，解不開的照原樣。轉換前後、中斷時都要一模一樣。 */
   function view(b: Box) {
@@ -628,8 +628,8 @@ async function test() {
           rmSync(t.at("vault.json"));
           writeFileSync(`${t.dir}.ring`, "{}");
         }
-        // 用原名對內容；鎖（含被強制結束時 SQLite 留下的附檔）不算
-        const named = (b: Box) => Object.fromEntries(Object.entries(snapshot(b)).filter(([g]) => !LOCKS.test(basename(g))).map(([g, d]) => [g.slice(b.dir.length).replace(/\.locked-[\d-]+$/, ""), d]));
+        // 用原名對內容
+        const named = (b: Box) => Object.fromEntries(Object.entries(snapshot(b)).map(([g, d]) => [g.slice(b.dir.length).replace(/\.locked-[\d-]+$/, ""), d]));
         const before = named(t);
         let killedAfterSave = false;
         await eachStep(() => copy(t), async (b, at) => (await cli(b, ["reset"], [[/輸入 reset 繼續/, "reset"]], { ENIL_TEST_KILL_AT: String(at) })).code !== 0, async (b, killed) => {
