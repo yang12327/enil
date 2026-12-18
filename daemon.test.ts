@@ -236,6 +236,8 @@ async function test() {
     };
     const a = {
       dir, at, put, ring, vault,
+      /** 主鑰的文字（拿來確認沒有寫進任何檔案）。 */
+      keyText: key.toString("base64"),
       /** 改成用開機密碼保管鑰匙。 */
       usePassphrase: async () => config({ store: "passphrase", wrapped: await wrapKey(PASS, key, `enil-vault 1 ${id} ${keyId(key)}`) }),
       /** 資料檔的內容，用來證明沒被動過。 */
@@ -1164,12 +1166,42 @@ async function test() {
         assert.equal((await a.ask({ cmd: "search", query: "舊版留下的明文" })).total, 1);
 
         assert.equal((await a.ask({ cmd: "state" })).vault.backup, "none");
+        // 給網頁下載：不寫檔，回內容與確認編號；收到確認才算備份過
+        const { openBackup, parseBackup, readBackup } = await import("./vault-backup.js");
+        const got = await a.ask({ cmd: "export-key", download: true, passphrase: PASS });
+        writeFileSync(backup, got.content);
+        assert.equal(vaultOf(await openBackup(readBackup(backup), PASS)).kid, a.vault.kid);
+        rmSync(backup);
+        assert.equal((await a.ask({ cmd: "state" })).vault.backup, "none", "還沒確認就不算備份");
+        for (const confirm of ["亂給的", "", undefined]) {
+          const bad = await a.request({ cmd: "export-key-confirm", confirm });
+          assert.equal(bad.ok, false);
+          assert.match(bad.error, /確認編號不對/);
+        }
+        assert.equal((await a.ask({ cmd: "state" })).vault.backup, "none");
+        assert.equal((await a.ask({ cmd: "export-key-confirm", confirm: got.confirm })).confirmed, true);
+        assert.equal((await a.ask({ cmd: "state" })).vault.backup, "ok");
+        const at = JSON.parse(readFileSync(a.at("vault.json"), "utf8")).backup;
+        assert.deepEqual(at, { kid: a.vault.kid, at: parseBackup(got.content).created });
+        assert.match((await a.request({ cmd: "export-key-confirm", confirm: got.confirm })).error, /已經用過/, "同一個編號只能用一次");
+        assert.equal((await a.request({ cmd: "export-key", download: true, passphrase: "" })).ok, false, "密碼是空的");
+
         await a.ask({ cmd: "export-key", path: backup, passphrase: PASS });
-        const { openBackup, readBackup } = await import("./vault-backup.js");
         assert.equal(vaultOf(await openBackup(readBackup(backup), PASS)).kid, a.vault.kid);
         assert.equal((await a.ask({ cmd: "state" })).vault.backup, "ok");
         assert.equal((await a.request({ cmd: "export-key", path: a.at("in.enilkey"), passphrase: PASS })).ok, false, "放在自己的資料夾要拒絕");
-        assert(!a.out().includes(PASS));
+
+        // 確認編號過期：不記
+        await a.stop();
+        a.start({ ENIL_TEST_EXPORT_KEY_MS: "100" });
+        await a.until("登入", () => a.state().login?.status === "ok");
+        const before = readFileSync(a.at("vault.json"), "utf8");
+        const late = await a.ask({ cmd: "export-key", download: true, passphrase: PASS });
+        await new Promise((r) => setTimeout(r, 400));
+        assert.match((await a.request({ cmd: "export-key-confirm", confirm: late.confirm })).error, /過期/);
+        assert.equal(readFileSync(a.at("vault.json"), "utf8"), before);
+        assert(!a.out().includes(PASS) && !a.out().includes(a.keyText));
+        assert.deepEqual([...a.leaks(PASS), ...a.leaks(a.keyText)], []);
 
         await a.ask({ cmd: "state" }); // CLI 沒有 viewing，不算
         await a.ask({ cmd: "state", viewing: null, sealed: true });
