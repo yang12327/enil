@@ -2,10 +2,21 @@
 //
 // 真的啟動 daemon，但 login.js 換成下面的假 LINE，不碰 LINE、不需要憑證。每一段用自己的暫存狀態目錄。
 // 同一個檔有三種身分：測試本身、daemon 的 --import（換掉 login.js）、假的 login.js。
+import { createHash as hashOf } from "node:crypto";
 import { registerHooks } from "node:module";
 
 const SELF = import.meta.url.split("?")[0];
 const WORLD = process.env.ENIL_TEST_WORLD;
+
+/** 照種子算出來的「亂數」：daemon 和測試各用一份，同一個種子做出來的備份檔位元組一樣。 */
+const seeded = (seed: string) => {
+  let n = 0;
+  return (k: number) => {
+    const parts: Buffer[] = [];
+    for (let got = 0; got < k; got += 32) parts.push(hashOf("sha256").update(`${seed}/${n++}`).digest());
+    return Buffer.concat(parts).subarray(0, k);
+  };
+};
 
 /** 假伺服器上的一則。lost：推送不會送來。edit：以編輯的形式推送。 */
 interface M { id: string; chat: string; time: number; text: string; lost?: boolean; edit?: boolean; image?: boolean }
@@ -152,6 +163,7 @@ if (WORLD) {
       resolve: (spec, ctx, next) => spec === "./login.js" ? { url: `${SELF}?fake`, shortCircuit: true, format: "module" }
         : spec === "@napi-rs/keyring" ? { url: RING, shortCircuit: true, format: "module" } : next(spec, ctx),
     });
+    if (process.env.ENIL_TEST_SEED) (await import("./vault-format.js")).setRandomForTest(seeded(process.env.ENIL_TEST_SEED));
     // 大頭貼的 CDN
     const { appendFileSync } = await import("node:fs");
     globalThis.fetch = async () => { appendFileSync(`${WORLD}.log`, "cdn\n"); return new Response("圖"); };
@@ -975,6 +987,72 @@ async function test() {
     });
   }
   {
+    const ms = span(1, now - 5 * HOUR, now - 2 * HOUR, 6).map((m, i) => ({ ...m, text: i === 2 ? "多行\n第二行" : `網頁匯出${i}` }));
+    const a = account({ messages: ms }, ms);
+    await check("網頁匯出：分段拿到的跟 CLI 做的檔一樣，還原得回來，txt 能再匯入；傳的時候不寫檔", a, async () => {
+      const PASS = "網頁匯出的測試密碼好長一段";
+      a.start({ ENIL_TEST_SEED: "web" });
+      await a.until("登入", () => a.state().login?.status === "ok");
+      await a.rounds(1);
+      const list = () => readdirSync(a.dir, { recursive: true, withFileTypes: true }).filter((x) => x.isFile()).map((x) => relative(a.dir, join(x.parentPath, x.name))).filter((f) => !f.startsWith("world.json"));
+      const before = new Set(list());
+      /** 像網頁一樣一段一段拿；from：從中間接著拿（斷線後）。 */
+      const pull = async (s: any, from = 0) => {
+        const parts: Buffer[] = [];
+        for (let at = from; ;) {
+          const p = await a.ask({ cmd: "exportChunk", download: s.download, offset: at });
+          const b = Buffer.from(p.b64, "base64");
+          parts.push(b);
+          at += b.length;
+          if (p.done) break;
+        }
+        return Buffer.concat(parts);
+      };
+      const s = await a.ask({ cmd: "exportBackup", download: true, passphrase: PASS });
+      assert.ok(s.encrypted && s.size > 0 && /\.enilbackup$/.test(s.name));
+      const half = (await pull(s)).subarray(0, s.size >> 1);
+      const file = Buffer.concat([half, await pull(s, half.length)]); // 斷在一半，從斷掉的地方接著拿
+      assert.equal(createHash("sha256").update(file).digest("hex"), s.sha256);
+      assert.deepEqual(list().filter((f) => !before.has(f) && !BACKGROUND.test(f)), [], "匯出不寫暫存檔");
+      assert.ok(!a.out().includes(PASS), "密碼不進 log");
+      assert.deepEqual(await a.ask({ cmd: "exportCancel", download: s.download }), { canceled: true });
+      await assert.rejects(a.ask({ cmd: "exportChunk", download: s.download, offset: 0 }), /過期|重新匯出/);
+
+      // CLI 拿同樣的內容、同樣的亂數做一份：逐位元組相同
+      const { readBackup } = await import("./export.js");
+      const { runExportCommand } = await import("./export-cli.js");
+      const back = await readBackup(file.toString("utf8"), PASS);
+      (await import("./vault-format.js")).setRandomForTest(seeded("web"));
+      const cliFile = join(a.dir, "..", `${Math.random()}.enilbackup`);
+      const code = await runExportCommand("backup", ["--all", cliFile], async () => ({ ok: true, data: { meta: back.meta, content: back.content } }), async () => PASS);
+      (await import("./vault-format.js")).setRandomForTest();
+      assert.equal(code, 0);
+      assert.ok(readFileSync(cliFile).equals(file), "網頁下載的跟 CLI 寫的檔一樣");
+      rmSync(cliFile);
+
+      // 拿到的檔能還原：帳號對得上，存檔都有，所以全部是重複
+      const bk = join(a.dir, "..", `${Math.random()}.enilbackup`);
+      writeFileSync(bk, file);
+      const r = await a.ask({ cmd: "importBackup", path: bk, passphrase: PASS, preview: true });
+      assert.deepEqual([r.total, r.archive.added, r.archive.duplicates], [6, 0, 6]);
+      rmSync(bk);
+      const plain = await a.ask({ cmd: "exportBackup", download: true });
+      assert.equal(plain.encrypted, false);
+      assert.match((await pull(plain)).toString("utf8").split("\n")[0], /"enil-backup"/);
+      await assert.rejects(a.ask({ cmd: "exportBackup", download: true, passphrase: "短" }), /太短/);
+
+      // txt：一個聊天室，能再匯入；全部不行
+      await assert.rejects(a.ask({ cmd: "exportTxt", download: true }), /指定一個聊天室/);
+      const t = await a.ask({ cmd: "exportTxt", download: true, chat: c(1) });
+      assert.deepEqual([t.name, t.total], ["群1.txt", 6]);
+      const txt = join(a.dir, "..", `${Math.random()}.txt`);
+      writeFileSync(txt, await pull(t));
+      const p = await a.ask({ cmd: "importPreview", path: txt, chat: c(1) });
+      assert.deepEqual([p.total, p.duplicates, p.added], [6, 6, 0], "再匯入是同樣的 6 則");
+      rmSync(txt);
+    });
+  }
+  {
     const had = msg(1, last);
     const gone = span(1, last + HOUR, now - HOUR, 20);
     const a = account({ messages: [had, ...gone] }, [had], [], "keyring");
@@ -988,7 +1066,7 @@ async function test() {
       await sleep(1_000); // 重試過幾次
       const s = (await a.request({ cmd: "state" })).data;
       assert.deepEqual([s.login.status, s.vault.status, s.login.qrPng], ["idle", "missing", undefined]);
-      for (const cmd of ["search", "archive", "history", "login", "send", "importPreview", "importRun", "imports", "importRemove", "importRestore", "importDelete", "importEdit", "importedChats", "importUploadStart", "importUploadChunk", "exportTxt", "exportBackup", "importBackup"]) {
+      for (const cmd of ["search", "archive", "history", "login", "send", "importPreview", "importRun", "imports", "importRemove", "importRestore", "importDelete", "importEdit", "importedChats", "importUploadStart", "importUploadChunk", "exportTxt", "exportBackup", "exportChunk", "importBackup"]) {
         const r = await a.request({ cmd, query: "x", chat: c(1) });
         assert.deepEqual([r.ok, r.code], [false, "vault-missing"], cmd);
       }

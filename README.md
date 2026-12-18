@@ -405,12 +405,18 @@ omarchy plugin add https://github.com/Unayung/omarchy-line.git --enable
 | `importUploadCancel` | 選填 `upload` | 不傳了，回 `{canceled: true}`。不給 `upload` 就取消正在收的那個。預覽或匯入正在用、或沒有這次上傳時不取消，回 `{canceled: false, reason}` |
 | `importRemove` `importRestore` `importDelete` | `import` | 撤回、放回來、刪掉（只刪撤回的）。`import` 是匯入的 `id` |
 | `importEdit` | `import`，`chat` 或 `separate`、`me` `people`、`preview` | 改對應，沒給的不變。`people` 給空字串是取消對應。換聊天室時自動對到的會重新對；手動指定、但不是新聊天室現在成員的也重新對（社群查不到成員，一律算不是），列在 `confirm: [{name,was}]`，請人確認。`preview: true` 只看結果，不寫 |
-| `exportTxt` | 選填 `chat` | 匯出 txt 用的內容 `{chats:[{mid,name,direct,messages}], unreadable?}`，去掉重複、舊到新；不給 `chat` 是全部。`unreadable` 是存檔有幾行解不開、沒算進去。只能在這台電腦用 |
-| `exportBackup` | 選填 `chat` | 完整備份用的內容 `{meta:{account,chat,created},content:{archive,batches}}`，沒加密，檔案由呼叫的人寫。有讀不了的行或批次就回錯誤。這台沒登入過 LINE 也回錯誤。只能在這台電腦用 |
+| `exportTxt` | 選填 `chat`、`download` | 匯出 txt 用的內容 `{chats:[{mid,name,direct,messages}], unreadable?}`，去掉重複、舊到新；不給 `chat` 是全部。`unreadable` 是存檔有幾行解不開、沒算進去。`download: true` 是網頁用的：做好官方格式的 txt，回 `{download,name,size,sha256,chunk,total,unreadable?}`，見下面的「網頁下載」；這時一定要給 `chat`，全部匯出只在電腦上用 `cli.ts export --all`。只能在這台電腦用 |
+| `exportBackup` | 選填 `chat`、`download`、`passphrase` | 完整備份用的內容 `{meta:{account,chat,created},content:{archive,batches}}`，沒加密，檔案由呼叫的人寫。`download: true` 是網頁用的：做好 `.enilbackup`（跟 `cli.ts backup` 同一段程式、同一個格式），回 `{download,name,size,sha256,chunk,encrypted}`；有 `passphrase` 就加密（至少 12 個字，太好猜的會拒絕），沒有就是明文。有讀不了的行或批次、或超過 400 MB 就回錯誤。這台沒登入過 LINE 也回錯誤。只能在這台電腦用 |
+| `exportChunk` | `download`、`offset` | 拿一段，回 `{offset, b64, done}`，`b64` 解開後最多 `chunk`（1 MB）。`offset` 可以是 0 到 `size - 1` 的任何位置，斷線後從已經拿到的地方接著拿 |
+| `exportCancel` | 選填 `download` | 拿完或不要了，回 `{canceled: true}`，記憶體裡的內容清掉。不給 `download` 就丟掉現在那份；沒有這份時回 `{canceled: false, reason}` |
 | `importBackup` | `path`，選填 `passphrase` `preview` | 從 `.enilbackup` 還原，帳號要跟這台登入過的一樣。回 `{total, archive:{added,duplicates,id}, imports:{added,duplicates}}`；`preview: true` 只算不寫。`archive.id` 是存檔那批的匯入 `id`，可以 `importRemove` |
 | `importedChats` | — | 另外放的聊天室 `[{mid,name,lastTime,readOnly:true}]`，`mid` 是 `imported-` 開頭。`history` 讀得到，傳訊息會回錯誤 |
 | `vip` | `chat` `on` | VIP 名單 `[mid]`。帶 `chat` 就是設定（`on: true`）或取消，不帶只讀 |
 | `subscribe` | — | 見下 |
+
+**網頁下載**：`exportTxt` 或 `exportBackup` 帶 `download: true` → 從 `offset: 0` 起一直 `exportChunk`，每次 `offset` 加上這段解開後的長度，直到 `done` → 接起來核對 `sha256` → `exportCancel`。
+做好的檔只放在 daemon 的記憶體，不寫暫存檔；一次只放一份，新的匯出會取代還沒拿完的（舊的 `download` 會回「重新匯出」）。10 分鐘沒拿就丟掉，每拿一段重新計時。
+密碼不會出現在 log 或錯誤訊息裡。從網頁匯出「全部」要不要強制設密碼、要不要再驗證身分，由網頁那一層決定。
 
 上傳的檔只放在記憶體，10 分鐘沒動靜就丟掉。重新計時的時機：同一個檔再 `importUploadStart`、每收到一段、每次預覽或匯入用完（成功的匯入除外）。
 預覽或匯入正在用的時候不會過期，也不能取消；匯入成功才丟掉，失敗了可以修正後再匯入同一個 `upload`。

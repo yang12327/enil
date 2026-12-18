@@ -24,7 +24,9 @@ import { APNS_FILE, CATCHUP_FILE, expandHome, IS_WINDOWS, listenAlone, MEDIA_DIR
 import { appendArchive, archiveLines, cleanBatches, readArchive, roomOf, unreadableLines } from "./archive.js";
 import { historyPage } from "./import-merge.js";
 import { uploadCancel, uploadChunk, uploadStart } from "./import-upload.js";
+import { downloadCancel, downloadChunk, offer } from "./export-download.js";
 import { backupContent, deleteImport, editImport, exportMessages, importedChats, importedLines, importedView, isImportedChat, hasRestored, listImports, missingImports, moveImport, previewImport, restoreBackup, runImport, withImports, withRestored } from "./imports.js";
+import { backupFile, backupNameOf, fileNameOf, toLineTxt } from "./export.js";
 import { archiveFrom, latest, searchArchive } from "./search.js";
 import { checkCommand } from "./request.js";
 import { loadVip, saveVip, stateHidden, writeStateFile } from "./state-file.js";
@@ -311,15 +313,23 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
   importDelete: (_line, req) => afterMigration(() => deleteImport(req.import)),
   /** 「另外放」的聊天室。readOnly：不能對它傳訊息。 */
   async importedChats() { return importedChats(); },
-  // 匯出與完整備份，見 export.ts。檔案由 CLI 寫，這裡只給內容；只能在這台電腦用（request.ts）。
+  // 匯出與完整備份，見 export.ts。CLI 拿內容自己寫檔；download: true 是網頁用的，做好整份放記憶體，
+  // 用 exportChunk 分段拿（export-download.ts）。只能在這台電腦用（request.ts）。
   async exportTxt(_line, req) {
     const chat = req.chat === undefined ? undefined : String(req.chat);
+    if (req.download && chat === undefined) throw new Error("網頁匯出 txt 要指定一個聊天室；全部匯出請在電腦上用 cli.ts export --all");
     const names = new Map<string, string>([
       ...state.chats.map((c) => [c.mid, c.name] as [string, string]),
       ...importedChats().map((c) => [c.mid, c.name] as [string, string]),
       ...(line?.squareChats() ?? []).map((c) => [c.mid, c.name] as [string, string]),
     ]);
     const { chats, unreadable } = exportMessages(chat);
+    if (req.download) {
+      const c = [...chats][0];
+      if (!c) throw new Error(unreadable ? "讀得到的訊息裡沒有可以匯出的" : "這個聊天室沒有存過的訊息");
+      const name = names.get(c[0]) || c[0];
+      return { ...offer(fileNameOf(name), toLineTxt(name, c[0].startsWith("u"), c[1])), total: c[1].length, unreadable: unreadable || undefined };
+    }
     return { chats: [...chats].map(([mid, messages]) => ({ mid, name: names.get(mid) || mid, direct: mid.startsWith("u"), messages })), unreadable: unreadable || undefined };
   },
   // 等鑰匙時 state.me 還是空的：先講加密鎖著，不要說成沒登入過
@@ -327,7 +337,16 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
     requireVault();
     if (!state.me) throw new Error("這台還沒登入過 LINE，不知道是哪個帳號的資料。請先登入");
     const chat = req.chat === undefined ? undefined : String(req.chat);
-    return { meta: { account: state.me.mid, chat: chat ?? null, created: Date.now() }, content: backupContent(chat) };
+    const meta = { account: state.me.mid, chat: chat ?? null, created: Date.now() };
+    const content = backupContent(chat);
+    if (!req.download) return { meta, content };
+    if (req.passphrase !== undefined && typeof req.passphrase !== "string") throw new Error("passphrase 要是字串");
+    const text = await backupFile(meta, content, req.passphrase);
+    return { ...offer(backupNameOf(meta.created), text), encrypted: req.passphrase !== undefined };
+  },
+  exportChunk: async (_line, req) => downloadChunk(req),
+  async exportCancel(_line, req) {
+    return downloadCancel(req);
   },
   // 會寫 imports/：跟撤回一樣要等補加密做完（afterMigration 先看鑰匙）
   importBackup: (_line, req) => afterMigration(() => {
@@ -1025,7 +1044,7 @@ const sha = (s: string) => createHash("sha256").update(s).digest();
 // 先雜湊再比：timingSafeEqual 要兩邊等長，而且長度本身也不該漏出去。
 const tokenOk = (t: unknown) => typeof t === "string" && timingSafeEqual(sha(t), sha(REMOTE_TOKEN));
 
-const NO_SESSION = new Set(["state", "login", "unlock", "export-key", "file", "push-register", "vip", "search", "archive", "imports", "importRemove", "importRestore", "importDelete", "importedChats", "importUploadStart", "importUploadChunk", "importUploadCancel", "exportTxt", "exportBackup", "importBackup"]);
+const NO_SESSION = new Set(["state", "login", "unlock", "export-key", "file", "push-register", "vip", "search", "archive", "imports", "importRemove", "importRestore", "importDelete", "importedChats", "importUploadStart", "importUploadChunk", "importUploadCancel", "exportTxt", "exportBackup", "exportChunk", "exportCancel", "importBackup"]);
 
 /** 回應裡有匯入訊息的指令。 */
 const WITH_IMPORTS = new Set(["history", "squareRead", "search", "exportTxt"]);

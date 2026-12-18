@@ -169,6 +169,24 @@ export async function makeBackup(meta: BackupMeta, content: BackupContent, passp
   return text;
 }
 
+/**
+ * 做好一份備份檔、讀回來核對過才交出去。CLI 寫檔和網頁下載都走這裡，做出來的是同一個格式。
+ * 密碼不會出現在錯誤訊息裡。
+ */
+export async function backupFile(meta: BackupMeta, content: BackupContent, passphrase?: string): Promise<string> {
+  const text = await makeBackup(meta, content, passphrase);
+  try { await readBackup(text, passphrase); } catch (err) {
+    throw new BackupError(`做好的備份讀不回來：${(err as Error).message}`);
+  }
+  return text;
+}
+
+/** 備份檔的建議檔名。 */
+export const backupNameOf = (created: number) => {
+  const d = new Date(created);
+  return `enil-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}.enilbackup`;
+};
+
 /** 只看第一行：認不認得、有沒有密碼。 */
 export function backupHeadOf(text: string): BackupHead {
   const end = text.indexOf("\n");
