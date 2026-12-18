@@ -51,7 +51,13 @@ switch $mode {
     spawn npx tsx vault-cli.ts import-key $backup --store passphrase
     expect "備份檔的密碼："
     send "$pass\r"
-    newpass $boot
+    # 原本的鑰匙拿不到時會先說明，按 Enter 才問新的開機密碼
+    expect {
+      "按 Enter 繼續" { send "\r"; exp_continue }
+      "新密碼" { send "$boot\r" }
+    }
+    expect "再輸入一次"
+    send "$boot\r"
     finish
   }
   default { puts "不認得的模式：$mode"; exit 2 }
