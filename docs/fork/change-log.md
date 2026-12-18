@@ -2,6 +2,10 @@
 
 新的放上面。
 
+## 2026-12-18　網頁匯出金鑰備份
+
+- 程式 commit 可送回主倉庫。daemon 的 `export-key` 多 `download: true`（回內容與確認編號），新請求 `export-key-confirm`；兩者都只能在這台電腦用。原本寫檔的用法不變。
+
 ## 2026-12-18　換鑰匙、換保管方式、上鎖、重新開始
 
 - 程式 commit 可送回主倉庫。`vault-cli.ts` 多 `rotate`、`move --store`、`lock`、`reset`；daemon 多 `lock`（遠端不能用）。
