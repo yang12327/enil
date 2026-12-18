@@ -4,12 +4,13 @@
 // 該有鑰匙卻沒有：兩個都丟 VaultError。絕不退回明文，也不能當成「沒有資料」。
 import { chmodSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { backupState, scanSealed } from "./vault-backup.js";
+import { backupState, exportKey, scanSealed } from "./vault-backup.js";
 import { keyId, vaultOf, type Purpose, type Vault } from "./vault-format.js";
 import { inMemory, loadKey, readVault, VaultError, type VaultConfig } from "./vault-store.js";
 
 let cfg: VaultConfig | undefined;
 let vault: Vault | undefined;
+let key: Buffer | undefined;
 /** 需要鑰匙卻還沒有的原因。 */
 let why: VaultError | undefined;
 let since: number | undefined;
@@ -53,10 +54,16 @@ export async function openVault({ passphrase, remember = true }: { passphrase?: 
       return undefined;
     }
     if (!now) throw noConfig();
-    const key = passphrase === undefined && now.store === "passphrase" ? recall(now) ?? await loadKey(now) : await loadKey(now, { passphrase });
-    if (passphrase !== undefined) keepInMemory(now, remember ? key : undefined);
+    if (!vault) { // 載入後設定可能被別的指令換過：還沒拿到鑰匙之前，不能讓人以為沒開
+      cfg = now;
+      why ??= new VaultError("locked", "還在向保管處拿鑰匙");
+      since ??= Date.now();
+    }
+    const got = passphrase === undefined && now.store === "passphrase" ? recall(now) ?? await loadKey(now) : await loadKey(now, { passphrase });
+    if (passphrase !== undefined) keepInMemory(now, remember ? got : undefined);
     cfg = now;
-    vault = vaultOf(key);
+    key = got;
+    vault = vaultOf(got);
     why = since = undefined;
     return undefined;
   } catch (err) {
@@ -84,6 +91,32 @@ export function seal(purpose: Purpose, text: string): string {
     unsure.delete(purpose);
   }
   return cfg?.on ? vault!.seal(purpose, text) : text;
+}
+
+/** 手上的鑰匙。沒開加密、也沒有加密過的內容時沒有。 */
+export const holding = (): Vault | undefined => vault;
+
+/** 重新向保管處拿一次，確定鑰匙真的存得住。用開機密碼的不再問一次，用手上這把：它就是從 vault.json 解開的。 */
+export async function refetch(): Promise<Vault> {
+  if (cfg!.store === "passphrase") return vaultOf(key!);
+  if (!refetchLimit) return vaultOf(await loadKey(cfg!));
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(Object.assign(new VaultError("locked", `保管處 ${refetchLimit! / 1000} 秒沒有回應`), { timeout: true })), refetchLimit);
+  });
+  try { return vaultOf(await Promise.race([loadKey(cfg!), late])); } finally { clearTimeout(timer); }
+}
+
+let refetchLimit: number | undefined;
+/** daemon 補轉時重拿鑰匙最多等多久。指令有人在旁邊按同意，不設。 */
+export const limitRefetch = (ms: number): void => { refetchLimit = ms; };
+
+/** 匯出金鑰備份檔。daemon 開著時由它做：有些保管方式只有它拿得到鑰匙。 */
+export async function exportHeld(file: string, passphrase: string): Promise<void> {
+  requireVault();
+  if (!key) throw new Error("加密沒有開著，daemon 手上沒有鑰匙。請停掉 daemon 再匯出");
+  await exportKey(file, passphrase, cfg!, key);
+  cfg = readVault();
 }
 
 export const isSealed = (text: string): boolean => /^enil\d+\./.test(text);

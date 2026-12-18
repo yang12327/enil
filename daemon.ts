@@ -11,7 +11,7 @@
 //
 // socket 與 state 在「登入之前」就先建立：headless 跑的時候，QR 沒有終端機可印，
 // 必須透過 state 交給 UI 顯示，否則第一次登入根本做不到。
-import { createServer, connect as netConnect, type Socket } from "node:net";
+import { createServer, type Socket } from "node:net";
 import { createHash, timingSafeEqual } from "node:crypto";
 import qrcode from "qrcode-terminal";
 import { chmodSync, closeSync, existsSync, mkdirSync, readFileSync, openSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
@@ -20,7 +20,7 @@ import { basename, join, sep } from "node:path";
 import { callerOf, type Chat, type ChatEvent, Line, type Msg } from "./line.js";
 import { NeedsQrLogin } from "./login.js";
 import { Backlog, type Last, type Latest, type Missing, within } from "./catchup.js";
-import { APNS_FILE, CATCHUP_FILE, expandHome, IS_WINDOWS, MEDIA_DIR, PUSH_DEVICES_FILE, REMOTE_TOKEN_FILE, sockPaths, STATE_DIR } from "./paths.js";
+import { APNS_FILE, CATCHUP_FILE, expandHome, IS_WINDOWS, listenAlone, MEDIA_DIR, PUSH_DEVICES_FILE, REMOTE_TOKEN_FILE, sockPaths, STATE_DIR } from "./paths.js";
 import { appendArchive, archiveLines, cleanBatches, readArchive, roomOf, unreadableLines } from "./archive.js";
 import { historyPage } from "./import-merge.js";
 import { uploadCancel, uploadChunk, uploadStart } from "./import-upload.js";
@@ -28,7 +28,8 @@ import { deleteImport, editImport, importedChats, importedLines, importedView, i
 import { archiveFrom, latest, searchArchive } from "./search.js";
 import { checkCommand } from "./request.js";
 import { loadVip, saveVip, stateHidden, writeStateFile } from "./state-file.js";
-import { openVault, remembered, requireVault, vaultState } from "./vault.js";
+import { exportHeld, limitRefetch, openVault, remembered, requireVault, vaultState } from "./vault.js";
+import { finishMigration } from "./vault-migrate.js";
 import { readVault, VaultError } from "./vault-store.js";
 import { squareChats, squarePage } from "./square.js";
 import { activityPayload, apnsPush, voipPush, type ApnsConfig, type PushDevice } from "./apns.js";
@@ -75,6 +76,27 @@ let backlog: Backlog;
 let restored = false;
 /** 上次還沒讀的提醒讀回來了沒。暫時讀不到時，每次寫 state 再試一次。 */
 let vipLoaded = false;
+/** 等鑰匙時叫醒 begin() 的等待。 */
+let wake: (() => void) | undefined;
+let opening: ReturnType<typeof openVault>;
+/** 啟動時的補加密做完了沒。之前有人按登入就先記著，做完才登入。 */
+let migrated = false;
+let wantLogin = false;
+let doneMigrating = () => {};
+/** 撤回、放回、刪掉批次要等補加密做完：不然補加密可能替剛刪掉的那批又留一份明文備份。 */
+const migration = new Promise<void>((resolve) => { doneMigrating = resolve; });
+/** 等補加密最多多久。等不到就請人稍後再試，而且這個指令不再執行：送指令的可能早就放棄了。 */
+const MIGRATION_WAIT_MS = Number(process.env.ENIL_TEST_MIGRATION_WAIT_MS) || 10_000;
+// 補加密時重拿鑰匙最多等多久，不然保管處一直不回，補加密和登入都會卡住
+limitRefetch(Number(process.env.ENIL_TEST_KEY_WAIT_MS) || 15_000);
+const afterMigration = async <T>(run: () => T): Promise<T> => {
+  requireVault();
+  let timer: NodeJS.Timeout | undefined;
+  const ready = await Promise.race([migration.then(() => true), new Promise<boolean>((resolve) => { timer = setTimeout(resolve, MIGRATION_WAIT_MS, false); })]);
+  clearTimeout(timer);
+  if (!ready) throw new Error("正在補轉加密，請稍後再試");
+  return run();
+};
 
 let state: State = {
   me: null,
@@ -170,6 +192,7 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
     // 正在看的那個不必再彈。帶期限是因為介面可能沒道別就消失（當掉、終端機被關）。
     if ("viewing" in req) {
       viewing = req.viewing ? { chat: String(req.viewing), until: Date.now() + VIEWING_TTL_MS } : undefined;
+      if (!req.sealed) warnOldTui();
     }
     return { ...state, features: FEATURES, vault: vaultState() };
   },
@@ -182,10 +205,16 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
     wake?.();
     return { remembered: remembered() };
   },
+  /** 把金鑰備份到檔案。path 是這台電腦上的完整路徑。 */
+  async "export-key"(_line, req) {
+    await exportHeld(String(req.path ?? ""), String(req.passphrase ?? ""));
+    return { exported: true };
+  },
   async login() {
     if (line) return { status: "ok" };
     requireVault();
-    void startLogin(true);
+    if (!migrated) wantLogin = true; // 存檔還在補加密，登入後馬上會寫，做完再開始
+    else void startLogin(true);
     return { status: "starting" };
   },
   async chats(line, req) {
@@ -267,15 +296,15 @@ const handlers: Record<string, (line: Line, req: any) => Promise<unknown>> = {
   },
   // 匯入官方 LINE 的 txt，見 imports.ts。預覽不寫任何檔案。
   importPreview: previewImport,
-  importRun: runImport,
+  importRun: runImport, // 會寫檔的匯入要登入，登入又等補加密做完，所以不會跟補加密交錯
   importEdit: editImport,
   importUploadStart: async (_line, req) => uploadStart(req),
   importUploadChunk: async (_line, req) => uploadChunk(req),
   importUploadCancel: async (_line, req) => uploadCancel(req),
   async imports() { return listImports(); },
-  importRemove: (_line, req) => moveImport(req.import, true),
-  importRestore: (_line, req) => moveImport(req.import, false),
-  importDelete: (_line, req) => deleteImport(req.import),
+  importRemove: (_line, req) => afterMigration(() => moveImport(req.import, true)),
+  importRestore: (_line, req) => afterMigration(() => moveImport(req.import, false)),
+  importDelete: (_line, req) => afterMigration(() => deleteImport(req.import)),
   /** 「另外放」的聊天室。readOnly：不能對它傳訊息。 */
   async importedChats() { return importedChats(); },
   async download(line, req) {
@@ -717,6 +746,18 @@ function hasOverlay(): boolean {
 const VIEWING_TTL_MS = 25_000;
 let viewing: { chat: string; until: number } | undefined;
 
+let toldOldTui = false;
+/** 舊版的 TUI 自己讀存檔，加密後會找不到。心跳沒有 sealed 只代表它沒回報版本，所以請人確認，一次啟動只講一次。 */
+function warnOldTui() {
+  if (toldOldTui || vaultState().status === "off") return;
+  toldOldTui = true;
+  const [title, text] = ["enil 的 TUI 可能太舊", "它沒有回報版本，可能讀不了加密過的存檔。請確認 TUI 是最新版。"];
+  console.warn(`⚠️  ${title}：${text}`);
+  const [cmd, args] = process.platform === "darwin"
+    ? ["osascript", ["-e", `display notification "${text}" with title "${title}"`]] : ["notify-send", [title, text]];
+  execFile(cmd as string, args as string[], () => { /* 發不出去的話 log 裡有 */ });
+}
+
 /**
  * 沒有大彈窗可用時的退路：一個不會自己消失的系統通知（大小由桌面決定，我們管不了）。
  * 由 daemon 發而不是介面發 —— 介面沒開、縮小、沒焦點的時候才是最需要它的時候。
@@ -928,21 +969,6 @@ const subscribers = new Set<Socket>();
 // { event: "archive", data: 那一行 }。跟 subscribers 分開：這裡含 OpenChat，舊的訂閱者不該突然收到。
 const followers = new Map<Socket, string | undefined>();
 
-// 只有一個 daemon 能跑。先試著連現有的 socket：連得上代表已經有人在跑。
-async function claimSocket(sock: string): Promise<void> {
-  await new Promise<void>((resolve, reject) => {
-    const probe = netConnect(sock);
-    probe.on("connect", () => {
-      probe.destroy();
-      reject(new Error("已經有一個 daemon 在跑了（socket 有回應）。"));
-    });
-    probe.on("error", () => {
-      try { unlinkSync(sock); } catch { /* 本來就沒有 */ }
-      resolve();
-    });
-  });
-}
-
 // ------------------------------------------------------------------ 啟動
 
 mkdirSync(STATE_DIR, { recursive: true });
@@ -963,30 +989,6 @@ function restore() {
   state.missing = backlog.missing;
   restored = true;
 }
-/** 拿鑰匙最多擋住啟動多久。系統保管處可能正在等人按同意。 */
-const VAULT_WAIT_MS = 5_000;
-let opening = openVault(); // 沒開加密就馬上好
-await Promise.race([opening, new Promise((resolve) => setTimeout(resolve, VAULT_WAIT_MS))]);
-/** 還在等鑰匙就說明原因，不然 state 看起來像正在登入。 */
-const showLocked = () => { state.login = { status: "idle", error: vaultState().error }; };
-if (vaultState().error) showLocked();
-else restore();
-try {
-  for (const sock of [SOCK, ...ALSO]) await claimSocket(sock);
-} catch (err) {
-  console.error((err as Error).message);
-  process.exit(1);
-}
-clearQr();
-cleanBatches();
-writeState();
-
-// 心跳。state.json 的 updatedAt 是消費者判斷「daemon 還活著」的唯一依據
-// （omarchy 面板超過三分鐘就顯示 DAEMON OFFLINE）。原本只有登入成功後的 resync
-// 會定期寫，於是卡在 idle 等人登入時反而看起來像死了 —— 面板因此把登入鈕藏起來，
-// 就再也登不進去。心跳要跟登入狀態無關。
-setInterval(writeState, RESYNC_MS);
-
 // 手機 app 的入口：同一套協定走 TCP。只聽 127.0.0.1，對 tailnet 開放交給 `tailscale serve --tcp`，
 // 這樣 daemon 不必知道 Tailscale 的位址，也不會因為 tailscaled 還沒起來就綁不上。
 // unix socket 靠檔案權限擋人；TCP 沒有那層，所以第一筆必須是 { cmd: "auth", token }。
@@ -996,7 +998,7 @@ const sha = (s: string) => createHash("sha256").update(s).digest();
 // 先雜湊再比：timingSafeEqual 要兩邊等長，而且長度本身也不該漏出去。
 const tokenOk = (t: unknown) => typeof t === "string" && timingSafeEqual(sha(t), sha(REMOTE_TOKEN));
 
-const NO_SESSION = new Set(["state", "login", "unlock", "file", "push-register", "vip", "search", "archive", "imports", "importRemove", "importRestore", "importDelete", "importedChats", "importUploadStart", "importUploadChunk", "importUploadCancel"]);
+const NO_SESSION = new Set(["state", "login", "unlock", "export-key", "file", "push-register", "vip", "search", "archive", "imports", "importRemove", "importRestore", "importDelete", "importedChats", "importUploadStart", "importUploadChunk", "importUploadCancel"]);
 
 /** 回應裡有匯入訊息的指令。 */
 const WITH_IMPORTS = new Set(["history", "squareRead", "search"]);
@@ -1066,15 +1068,42 @@ const onConn = (remote: boolean) => (sock: Socket) => {
   sock.on("error", () => { /* client 斷線不是 daemon 的問題 */ });
   sock.on("close", () => { subscribers.delete(sock); followers.delete(sock); });
 };
+// 只有一個 daemon 能跑，開關加密的指令也占著同一個位置。占到之後才讀設定、憑證與提醒：在那之前讀的可能被指令換掉了。
+// 先占資料夾自己的那條（指令占的是它），Windows 的預設資料夾再多聽一條給用戶端。
 const server = createServer(onConn(false));
-server.listen(SOCK, () => console.log(`👂 ${SOCK}`));
-for (const sock of ALSO) createServer(onConn(false)).listen(sock);
+try {
+  for (const sock of [...ALSO, SOCK]) await listenAlone(sock === SOCK ? server : createServer(onConn(false)), sock);
+} catch (err) {
+  if ((err as NodeJS.ErrnoException).code !== "EADDRINUSE") throw err;
+  console.error("已經有一個 daemon 在跑了，或另一個視窗正在執行加密的指令。");
+  process.exit(1);
+}
+console.log(`👂 ${SOCK}`);
 if (REMOTE_TOKEN) {
   // 開不起來（埠被占）不該拖垮 daemon：本機的消費者照常能用。
   createServer(onConn(true))
     .on("error", (e) => console.warn("手機入口開不起來：", e.message))
     .listen(REMOTE_PORT, "127.0.0.1", () => console.log(`📱 127.0.0.1:${REMOTE_PORT}`));
 }
+
+
+/** 拿鑰匙最多擋住啟動多久。系統保管處可能正在等人按同意。 */
+const VAULT_WAIT_MS = 5_000;
+opening = openVault(); // 沒開加密就馬上好
+await Promise.race([opening, new Promise((resolve) => setTimeout(resolve, VAULT_WAIT_MS))]);
+/** 還在等鑰匙就說明原因，不然 state 看起來像正在登入。 */
+const showLocked = () => { state.login = { status: "idle", error: vaultState().error }; };
+if (vaultState().error) showLocked();
+else restore();
+clearQr();
+cleanBatches();
+writeState();
+
+// 心跳。state.json 的 updatedAt 是消費者判斷「daemon 還活著」的唯一依據
+// （omarchy 面板超過三分鐘就顯示 DAEMON OFFLINE）。原本只有登入成功後的 resync
+// 會定期寫，於是卡在 idle 等人登入時反而看起來像死了 —— 面板因此把登入鈕藏起來，
+// 就再也登不進去。心跳要跟登入狀態無關。
+setInterval(writeState, RESYNC_MS);
 
 /**
  * 登入分兩種，只有一種可以自動做：
@@ -1224,8 +1253,6 @@ setInterval(async () => {
   }
 }, RESYNC_MS);
 
-/** 等鑰匙時叫醒下面的等待。 */
-let wake: (() => void) | undefined;
 /**
  * 沒有鑰匙就讀不到憑證與存檔：不登入、不產生 QR、不寫檔，隔一陣子再試（systemd、系統保管處可能比 daemon 晚準備好）。
  * 有了才讀回上次的資料。啟動只試快取憑證；沒有就停在 idle 等人按登入。
@@ -1243,8 +1270,11 @@ async function begin() {
     opening = openVault();
   }
   if (!restored) restore();
+  await finishMigration();
   seedKnownFromArchive();
-  await startLogin(false);
+  migrated = true;
+  doneMigrating();
+  await startLogin(wantLogin);
 }
 void begin();
 

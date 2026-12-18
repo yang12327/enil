@@ -58,6 +58,7 @@ function get(id: unknown): Upload {
 
 /** 收一段。offset 要接在已經收到的後面；不對就說要從哪裡接。收齊時核對雜湊，對不上就整個丟掉。 */
 export function uploadChunk(req: { upload?: unknown; offset?: unknown; b64?: unknown }) {
+  requireVault(); // 跟開始傳一樣：鎖著就先說原因
   const u = get(req.upload);
   if (req.offset !== u.received) throw new Error(`要從第 ${u.received} 個位元組接著傳`);
   // 先看長度再解：太長的不必先配一塊記憶體

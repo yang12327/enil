@@ -4,7 +4,8 @@
 //   3. 權限跟 umask 走，實際看到 0644
 // 這裡資料放記憶體、寫入是「暫存檔 → fsync → rename」，權限固定 0600，壞檔直接丟錯不蓋掉。
 // 開著加密時整個檔案是一段密文（vault.ts）。這個檔在 import 時就建立，那時還沒有鑰匙，所以密文等到第一次用才解開。
-// ponytail: 只在啟動時讀一次。同一時間只有一個 process 持有 session（見 CLAUDE.md），不必重讀。
+// 建立時讀一次（壞檔馬上報），第一次用到時再讀一次：daemon 建立它時還沒占到 socket，
+// 開關加密的指令可能剛好把檔案換掉。之後同一時間只有一個 process 持有 session（見 CLAUDE.md），不必再讀。
 import { chmodSync, closeSync, existsSync, fsyncSync, openSync, readFileSync, writeSync } from "node:fs";
 import { BaseStorage, type Storage } from "@evex/linejs/storage";
 import { replaceFile } from "./paths.js";
@@ -18,18 +19,29 @@ export class SafeFileStorage extends BaseStorage {
   /** 還沒解開的密文 */
   #sealed?: string;
 
+  #fresh = false;
+
   constructor(private path: string) {
     super();
-    if (!existsSync(path)) return;
+    this.#read();
+  }
+
+  #read() {
+    [this.#loaded, this.#sealed] = [{}, undefined]; // 檔案不見了就是沒有，不能留著上次讀到的
+    if (!existsSync(this.path)) return;
     // 壞檔不能當成空的：那等於默默丟掉憑證，下一次寫入還會把殘骸蓋掉。
-    const text = readFileSync(path, "utf8");
+    const text = readFileSync(this.path, "utf8");
     if (isSealed(text)) this.#sealed = text;
     else this.#loaded = JSON.parse(text || "{}");
-    chmodSync(path, 0o600);
+    chmodSync(this.path, 0o600);
   }
 
   /** 解不開就丟錯，不能當成空的。 */
   get #data(): Data {
+    if (!this.#fresh) {
+      this.#read();
+      this.#fresh = true;
+    }
     if (this.#sealed !== undefined) {
       try {
         this.#loaded = JSON.parse(openText("storage", this.#sealed));
