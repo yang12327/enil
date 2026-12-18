@@ -638,7 +638,9 @@ async function test() {
           assert(!existsSync(b.at("reset.json")), "進度沒清掉");
           const names = all(b).map((f) => basename(f));
           assert.deepEqual(names.filter((n) => /\.locked-[\d-]+-\d+$/.test(n) && !/\.locked-\d{4}-\d\d-\d\d$/.test(n)), [], "同一個檔改名兩次");
-          assert.deepEqual(named(b), before, "內容不一樣");
+          const now = named(b);
+          const diff = [...new Set([...Object.keys(now), ...Object.keys(before)])].filter((k) => now[k] !== before[k]);
+          assert.deepEqual(diff, [], `內容不一樣：${diff.map((k) => `${k}（${k in before ? "原本有" : "原本沒有"}、${k in now ? "現在有" : "現在沒有"}）`).join("、")}；現在的檔：${all(b).map((g) => g.slice(b.dir.length)).join("、")}`);
           for (const f of FILES) assert(!existsSync(b.at(f)), `${f} 沒改名`);
           const later = await cli(b, ["reset"]);
           assert.equal(later.code, 1, later.text);
