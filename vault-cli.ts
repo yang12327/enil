@@ -18,12 +18,12 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpat
 import { connect, createServer } from "node:net";
 import { basename, resolve as fullPath } from "node:path";
 import { parseArgs } from "node:util";
-import { backupState, scanSealed, checkMatches, checkTarget, exportKey, importKey, importNotice, openBackup, readBackup } from "./vault-backup.js";
+import { anySealed, backupState, scanSealed, checkMatches, checkTarget, exportKey, importKey, importNotice, openBackup, readBackup } from "./vault-backup.js";
 import { checkPassphrase, suggestPassphrase } from "./vault-format.js";
 import { ARCHIVE_FILE, daemonAlive, expandHome, listenAlone, SOCK, sockPaths, STATE_DIR } from "./paths.js";
 import { ask, CANCELLED } from "./prompt.js";
 import { lockVault, openVault } from "./vault.js";
-import { beginRotate, countRows, createVault, dropPending, dropPlain, finishRotate, leftovers, lockedFiles, moveKey, NOT_WIPED, plainBackups, resetBlocked, resetVault, rotateFiles, turnOff, turnOn, type Converted } from "./vault-migrate.js";
+import { beginRotate, countRows, createVault, dropPending, dropPlain, finishRotate, leftovers, lockedFiles, moveKey, NOT_WIPED, plainBackups, resetBlocked, resetPending, resetVault, rotateFiles, turnOff, turnOn, type Converted } from "./vault-migrate.js";
 import { plainState } from "./state-file.js";
 import { loadKey, probeHost, readVault, recommend, storeFrom, whyNoKey, type StoreName, type VaultConfig } from "./vault-store.js";
 
@@ -173,7 +173,7 @@ async function runMove(flag: string) {
   const passphrase = await askBoot(cfg);
   await moveKey(to, { passphrase, newPassphrase: to === "passphrase" ? await askNew("新的開機密碼") : undefined });
   droppedOrSay(await dropPending(), `鑰匙已經改放在 ${to}`);
-  console.log(`鑰匙已經改放在 ${to}，原本那份也刪了。金鑰備份不用重新匯出。`);
+  console.log(`鑰匙已經改放在 ${to}。${cfg.store === "file" ? "原本的鑰匙檔是外面交進來的，enil 沒有動它，要不要留請自己決定；ENIL_KEY_FILE 之後可以拿掉。" : "原本那份也刪了。"}金鑰備份不用重新匯出。`);
   if (to === "passphrase") console.log("啟動 daemon 之後要執行 unlock 輸入密碼，它才會登入。重開機後也要。");
 }
 
@@ -206,6 +206,13 @@ async function runRotate() {
 }
 
 async function runReset() {
+  const pending = resetPending();
+  if (pending) {
+    console.log("上次確認過的 reset 沒做完，接著把那幾個檔改名：");
+    for (const f of resetVault(pending)) console.log(`  已改名：${f}`);
+    console.log(AFTER_RESET);
+    return;
+  }
   let cfg = readVault();
   // 開機密碼保管的要問：沒輸入不能當成遺失。忘了就直接按 Enter
   const typed = cfg?.store === "passphrase" ? await ask("開機密碼（真的忘了就直接按 Enter）：", true) : "";
@@ -218,11 +225,13 @@ async function runReset() {
     `\n以下的檔案會改名保留（加上 .locked-日期），不會刪：\n${files.join("\n")}\n` +
     "LINE 的登入憑證也在裡面，之後要重新掃 QR。日後找到這把鑰匙的金鑰備份和密碼，加密過的部分仍可解開；明文的部分原樣在改名的檔案裡。");
   if ((await ask("確定鑰匙找不回來，輸入 reset 繼續，其他的會取消：")).trim().toLowerCase() !== "reset") throw new Error("已取消，沒有更動任何檔案");
-  const renamed = resetVault();
+  const renamed = resetVault(files);
   for (const f of renamed) console.log(`  已改名：${f}`);
-  console.log("要用新鑰匙重新開始，請先執行 enable，做完再啟動 daemon 掃 QR。在那之前不要啟動 daemon：它會用明文從頭開始寫。\n" +
-    "日後要解開改名的檔：把它們改回原名放進另一個資料夾，用 ENIL_STATE_DIR 指到那裡，再用金鑰備份執行 import-key。");
+  console.log(AFTER_RESET);
 }
+
+const AFTER_RESET = "要用新鑰匙重新開始，請先執行 enable，做完再啟動 daemon 掃 QR。在那之前不要啟動 daemon：它會用明文從頭開始寫。\n" +
+    "日後要解開改名的檔：把它們改回原名放進另一個資料夾，用 ENIL_STATE_DIR 指到那裡，再用金鑰備份執行 import-key。";
 
 // ------------------------------------------------------------------ 開、關、查、清
 
@@ -238,7 +247,7 @@ async function runStatus() {
   const cfg = readVault();
   const rows = countRows();
   console.log(cfg?.on ? "加密：開著" : cfg ? "加密：關著，鑰匙還留著"
-    : scanSealed().kids.size ? "加密：沒有 vault.json，但這裡有加密過的資料。有金鑰備份的話用 import-key 救回"
+    : anySealed(scanSealed()) ? "加密：沒有 vault.json，但這裡有加密過的資料。有金鑰備份的話用 import-key 救回"
     : "加密：沒有開。訊息和登入憑證都是明文");
   if (cfg) {
     console.log(`鑰匙：${WEAKNESS[cfg.store]()}。\n      用同一個帳號執行的程式都擋不住。`);

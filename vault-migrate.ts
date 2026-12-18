@@ -10,7 +10,7 @@ import { basename, dirname, join } from "node:path";
 import { batchLeftovers } from "./archive.js";
 import { ARCHIVE_FILE, IS_WINDOWS, replaceFile, STATE_DIR, STATE_FILE } from "./paths.js";
 import { movableVip, plainState, putFile, VIP_FILE } from "./state-file.js";
-import { backupState, DATA_FILES, IMPORT_DIRS, importFiles, scanSealed, sealedRows } from "./vault-backup.js";
+import { anySealed, backupState, DATA_FILES, IMPORT_DIRS, importFiles, scanSealed, sealedRows, stillNeeded } from "./vault-backup.js";
 import { keyId, newKey, vaultOf, type Purpose, type Vault } from "./vault-format.js";
 import { forget, holding, isSealed, memoryFile, memoryKey, openVault, refetch } from "./vault.js";
 import { dropKey, loadKey, oldOf, readKeyFile, readVault, saveKey, updateVault, VaultError, withVaultLock, writeVault, type StoreName, type StoreOpts, type VaultConfig } from "./vault-store.js";
@@ -165,9 +165,9 @@ function clearLeftovers(): Converted[] {
 /** 建一把新鑰匙（file 是讀外面交進來的）並登記，還沒打開。失敗就不寫 vault.json，等於沒開過。 */
 export const createVault = (store: StoreName, opts: StoreOpts = {}): Promise<VaultConfig> => withVaultLock(async () => {
   if (readVault()) throw new Error("這台已經有鑰匙的設定，不再建一把");
-  const { kids, unread } = scanSealed();
-  for (const err of unread.values()) throw err;
-  if (kids.size) throw new Error("這裡有加密過的資料，但沒有 vault.json。請先用 import-key 從金鑰備份檔救回，不能換一把新的");
+  const scan = scanSealed();
+  for (const err of scan.unread.values()) throw err;
+  if (anySealed(scan)) throw new Error("這裡有加密過的資料，但沒有 vault.json。請先用 import-key 從金鑰備份檔救回，不能換一把新的");
   let cfg: VaultConfig;
   if (store === "file") {
     cfg = { v: 1, id: randomUUID(), kid: keyId(readKeyFile(opts)), store, on: false, ...(opts.acceptSameDisk && { acceptSameDisk: true }) };
@@ -259,7 +259,7 @@ function needOld(): Converted[] {
   const results: Converted[] = [];
   for (const [purpose, file] of allFiles(results)) {
     try {
-      const rows = sealedRows(purpose, readFileSync(file, "latin1")).filter((r) => r.kid === old && !r.torn);
+      const rows = sealedRows(readFileSync(file, "latin1")).filter((r) => r.kid === old && !r.torn);
       const bad = rows.filter((r) => !opens(vault, purpose, r.row)).length;
       if (rows.length - bad) results.push(failed(file, `還有 ${rows.length - bad} 筆是舊鑰匙加密的`));
       if (bad) results.push(failed(file, `有 ${bad} 行看起來完整，舊鑰匙卻解不開（可能被改過或寫壞了），分不出還要不要舊鑰匙。請把那幾行移到別的地方再執行`));
@@ -349,13 +349,13 @@ export async function keyTrouble(cfg: VaultConfig, passphrase?: string): Promise
   const now = await why(cfg);
   if (now || !cfg.old) return now;
   const old = await why(oldOf(cfg)!);
-  return old && (old.code === "locked" || scanSealed().counts.get(cfg.old.kid)) ? old : undefined;
+  return old && (old.code === "locked" || stillNeeded(cfg.old.kid) !== 0) ? old : undefined;
 }
 
 /** 鑰匙真的找不回來才能 reset。可以就回 undefined，不行回原因。開機密碼保管的，人沒輸入（說忘了）才放行。 */
 export async function resetBlocked(passphrase?: string): Promise<string | undefined> {
   const cfg = readVault();
-  if (!cfg) return scanSealed().kids.size ? undefined : "這裡沒有加密過的資料，不用 reset";
+  if (!cfg) return anySealed(scanSealed()) ? undefined : "這裡沒有加密過的資料，不用 reset";
   const why = await keyTrouble(cfg, passphrase);
   if (!why) return "鑰匙拿得到，不用 reset";
   if (why.code === "locked") return `鑰匙現在讀不到，但可能晚點就好（${why.message}），所以不能 reset`;
@@ -376,17 +376,37 @@ export function lockedFiles(): string[] {
 }
 
 /** 改名成「原名.locked-日期」，同一天做過就加編號。不刪任何東西。記憶體裡留的鑰匙在設定改名前清掉。 */
-export function resetVault(): string[] {
+const RESET_FILE = join(STATE_DIR, "reset.json");
+
+/** 確認過、還沒做完的 reset：中斷後重跑只續這份清單，不重問、不看別的。 */
+export function resetPending(): string[] | undefined {
+  if (!existsSync(RESET_FILE)) return undefined;
+  const files = JSON.parse(readFileSync(RESET_FILE, "utf8")).files;
+  if (!Array.isArray(files) || files.some((f) => typeof f !== "string")) throw new Error(`${RESET_FILE} 看不懂，請自己移走再重跑`);
+  return files;
+}
+
+/**
+ * 改名成「原名.locked-日期」，同一天做過就加編號。不刪任何東西。記憶體裡留的鑰匙在設定改名前清掉。
+ * 第一個改名前把清單存進 reset.json，中斷後重跑只續這份，做完才刪。
+ */
+export function resetVault(files = lockedFiles()): string[] {
   clearLeftovers();
   const cfg = readVault();
   for (const id of [cfg?.id, cfg?.old?.id]) if (id) forget(id);
+  if (!existsSync(RESET_FILE)) {
+    writeFileSync(RESET_FILE + ".tmp", JSON.stringify({ files }), { mode: 0o600 });
+    replaceFile(RESET_FILE + ".tmp", RESET_FILE);
+  }
   const day = new Date(Date.now() - new Date().getTimezoneOffset() * 60_000).toISOString().slice(0, 10);
-  return lockedFiles().map((file) => {
+  const done = files.filter((f) => existsSync(f)).map((file) => {
     let to = `${file}.locked-${day}`;
     for (let n = 2; listOf(dirname(file)).includes(basename(to)); n++) to = `${file}.locked-${day}-${n}`;
     renameSync(file, to);
     return to;
   });
+  rmSync(RESET_FILE);
+  return done;
 }
 
 // ------------------------------------------------------------------ 舊的明文備份

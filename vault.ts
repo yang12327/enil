@@ -4,7 +4,7 @@
 // 該有鑰匙卻沒有：兩個都丟 VaultError。絕不退回明文，也不能當成「沒有資料」。
 import { chmodSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { backupState, exportKey, scanSealed } from "./vault-backup.js";
+import { anySealed, backupState, exportKey, scanSealed, stillNeeded } from "./vault-backup.js";
 import { keyId, vaultOf, vaultsOf, type Purpose, type Vault } from "./vault-format.js";
 import { inMemory, loadKey, oldOf, readVault, VaultError, type VaultConfig } from "./vault-store.js";
 
@@ -30,10 +30,11 @@ const noConfig = () => new VaultError("missing", "這裡有加密過的資料，
 
 /** 沒開加密時，是不是還有加密過的內容。 */
 function stillSealed(now: VaultConfig | undefined): boolean {
-  const { kids, unread } = scanSealed();
+  const scan = scanSealed();
+  const { unread } = scan;
   // 開過加密的：可能還有沒解回來的，等讀得到再說
   if (now && unread.size) throw new VaultError("locked", `不確定還有沒有加密過的資料，有檔案讀不了：${[...unread.values()][0].message}`);
-  if (kids.size) return true;
+  if (anySealed(scan)) return true;
   // 沒開過的：別的檔案照常用，只有讀不了的那個先不寫
   unsure = new Set(unread.keys());
   return false;
@@ -69,9 +70,10 @@ export async function openVault({ passphrase, remember = true }: { passphrase?: 
         old = await fetch(oldCfg);
       } catch (err) {
         // 舊的確定拿不到、也沒有資料要靠它：用新的就夠了。暫時讀不到的要等，不能當成不需要
-        const left = scanSealed().counts.get(oldCfg.kid) ?? 0;
-        if (!(err instanceof VaultError) || err.code === "locked" || left) {
-          throw new VaultError(err instanceof VaultError ? err.code : "locked", `換鑰匙還沒做完，還有 ${left} 筆要靠舊鑰匙（${oldCfg.kid}），舊鑰匙拿不到：${(err as Error).message}。` +
+        const left = stillNeeded(oldCfg.kid);
+        if (!(err instanceof VaultError) || err.code === "locked" || left !== 0) {
+          const many = left === undefined ? "有檔案讀不了，不確定還有沒有資料" : `還有 ${left} 筆`;
+          throw new VaultError(err instanceof VaultError ? err.code : "locked", `換鑰匙還沒做完，${many}要靠舊鑰匙（${oldCfg.kid}），舊鑰匙拿不到：${(err as Error).message}。` +
             "新鑰匙加密的資料只要舊鑰匙回來就讀得到；確定找不回來的話，有換鑰匙之前的金鑰備份可以救回舊的那幾筆，沒有就只能 reset");
         }
       }
@@ -102,8 +104,9 @@ export function requireVault(): void {
 export function seal(purpose: Purpose, text: string): string {
   requireVault();
   if (unsure.has(purpose)) {
-    const { kids, unread } = scanSealed();
-    if (kids.size) throw noConfig();
+    const scan = scanSealed();
+    const { unread } = scan;
+    if (anySealed(scan)) throw noConfig();
     if (unread.has(purpose)) throw new VaultError("locked", `原本的檔案讀不了，不確定有沒有加密，所以不寫：${unread.get(purpose)!.message}`);
     unsure.delete(purpose);
   }
@@ -220,7 +223,7 @@ let shut = false;
  */
 export function lockVault(c: VaultConfig | undefined = cfg): void {
   if (c?.store !== "passphrase") throw new Error("這台不是用開機密碼保管鑰匙，daemon 會自己再拿回來，lock 沒有用");
-  if (!c.on && !scanSealed().kids.size) throw new Error("加密已經關了，也沒有加密過的資料，lock 沒有用");
+  if (!c.on && !anySealed(scanSealed())) throw new Error("加密已經關了，也沒有加密過的資料，lock 沒有用");
   shut = true;
   for (const id of [c.id, c.old?.id]) if (id) forget(id);
   vault = key = undefined;

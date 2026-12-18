@@ -116,15 +116,14 @@ export const importFiles = (failed: (dir: string, err: Error) => void): string[]
 });
 
 /**
- * 一個檔裡加密過的行與它的鑰匙編號。torn：確定是寫到一半的（格式不完整，或逐行的檔最後沒有換行的那行），
- * 用哪把都解不開、原樣留著，不算任何一把的資料。掃描、換鑰匙、匯入核對都用這一個判斷。
+ * 一個檔裡加密過的行與它的鑰匙編號。torn：格式上就確定是寫到一半的（tornSeal），用哪把都解不開、原樣留著，不算任何一把的資料。
+ * 只看格式、不看有沒有換行：少了換行的完整密文照樣是那把鑰匙的資料，之後續寫補上換行也不會改變判斷。
+ * 掃描、換鑰匙、匯入核對都用這一個判斷。
  */
-export function sealedRows(purpose: Purpose, text: string): { row: string; kid: string; torn: boolean }[] {
-  const rows = text.split("\n");
-  const lineWise = purpose === "archive" || purpose === "import";
-  return rows.flatMap((row, i) => {
+export function sealedRows(text: string): { row: string; kid: string; torn: boolean }[] {
+  return text.split("\n").flatMap((row) => {
     const kid = /^enil\d+\.([^.]*)\./.exec(row)?.[1] ?? (/^enil1\./.test(row) ? "" : undefined);
-    return kid === undefined ? [] : [{ row, kid, torn: tornSeal(row) || (lineWise && i === rows.length - 1) }];
+    return kid === undefined ? [] : [{ row, kid, torn: tornSeal(row) }];
   });
 }
 
@@ -144,7 +143,7 @@ export function scanSealed() {
   const samples: { purpose: Purpose; text: string }[] = [];
   let torn = 0;
   for (const [purpose, file] of files) {
-    for (const { row, kid, torn: cut } of sealedRows(purpose, read(purpose, () => readFileSync(file, "utf8"), ""))) {
+    for (const { row, kid, torn: cut } of sealedRows(read(purpose, () => readFileSync(file, "utf8"), ""))) {
       if (cut) { torn++; continue; }
       kids.add(kid);
       counts.set(kid, (counts.get(kid) ?? 0) + 1);
@@ -153,6 +152,15 @@ export function scanSealed() {
   }
   return { kids, counts, samples, torn, unread };
 }
+
+/** 還有幾行是這把鑰匙的資料。有檔案讀不了就是 undefined：不知道，不能當成沒有。 */
+export function stillNeeded(kid: string): number | undefined {
+  const { counts, unread } = scanSealed();
+  return unread.size ? undefined : counts.get(kid) ?? 0;
+}
+
+/** 有沒有加密過的內容，連寫到一半的也算：用來擋住「當成從沒加密過」的動作（建新鑰匙、寫明文）。 */
+export const anySealed = (scan: Pick<ReturnType<typeof scanSealed>, "kids" | "torn">): boolean => scan.kids.size > 0 || scan.torn > 0;
 
 /**
  * 這把鑰匙是不是這台的：vault.json 與所有加密過的資料都要是同一個編號，而且抽查解得開。

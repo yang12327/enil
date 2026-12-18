@@ -1051,6 +1051,7 @@ const onConn = (remote: boolean) => (sock: Socket) => {
       buf = buf.slice(nl + 1);
       if (!raw.trim()) continue;
       let reply: string;
+      let exitAfter = false;
       let reqId: unknown;
       try {
         const req = JSON.parse(raw);
@@ -1095,12 +1096,13 @@ const onConn = (remote: boolean) => (sock: Socket) => {
         // 有一批匯入的讀不了：照樣給其他的，但要講少了哪一批。
         const missing = WITH_IMPORTS.has(req.cmd) || (req.cmd === "archive" && req.imported) ? missingImports(req.chat) : [];
         reply = JSON.stringify({ ok: true, id: reqId, data, ...(missing.length && { missingImports: missing }) });
+        exitAfter = req.cmd === "lock";
       } catch (err) {
         const code = err instanceof VaultError ? `vault-${err.code}` : undefined;
         reply = JSON.stringify({ ok: false, id: reqId, error: (err as Error)?.message ?? String(err), code });
       }
       // lock 的回應寫完才結束
-      sock.write(reply + "\n", () => { if (closing && reply.startsWith('{"ok":true') && JSON.parse(reply).data?.locked) stop(1); });
+      sock.write(reply + "\n", exitAfter ? () => stop(1) : undefined);
     }
   });
   sock.on("error", () => { /* client 斷線不是 daemon 的問題 */ });
