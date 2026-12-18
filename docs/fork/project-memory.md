@@ -137,10 +137,14 @@
 ## 沒有桌面的 Linux（2026-12-18，D4L）
 
 - `enable`、`move`、`import-key` 接受 `--store systemd`，先看 systemd 256 以上且 `/run/systemd/io.systemd.Credentials` 在；不夠就說明原因與替代做法並停住（`vault-cli.ts` 的 `systemdOrSay()`）。原本的「測試中」擋法（`notReady`）已拿掉。
-- 250～255 用 `enil-system.service`（`User=`＋`LoadCredentialEncrypted`），鑰匙走 `--store file`。資料還在那個人的 `~/.local/state/enil`。
+- 250～255 用 `enil-system.service`（`User=`＋`LoadCredentialEncrypted`＋`RuntimeDirectory=enil`），鑰匙走 `--store file`。資料還在那個人的 `~/.local/state/enil`。
+  `enable` 遇到 250～255 指定 systemd、或還沒有鑰匙檔就選 file 時，依序印出要 sudo 的步驟並停住（`systemServiceSteps()`），開啟成功後印剩下的；enil 不提權。
+- 256 以上但加解密服務沒開時直接說服務沒開，不能拿假版本去呼叫 `recommend()`。互動選單依平台列（`choices()`），Windows／macOS 不出現 systemd。
+- 系統服務的鑰匙由 systemd 在啟動前交付：交不進來時服務直接失敗（status 243/CREDENTIALS），不會停在 locked 也不會自己重試。救回只能改 `--store passphrase`（`file` 不能匯入）。
 - `moveKey` 搬到 systemd 時，上次存好沒寫設定的同 id 憑證讀得出同一把就沿用，不會因為同名卡住。
 - CI（只在 fork）：`.github/linux/` 的 `inside.sh` 是情境步驟，`container.sh`（docker 裡跑完整 systemd，重開機＝整個容器重啟）、`host.sh`（runner 本機）、`vm.sh`（UEFI＋swtpm 的雲端映像 VM，真的重開機與換 TPM）、`vault.exp` 替指令回答提問。
 - 踩過的坑：docker 裡的 systemd 交不進 `/run/credentials`（255 是空的、252 權限不對），系統服務只能在主機或 VM 測；SeaBIOS 的 VM 看 TPM 是 partial，要 UEFI；systemd 256 起 linger 的 user manager 在 `loginctl` 算一個 manager 類 session；服務的 PATH 會被 `bash -l` 重設，模擬 systemd 沒準備好要換掉指令本身；qemu 結束會刪 pid 檔。
+- 驗收腳本：VM 重開前後比對 `boot_id`；`loginctl` 列舉或查 Class 失敗直接失敗，只排除 manager、manager-early；249 job 印出版本並斷言「太舊」。
 - 沒測到：Debian 12（252）的系統服務（容器不行，沒另開 VM）；「systemd 還沒準備好」是用換掉的指令模擬，沒有真的停掉 systemd 的服務。
 
 ## 網頁匯出金鑰備份（2026-12-18）

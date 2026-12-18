@@ -7,6 +7,7 @@
 - 程式 commit 可送回主倉庫（`.github/` 底下的不送）。`vault-cli.ts` 的 `enable`、`move`、`import-key` 接受 `--store systemd`；新增 `enil-system.service`；README 加完整步驟（含 linger）。
 - 有桌面、Windows、macOS、沒開加密的人沒有變化；原本 `--store systemd` 一律停住，現在 systemd 夠新才放行，不夠一樣停住並說明。
 - 驗證：GitHub Actions 上的 Ubuntu 26.04／24.04／22.04、Debian 13 容器、沒有 systemd 的容器，以及有模擬 TPM 的 VM（真的重開機、換 TPM 後用備份救回）。沒有登入 LINE，資料都是假的。
+- 審查後修正：250～255 依序印出 sudo 步驟並停住；保留真實 systemd 版本；選單依平台列；系統服務補 RuntimeDirectory 與 TPM 說明；README 分開兩條路的救回步驟；驗收腳本比對 boot_id、loginctl 失敗直接失敗、249 斷言訊息；系統服務換 TPM 後的救回也在 VM 跑過。
 
 ## 2026-12-18　網頁匯出金鑰備份
 
